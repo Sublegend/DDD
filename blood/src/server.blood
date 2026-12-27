@@ -875,24 +875,27 @@ fn state_finish_schedule(
     0u64
 }
 
+/// Send one thing that is in the outbox and due. Returns whether there was any.
+fn send_next(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, std.sys.Random } {
+    let now_s = ddd.posix.now_epoch_secs()
+    let next = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<ddd.notify.Outgoing> => ddd.notify.take_due(mut st.outbox, now_s) }
+    let .Some(o) = next else { return false }
+    let (err, may_help) = ddd.notify.send(o, ctx.self_cfg.ca_file)
+    if err.is_empty() { return true }
+    let later = ddd.posix.now_epoch_secs()
+    let over = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool => ddd.notify.put_back(mut st.outbox, o.clone(), may_help, later) }
+    // Not every monitor wants to know when a job starts.
+    if over && o.kind != "start" {
+        let what = if o.kind == "message" { "message" } else { "heartbeat" }
+        state_record_audit(st_shared, ctx.backup_dir, "notify", "ddd", o.job, false, "The ${what} could not be sent: ${err}", later)
+    }
+    true
+}
+
 /// Sends what is in the outbox, one after the other, so that no backup waits for a slow server.
 fn outbox_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, std.sys.Random } {
     while true {
-        let now_s = ddd.posix.now_epoch_secs()
-        let next = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<ddd.notify.Outgoing> => ddd.notify.take_due(mut st.outbox, now_s) }
-        let .Some(o) = next else {
-            std.sys.Clock.sleep(std.time.seconds(1i64))
-            continue
-        }
-        let (err, may_help) = ddd.notify.send(o, ctx.self_cfg.ca_file)
-        if err.is_empty() { continue }
-        let later = ddd.posix.now_epoch_secs()
-        let over = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool => ddd.notify.put_back(mut st.outbox, o.clone(), may_help, later) }
-        // Not every monitor wants to know when a job starts.
-        if over && o.kind != "start" {
-            let what = if o.kind == "message" { "message" } else { "heartbeat" }
-            state_record_audit(st_shared, ctx.backup_dir, "notify", "ddd", o.job, false, "The ${what} could not be sent: ${err}", later)
-        }
+        if !send_next(ctx, st_shared) { std.sys.Clock.sleep(std.time.seconds(1i64)) }
     }
 }
 
@@ -1295,7 +1298,7 @@ fn load_config(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mute
     } }
     for j in p.jobs {
         if !j.enabled || !(p.added.contains(ddd.state.job_title(j)) || p.replaced.contains(ddd.state.job_title(j))) { continue }
-        let w = target_warning(ctx, j)
+        let w = target_warning(ctx.sock_path, ctx.self_cfg, j)
         if !w.is_empty() { p.notes.push("'${ddd.state.job_title(j)}': ${w}") }
     }
     if only_look { return p.json(false) }
@@ -1304,9 +1307,10 @@ fn load_config(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mute
     if bad.is_empty() { p.json(true) } else { ddd.config.error_json(bad) }
 }
 
-/// A file that `ddd config import` put here.
-fn take_handed_over(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
+/// What commands beside the server ask for: changed jobs, a run, and the file of `ddd config import`.
+fn take_handed_over(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, scheduled: std.sync.Channel<JobWork>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ddd.crypt.Keys, std.os.Libc, std.sys.Dns } {
     ddd.state.take_asked(ctx.backup_dir, { (c: ddd.state.JobChange) -> (bool, bool) => change_jobs(ctx, st_shared, c) })
+    ddd.state.take_run_asks(ctx.backup_dir, { (q: ddd.state.RunAsk) -> ddd.state.RunAnswer => answer_run_ask(ctx, st_shared, scheduled, q) })
     let path = ddd.config.hand_over_path(ctx.backup_dir)
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => return }
     let _ = try { std.sys.Fs.remove(path)? } catch { _ => return }
@@ -1371,10 +1375,19 @@ fn run_fetch(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<
     state_record_audit(st_shared, ctx.backup_dir, "offsite_fetch", actor, name, ok, msg, end_s)
 }
 
+/// What to say about a job that leaves something out by itself; empty when it does not.
+pub fn own_exclusions_hint(item: ddd.state.ScheduleItem) -> str {
+    if item.exclude.is_empty() && item.leave_out.is_empty() { return "" }
+    "Only this job leaves out what its exclude and leave_out name. For what every backup of a stack or container should leave out, use /api/container-settings or 'ddd settings'"
+}
+
+/// Both notes about a new job in one text.
+pub fn joined_notes(a: str, b: str) -> str { if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "${a}. ${b}" } }
+
 /// Does what a schedule names exist now? A stopped container counts.
-fn target_warning(ctx: ServerContext, item: ddd.state.ScheduleItem) -> str needs { std.sys.Net } {
+pub fn target_warning(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, item: ddd.state.ScheduleItem) -> str needs { std.sys.Net } {
     if item.target_kind == "all" { return "" }
-    let snap = try { ddd.orchestrator.discover_containers(ctx.sock_path, ctx.self_cfg)? } catch { _ => return "" }
+    let snap = try { ddd.orchestrator.discover_containers(sock_path, self_cfg)? } catch { _ => return "" }
     let there = Vec.new<str>()
     for st in snap.stacks {
         there.push("stack:${st.name}")
@@ -1458,6 +1471,15 @@ fn enqueue_job(
     }
 }
 
+fn options_of(sch: ddd.state.ScheduleItem, level: u8) -> ddd.orchestrator.BackupOptions {
+    let opts = ddd.orchestrator.BackupOptions.full(level, sch.quiesce_mode)
+    opts.include_image = sch.include_image.clone()
+    opts.exclude = sch.exclude.clone()
+    opts.leave_out = sch.leave_out.clone()
+    opts.style = sch.style.clone()
+    opts
+}
+
 /// Queue a scheduled backup, whether it is due or started by hand. Returns the job id.
 fn enqueue_schedule(
     ctx: ServerContext,
@@ -1471,11 +1493,7 @@ fn enqueue_schedule(
     let kind = if sch.target_kind == "stack" { "stack_backup" } else if sch.target_kind == "container" { "backup" } else { "backup_job" }
     let title = ddd.state.job_title(sch)
     let jid = state_alloc_job(st_shared, kind, title, now_s)
-    let opts = ddd.orchestrator.BackupOptions.full(level, sch.quiesce_mode)
-    opts.include_image = sch.include_image.clone()
-    opts.exclude = sch.exclude.clone()
-    opts.leave_out = sch.leave_out.clone()
-    opts.style = sch.style.clone()
+    let opts = options_of(sch, level)
     let queued = enqueue_job(st_shared, ctx.backup_dir, scheduled, JobWork.Backup {
         job_id: jid.clone(),
         items: [],
@@ -1488,6 +1506,89 @@ fn enqueue_schedule(
     }, jid, kind, title, now_s)
     if !queued { let _ = state_finish_schedule(st_shared, ctx.backup_dir, sch.id, "failed", "It could not start: too many jobs are waiting", [], .Some(sch.retry_targets.clone()), "", ctx.zone) }
     jid
+}
+
+fn find_job(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job_id: str) -> Option<ddd.state.JobRecord> {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<ddd.state.JobRecord> =>
+        for j in st.jobs { if j.id == job_id { return .Some(j.clone()) } }
+        .None
+    }
+}
+
+/// Mark a schedule as started by hand. Returns it with the compression level, or the status of the answer and why not.
+fn take_for_run(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, sid: str, now_s: u64) -> Result<(ddd.state.ScheduleItem, u8), (u64, str)> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Result<(ddd.state.ScheduleItem, u8), (u64, str)> =>
+        for s in st.schedules { if s.id == sid && s.last_status == "queued" { return .Err((409u64, "This job is already waiting or running")) } }
+        let .Some(sch) = ddd.state.mark_schedule_run(mut st.schedules, sid, now_s) else { return .Err((404u64, "Schedule not found")) }
+        let _ = st.can_save(ctx.backup_dir) && ddd.state.save_schedules(ctx.backup_dir, st.schedules)
+        .Ok((sch, st.settings.default_compression_level))
+    }
+}
+
+/// Start a schedule by hand. Returns the id of its job, or the status of the answer and why not.
+fn run_by_hand(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, scheduled: std.sync.Channel<JobWork>, sid: str, actor: str) -> Result<str, (u64, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns } {
+    let now_s = ddd.posix.now_epoch_secs()
+    match take_for_run(ctx, st_shared, sid, now_s) {
+        .Ok(found) => .Ok(enqueue_schedule(ctx, st_shared, scheduled, found.0, found.1, actor, now_s)),
+        .Err(why) => .Err(why),
+    }
+}
+
+fn answer_run_ask(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, scheduled: std.sync.Channel<JobWork>, q: ddd.state.RunAsk) -> ddd.state.RunAnswer needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns } {
+    let id = q.job.clone()
+    if !q.run.is_empty() {
+        id = match run_by_hand(ctx, st_shared, scheduled, q.run, "cli") { .Ok(jid) => jid, .Err(why) => return ddd.state.RunAnswer { error: why.1.clone() } }
+    }
+    ddd.state.RunAnswer { job_id: id.clone(), job: match find_job(st_shared, id) { .Some(j) => [j].to_vec(), .None => [] } }
+}
+
+/// Is there nothing more to come of this job?
+pub fn is_over(job: ddd.state.JobRecord) -> bool { job.status != "queued" && job.status != "running" }
+
+/// Wait until a job is over. When DDD stops first, the job comes back as it is then.
+fn wait_for_job(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job_id: str) -> Option<ddd.state.JobRecord> needs { std.sys.Clock } {
+    while true {
+        let stopping = is_stopping(st_shared)
+        let .Some(job) = find_job(st_shared, job_id) else { return .None }
+        if stopping || is_over(job) { return .Some(job) }
+        std.sys.Clock.sleep(std.time.millis(250i64))
+    }
+    .None
+}
+
+/// The answer to whoever waited for a job: the status, its name and the body.
+pub fn waited_answer(job_id: str, job: Option<ddd.state.JobRecord>) -> (u64, str, str) {
+    let .Some(j) = job else { return (500u64, "Error", "{\"ok\":false,\"job_id\":${jstr(job_id)},\"error\":\"DDD no longer knows how this job stands. Look into the history\"}") }
+    let (code, word, error) = if j.status == "done" { (200u64, "OK", j.error.clone()) }
+        else if !is_over(j) { (503u64, "Service Unavailable", "DDD is stopping") }
+        else { (500u64, "Error", if j.error.is_empty() { j.status.clone() } else { j.error.clone() }) }
+    (code, word, "{\"ok\":${if code == 200u64 { "true" } else { "false" }},\"job_id\":${jstr(job_id)},\"error\":${jstr(error)},\"job\":${std.json.encode(j)}}")
+}
+
+/// Run a schedule in this process, for when no server is there to do it. Leaves the same traces as a server.
+pub fn run_schedule_here(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_dir: str, place: ddd.offsite.Place, sid: str) -> Result<ddd.state.JobRecord, str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc, std.sys.Dns } {
+    let ctx = ServerContext {
+        sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), auth: ddd.auth.AuthConfig.from_env(),
+        zone: ddd.zones.find(std.sys.Env.var("TZ") ?? "") ?? ddd.zones.Zone.utc(), zone_error: "", place: place.clone(),
+    }
+    let state = ddd.state.AppState.empty()
+    state.expect_marker = self_cfg.expect_marker
+    ddd.state.load_saved(mut state, backup_dir)
+    let st_shared = std.sync.Shared.new_mutex(move state)
+    let now_s = ddd.posix.now_epoch_secs()
+    let out: Result<ddd.state.JobRecord, str> = match take_for_run(ctx, st_shared, sid, now_s) {
+        .Err(why) => .Err(why.1.clone()),
+        .Ok(found) => {
+            let (sch, level) = found
+            let jid = state_alloc_job(st_shared, "backup_job", ddd.state.job_title(sch), now_s)
+            run_backup(ctx, st_shared, jid, [], .Some(sch.clone()), for_job(options_of(sch, level), jid), [], ddd.state.Keep.of(sch), "cli", sch.id, now_s)
+            // What cannot be sent now is not tried again: this process ends.
+            while send_next(ctx, st_shared) { }
+            match find_job(st_shared, jid) { .Some(j) => .Ok(j), .None => .Err("The job left no result") }
+        }
+    }
+    std.sync.Shared.release_mutex(move st_shared)
+    out
 }
 
 fn get_str_vec(v: view std.json.Value, key: str) -> Vec<str> {
@@ -2595,13 +2696,7 @@ fn handle_connection(
     if req.method == "GET" && req.path.starts_with("/api/jobs/") {
         let jid_v: view str = req.path[10..req.path.len()]
         let jid = url_decode_path(jid_v.to_owned())
-        let found: Option<ddd.state.JobRecord> = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<ddd.state.JobRecord> =>
-            for j in st.jobs {
-                if j.id == jid { return .Some(j.clone()) }
-            }
-            .None
-        }
-        match found {
+        match find_job(st_shared, jid) {
             .Some(job) => {
                 if role == ddd.auth.AuthRole.ReadOnly { job.result_json = "" }
                 send_json(fd, 200u64, "OK", "{\"ok\":true,\"job\":${std.json.encode(job)}}")
@@ -2686,7 +2781,7 @@ fn handle_connection(
             done
         }
         if !saved { send_not_saved(fd); return .None }
-        send_json(fd, 200u64, "OK", "{\"ok\":true,\"schedule\":${std.json.encode(item)},\"warning\":${jstr(target_warning(ctx, item))}}")
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"schedule\":${std.json.encode(item)},\"warning\":${jstr(joined_notes(target_warning(ctx.sock_path, ctx.self_cfg, item), own_exclusions_hint(item)))}}")
         return .None
     }
     if req.path.starts_with("/api/schedules/") {
@@ -2712,28 +2807,16 @@ fn handle_connection(
         if req.method == "POST" && rest.ends_with("/run") {
             let sv: view str = rest[0..(rest.len() - 4u64)]
             let sid = url_decode_path(sv.to_owned())
-            let busy = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
-                for s in st.schedules { if s.id == sid && s.last_status == "queued" { return true } }
-                false
-            }
-            if busy {
-                send_json(fd, 409u64, "Conflict", "{\"ok\":false,\"error\":\"This job is already waiting or running\"}")
-                return .None
-            }
-            let found_opt = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<ddd.state.ScheduleItem> =>
-                let hit = ddd.state.mark_schedule_run(mut st.schedules, sid, now_s)
-                if hit is .Some(_) { let _ = st.can_save(ctx.backup_dir) && ddd.state.save_schedules(ctx.backup_dir, st.schedules) }
-                hit
-            }
-            match found_opt {
-                .Some(sch) => {
-                    let level: u8 = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> u8 =>
-                        st.settings.default_compression_level
+            match run_by_hand(ctx, st_shared, jobs.scheduled, sid, peer_ip) {
+                .Ok(jid) => {
+                    if wants_to_wait(req.query) {
+                        let (code, word, body) = waited_answer(jid, wait_for_job(st_shared, jid))
+                        send_json(fd, code, word, body)
+                    } else {
+                        send_json(fd, 202u64, "Accepted", "{\"ok\":true,\"job_id\":\"${jid}\"}")
                     }
-                    let jid = enqueue_schedule(ctx, st_shared, jobs.scheduled, sch, level, peer_ip, now_s)
-                    send_json(fd, 202u64, "Accepted", "{\"ok\":true,\"job_id\":\"${jid}\"}")
                 }
-                .None => send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":\"Schedule not found\"}"),
+                .Err(why) => send_json(fd, why.0, if why.0 == 409u64 { "Conflict" } else { "Not Found" }, "{\"ok\":false,\"error\":${jstr(why.1)}}"),
             }
             return .None
         }
@@ -3342,7 +3425,7 @@ fn scheduler_loop(
         if begun {
             for _ in 0u64..30u64 {
                 std.sys.Clock.sleep(std.time.seconds(1i64))
-                if mounted { take_handed_over(ctx, st_shared) }
+                if mounted { take_handed_over(ctx, st_shared, scheduled) }
             }
         }
         begun = true

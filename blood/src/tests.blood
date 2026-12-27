@@ -3604,6 +3604,77 @@ test "media_is_told_by_where_it_is_mounted" {
     assert !old.looks_like_media
 }
 
+test "a_changed_job_takes_the_place_of_the_old_one" {
+    let jobs = [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h", last_run_epoch: 50u64, last_status: "complete", last_success_epoch: 60u64 }, ddd.state.ScheduleItem { id: "b", target_kind: "all", schedule: "1h" }].to_vec()
+    // What it claims about its runs does not count.
+    assert ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "12h", last_status: "failed", last_error: "made up" }].to_vec() })
+    assert jobs.len() == 2u64 && jobs[0u64].id == "a" && jobs[0u64].schedule == "12h" && jobs[1u64].id == "b"
+    assert jobs[0u64].last_run_epoch == 50u64 && jobs[0u64].last_status == "complete" && jobs[0u64].last_success_epoch == 60u64 && jobs[0u64].last_error == ""
+    // Another target has no history yet.
+    assert ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "a", target_kind: "stack", target_name: "x", schedule: "12h" }].to_vec() })
+    assert jobs.len() == 2u64 && jobs[0u64].last_status == "" && jobs[0u64].last_run_epoch == 50u64
+    assert ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "c", target_kind: "all", schedule: "1h" }].to_vec() }) && jobs.len() == 3u64
+    assert ddd.state.apply_change(mut jobs, ddd.state.JobChange { delete: "a" }) && jobs.len() == 2u64 && jobs[0u64].id == "b"
+    assert !ddd.state.apply_change(mut jobs, ddd.state.JobChange { delete: "a" }) && jobs.len() == 2u64
+}
+
+test "a_job_with_exclusions_of_its_own_says_where_they_belong" {
+    let s = ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h" }
+    assert ddd.server.own_exclusions_hint(s) == ""
+    s.exclude = ["/tv"]
+    assert ddd.server.own_exclusions_hint(s).contains("/api/container-settings") && ddd.server.own_exclusions_hint(s).contains("ddd settings")
+    s.exclude = []
+    s.leave_out = ["*.log"]
+    assert ddd.server.own_exclusions_hint(s) != ""
+    assert ddd.server.joined_notes("", "b") == "b" && ddd.server.joined_notes("a", "") == "a" && ddd.server.joined_notes("a", "b") == "a. b" && ddd.server.joined_notes("", "") == ""
+}
+
+test "who_waits_for_a_job_hears_how_it_ended" {
+    let j = ddd.state.JobRecord { id: "job_1", kind: "backup_job", target: "Nightly", status: "done" }
+    let (code, _, body) = ddd.server.waited_answer("job_1", .Some(j.clone()))
+    let v = std.json.Value.parse(body)?
+    assert code == 200u64 && ddd.golden_record.get_bool_field(v, "ok", false) && ddd.golden_record.get_str_field(v, "job_id") == "job_1" && body.contains("\"job\":{\"id\":\"job_1\"")
+    for (status, error, want) in [("failed", "no \"room\"", 500u64), ("cancelled", "Cancelled", 500u64), ("running", "", 503u64), ("queued", "", 503u64)] {
+        j.status = status.clone()
+        j.error = error.clone()
+        let (code, _, body) = ddd.server.waited_answer("job_1", .Some(j.clone()))
+        let v = std.json.Value.parse(body)?
+        assert code == want && !ddd.golden_record.get_bool_field(v, "ok", true) && ddd.golden_record.get_str_field(v, "error") != ""
+        assert ddd.server.is_over(j) == (want == 500u64)
+    }
+    assert ddd.server.waited_answer("job_1", .None).0 == 500u64
+}
+
+test "a_command_asks_the_server_to_run_a_job" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_runs")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        // Without a server nothing is left behind that the next one would run.
+        assert ddd.state.ask_about_run(root, ddd.state.RunAsk { run: "a" }, 2u64) is .Err(ddd.state.Unheard.Nobody)
+        assert std.sys.Fs.list("${root}/.ddd/asks")?.is_empty()
+        scope {
+            let server = fork {
+                let taken: u64 = 0u64
+                for _ in 0u64..1500u64 {
+                    // Each of the two only takes what is meant for it.
+                    ddd.state.take_asked(root, { (_: ddd.state.JobChange) -> (bool, bool) => { taken = taken + 100u64; (true, true) } })
+                    ddd.state.take_run_asks(root, { (q: ddd.state.RunAsk) -> ddd.state.RunAnswer => { taken = taken + 1u64; if q.run == "a" { ddd.state.RunAnswer { job_id: "job_1", job: [ddd.state.JobRecord { id: "job_1", kind: "backup", target: "a", status: "queued" }].to_vec() } } else { ddd.state.RunAnswer { error: "Schedule not found" } } } })
+                    if taken >= 2u64 { break }
+                    std.sys.Clock.sleep(std.time.millis(20i64))
+                }
+                taken
+            }
+            let a = ddd.state.ask_about_run(root, ddd.state.RunAsk { run: "a" }, 300u64)
+            let b = ddd.state.ask_about_run(root, ddd.state.RunAsk { run: "b" }, 300u64)
+            assert std.tasks.Task.join_ok(move server) == 2u64
+            match a { .Ok(r) => { assert r.job_id == "job_1" && r.job[0u64].status == "queued" && r.error == "" }, .Err(_) => { assert false } }
+            match b { .Ok(r) => { assert r.error == "Schedule not found" && r.job.is_empty() }, .Err(_) => { assert false } }
+        }
+        assert std.sys.Fs.list("${root}/.ddd/asks")?.is_empty()
+    }
+}
+
 fn kept_file(name: str, made: u64) -> ddd.orchestrator.BackupArchiveItem {
     ddd.orchestrator.BackupArchiveItem { filename: name.clone(), path: "", size_bytes: 1u64, modified_epoch: made, modified_iso: "", kind: "container", target_name: name.clone() }
 }
