@@ -808,12 +808,14 @@ def scenario_db_twice(volumes=False):
          lambda: folder("echo changed > /srv/app/etc/f; echo x > /srv/app/junk"), lambda: folder("rm -rf /srv/app"), lambda: folder("cat /srv/app/etc/f; ls -A /srv/app").split(), ["old", "etc", "pgdata"]),
         ("the same folder twice", lambda: folder("mkdir -p /srv/app/etc /srv/app/pgdata; echo old > /srv/app/etc/f"), ["-v", "/srv/app:/app", "-v", "/srv/app:/data", "-e", "PGDATA=/data/pgdata"],
          lambda: folder("echo changed > /srv/app/etc/f; echo x > /srv/app/junk"), lambda: folder("rm -rf /srv/app"), lambda: folder("cat /srv/app/etc/f; ls -A /srv/app").split(), ["old", "etc", "pgdata"]),
+        ("two folders above it", lambda: folder("mkdir -p /srv/app/etc /srv/app/store/pgdata; echo old > /srv/app/etc/f; echo old > /srv/app/store/g"), ["-v", "/srv/app:/app", "-v", "/srv/app/store:/store", "-v", f"/srv/app/store/pgdata:{data}"],
+         lambda: folder("echo changed > /srv/app/etc/f; echo changed > /srv/app/store/g; echo x > /srv/app/junk"), lambda: folder("rm -rf /srv/app"), lambda: folder("cat /srv/app/etc/f /srv/app/store/g; ls -A /srv/app /srv/app/store").split(), ["old", "old", "/srv/app:", "etc", "store", "/srv/app/store:", "g", "pgdata"]),
         ("two parts of a volume", lambda: in_volume("mkdir -p /v/pg /v/cfg; echo old > /v/cfg/f"), part("/etc/app", "cfg") + part(data, "pg"),
          lambda: in_volume("echo changed > /v/cfg/f; echo x > /v/junk"), lambda: docker("dst", "volume", "rm", "all", check=False), lambda: in_volume("cat /v/cfg/f; ls -A /v").split(), ["old", "cfg", "pg"]),
         ("a server that is not root", lambda: in_volume("mkdir -p /v/pg /v/cfg; echo old > /v/cfg/f; chown 70:70 /v/pg"), ["--user", "70:70"] + part(data, "pg"),
          lambda: in_volume("echo changed > /v/cfg/f; echo x > /v/junk"), lambda: docker("dst", "volume", "rm", "all", check=False), lambda: in_volume("cat /v/cfg/f; ls -A /v").split(), ["old", "cfg", "pg"]),
     )
-    for name, begin, mounts, change, clear, look, want in cases[2:] if volumes else cases[:2]:
+    for name, begin, mounts, change, clear, look, want in cases[3:] if volumes else cases[:3]:
         begin()
         docker("dst", "run", "-d", "--name", "two", *mounts, *pg, "postgres:15-alpine")
         ready()

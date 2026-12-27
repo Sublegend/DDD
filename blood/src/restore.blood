@@ -1670,9 +1670,14 @@ fn plan_mounts(
                 let below = below_v.to_owned()
                 let through = ddd.tar_gzip.ExtractTarget { arc_prefix: root.clone(), dest_dir: "${f.1}/${below}", on_host: true }
                 if is_db {
-                    // The dump makes the data folder, so the copies of it stay out: this one, and the one in the folder above.
+                    // The dump makes the data folder, so the copies of it stay out: this one, and those in the folders above.
                     let data = if db.skip == "." { below.clone() } else { "${below}/${db.skip}" }
-                    for t in mut p.targets { if t.dest_dir == f.1 { t.skip_inner.push(data.clone()); t.make = below.clone() } }
+                    let full = "${f.1}/${data}"
+                    for t in mut p.targets {
+                        if t.dest_dir == f.1 { t.make = below.clone() }
+                        // Folders between the two have a copy as well.
+                        if full.starts_with("${t.dest_dir}/") { let rel: view str = full[(t.dest_dir.len() + 1u64)..full.len()]; t.skip_inner.push(rel.to_owned()) }
+                    }
                     let from = if archived { "${root}${if db.skip == "." { "" } else { "/${db.skip}" }}" } else { "${f.2}/${data}" }
                     let with_conf = conf_targets(from, db.conf)
                     for t in p.targets { with_conf.push(t.clone()) }
