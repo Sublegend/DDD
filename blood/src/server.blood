@@ -1988,6 +1988,15 @@ fn handle_connection(
         return .None
     }
 
+    // How to use DDD, also how to log in, so it is there before a login. It is the same text everywhere and says nothing
+    // about this computer.
+    if req.method == "GET" && req.path == "/llms.txt" {
+        let doc = ddd.mcp.llms_txt()
+        let db: [u8] = doc
+        send_http(fd, 200u64, "OK", "text/plain; charset=utf-8", "", db)
+        return .None
+    }
+
     // Enforce auth gate (DDD_PASSWORD / DDD_API_TOKEN / DDD_READONLY_TOKEN) on all remaining routes
     if role == ddd.auth.AuthRole.Denied {
         send_json(fd, 401u64, "Unauthorized", "{\"ok\":false,\"error\":\"Authentication required\"}")
@@ -2010,14 +2019,6 @@ fn handle_connection(
     let unmounted = folder_problem(ctx, st_shared)
     if req.method != "GET" && req.path != "/mcp" && !unmounted.is_empty() {
         send_json(fd, 503u64, "Service Unavailable", "{\"ok\":false,\"error\":${jstr(unmounted)}}")
-        return .None
-    }
-
-    // 1b. Agent Self-Description (`/llms.txt`)
-    if req.method == "GET" && req.path == "/llms.txt" {
-        let doc = ddd.mcp.llms_txt()
-        let db: [u8] = doc
-        send_http(fd, 200u64, "OK", "text/plain; charset=utf-8", "", db)
         return .None
     }
 

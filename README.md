@@ -190,7 +190,7 @@ Read-back SHA-256 verification on every backup, monthly re-checks, and isolated 
 Alerts via ntfy, Gotify, Apprise, Discord, Slack, Telegram & more; Healthchecks.io / Uptime Kuma heartbeats; native `/metrics`. [Details →](docs/monitoring.md)
 
 **CLI, REST API & Built-In MCP**
-Full `/ddd` CLI with `--json`, synchronous `?wait=true` REST, `/llms.txt`, and a safety-tiered MCP server over HTTP or stdio. [Details →](docs/cli-and-mcp.md)
+Full `/ddd` CLI with `--json`, synchronous `?wait=true` REST, agent docs via `/llms.txt` or `ddd llms`, and a safety-tiered MCP server over HTTP or stdio. [Details →](docs/cli-and-mcp.md)
 
 </td>
 </tr>
@@ -239,11 +239,11 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 | Guide | Topics |
 |---|---|
 | [Why DDD & How It Compares](docs/why-ddd.md) | Application-level DR model, 2 a.m. failure-mode guards, comparison & honest trade-offs |
-| [Getting Started & Configuration](docs/getting-started.md) | Deployment, Web UI views, mount-marker guard, environment variables |
-| [Backups, Databases & Hooks](docs/backups.md) | DB strategies, incremental backups, saved images, exclusions, hooks, jobs & retention |
+| [Getting Started & Configuration](docs/getting-started.md) | Deployment, Web UI views, mount-marker guard, Windows + NAS, environment variables |
+| [Backups, Databases & Hooks](docs/backups.md) | Settings vs jobs vs one-off backups, DB strategies, incremental backups, saved images, exclusions, hooks, jobs & retention |
 | [Guided Restore & Moving Hosts](docs/restore.md) | Restore Wizard, Mode A/B, stack rollback, single-file restore, CIFS/NFS, `--app-folder` |
 | [Encryption & Offsite Copies](docs/encryption-and-offsite.md) | `age` keys & rotation, standalone decryption, S3 Object Lock, WebDAV |
-| [CLI, REST API & MCP Integration](docs/cli-and-mcp.md) | `/ddd` commands, Bearer tokens, `?wait=true`, `/llms.txt`, MCP tools |
+| [CLI, REST API & MCP Integration](docs/cli-and-mcp.md) | `/ddd` commands, Bearer tokens, `?wait=true`, `/llms.txt` & `ddd llms`, MCP tools |
 | [Monitoring, Checks & Metrics](docs/monitoring.md) | Notifications, heartbeats, monthly checks, restore drills, Prometheus `/metrics` |
 | [Known Limits & Caveats](docs/known-limits.md) | Tested providers/DBs, platform & filesystem limits, security boundaries |
 | [Architecture & Building from Source](docs/building.md) | Building with Blood `0.0.25` (`amd64`/`arm64`), module map, unit & DinD tests |

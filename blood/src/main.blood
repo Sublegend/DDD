@@ -69,7 +69,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.N
     }
 
     let a = ddd.cli.parse(args)
-    let known = ["serve", "mcp", "list", "backup", "stack", "verify", "restore", "config", "health"].to_vec()
+    let known = ["serve", "mcp", "list", "backup", "stack", "verify", "restore", "config", "health", "llms"].to_vec()
     if a.help {
         write_line(ddd.cli.help_text(a.cmd))
         return 0u8
@@ -81,6 +81,11 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.N
     if !a.error.is_empty() {
         ddd.cli.complain("${a.error}\n\n${ddd.cli.help_text(a.cmd)}")
         return 2u8
+    }
+    // Only text: it needs no Docker, no backup folder and no login.
+    if cmd == "llms" {
+        write_line(ddd.mcp.llms_txt())
+        return 0u8
     }
 
     let sock_path = given(a.sock_path, "DOCKER_SOCK", "/var/run/docker.sock")
