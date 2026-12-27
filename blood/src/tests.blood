@@ -4618,6 +4618,16 @@ test "dumps_find_names_that_are_in_files" {
         std.sys.write_text("${root}/mysql", "#!/bin/sh\n[ \"$$1\" = -h ] && [ \"$$2\" = 127.0.0.1 ] && [ \"$$MYSQL_PWD\" = pw ]\n")?
         assert ddd.posix.apply_metadata("${root}/mysql", me.uid, me.gid, 493u32, 1000000u64, false)
         assert dump_says(root, ddd.orchestrator.MYSQL_DUMP_SCRIPT, ["MYSQL_ROOT_PASSWORD=pw"].to_vec()).starts_with("-h 127.0.0.1 -u root ")
+        // Dump restore also falls back to TCP 127.0.0.1
+        std.sys.write_text("${root}/dump.sql", "select 1;\n")?
+        std.sys.write_text("${root}/mysql", "#!/bin/sh\nif [ \"$$1\" = -h ] && [ \"$$2\" = 127.0.0.1 ] && [ \"$$MYSQL_PWD\" = pw ]; then echo \"$$*\" > ${root}/said; exit 0; fi\nexit 1\n")?
+        assert ddd.posix.apply_metadata("${root}/mysql", me.uid, me.gid, 493u32, 1000000u64, false)
+        let _ = try { std.sys.Fs.remove("${root}/said")? } catch { _ => () }
+        let load_cmd = std.sys.command("/bin/sh")
+        for a in ["-c", ddd.orchestrator.script_text(ddd.restore.MYSQL_LOAD_SCRIPT), "sh", "root", "${root}/dump.sql", root.clone()] { std.sys.arg(mut load_cmd, a) }
+        load_cmd.env = .Some(["PATH=${root}:${std.sys.Env.var("PATH") ?? "/bin:/usr/bin"}", "MYSQL_ROOT_PASSWORD=pw"].to_vec())
+        let load_ok = try { std.sys.Process.run_status(load_cmd)?.status is std.sys.Exit.Code { code: 0u8 } } catch { _ => false }
+        assert load_ok && (try { std.sys.Fs.read_text("${root}/said")?.trim() } catch { _ => "" }) == "-h 127.0.0.1 -u root"
     }
 }
 

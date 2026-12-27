@@ -2061,7 +2061,7 @@ printf '%s\n' "$bad" "$out" | head -n 12
 exit 1
 "#
 
-const MYSQL_LOAD_SCRIPT: str = r#"
+pub const MYSQL_LOAD_SCRIPT: str = r#"
 client=mysql; command -v mariadb >/dev/null 2>&1 && client=mariadb
 from() { [ -n "$1" ] && printf %s "$1" || { [ -n "$2" ] && cat "$2"; }; }
 user=root
@@ -2071,9 +2071,16 @@ if [ -z "$MYSQL_PWD" ] && [ -z "$MYSQL_ALLOW_EMPTY_PASSWORD$MARIADB_ALLOW_EMPTY_
   MYSQL_PWD=$(from "${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" "${MYSQL_PASSWORD_FILE:-$MARIADB_PASSWORD_FILE}")
 fi
 export MYSQL_PWD
-# Without a password, where the image wants it that way
-if ! "$client" -u "$user" -e 'select 1' >/dev/null 2>&1 && MYSQL_PWD= "$client" -u root -e 'select 1' >/dev/null 2>&1; then user=root; MYSQL_PWD=; fi
-out=$("$client" -u "$user" < "$2" 2>&1); code=$?
+# Try the local Unix socket first, then fall back to 127.0.0.1 when a server uses a non-default socket or TCP only.
+# Also handle images (such as LinuxServer) that accept root without a password from inside the container.
+host=; ok=
+for h in "" "-h 127.0.0.1"; do
+  host="$h"
+  if "$client" $host -u "$user" -e 'select 1' >/dev/null 2>&1; then ok=1; break
+  elif MYSQL_PWD= "$client" $host -u root -e 'select 1' >/dev/null 2>&1; then user=root; MYSQL_PWD=; ok=1; break; fi
+done
+[ -n "$ok" ] || host=
+out=$("$client" $host -u "$user" < "$2" 2>&1); code=$?
 [ -z "$out" ] && [ "$code" = 0 ] && exit 0
 printf '%s\n' "$out" "exit $code" | head -n 12
 exit 1
