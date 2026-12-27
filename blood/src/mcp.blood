@@ -188,13 +188,13 @@ What to back up is decided in three layers. Put each choice in the first one tha
 The shortest way for an agent or script that can use Docker. It needs no password or token, `--json` gives machine-readable output, and a wrong option ends with exit code 2 (1: it did not work). `docker exec ddd /ddd <command> --help` says more.
 
 ```
-docker exec ddd /ddd containers --json
+docker exec ddd /ddd containers --sizes --json
 docker exec ddd /ddd settings set stack:media --skip-media --leave-out cache/
 docker exec ddd /ddd schedule add --name Nightly --cron "0 3 * * *" --all --keep 7 --json
 docker exec ddd /ddd schedule run <id> --json
 ```
 
-- `ddd containers`: stacks and containers with state, database, mounts and saved settings. `[media]` (`looks_like_media` in JSON) marks media and download mounts.
+- `ddd containers [<target>] [--sizes] [--json]`: stacks and containers with state, database, mounts and saved settings. `[media]` (`looks_like_media` in JSON) marks media and download mounts by their path alone. `--sizes` is the fast way to find the other large ones, such as photo libraries, ML caches and big `/data` volumes. With `--json` it adds `mount_sizes`, a list of `{"key":"<container>:<path>","bytes":…,"files":…,"capped":…}` as in `sizes` of `POST /api/mount-sizes` (`capped`: there is more than that), and `mount_size_errors`, a list of `{"target","error"}` for what could not be measured. `<target>` is `stack:<name>` or `container:<name>`.
 - `ddd settings [get] [<target>]`, `settings set <target>`, `settings reset <target>`: the backup settings of `stack:<name>` or `container:<name>`. `set` changes only what it names: `--skip-media`, `--keep-media`, `--exclude`, `--include`, `--leave-out`, `--clear-leave-out`, `--quiesce`, `--image`.
 - `ddd schedule list`, `add`, `set`, `rm <id>`, `run <id>`: jobs. `set --id <id>` changes only what it names. A running DDD takes changes over at once. `run` waits for the result unless `--no-wait` is given.
 - In Git Bash on Windows, put `MSYS_NO_PATHCONV=1` before the command, or `/ddd` and `/path` are turned into Windows paths.

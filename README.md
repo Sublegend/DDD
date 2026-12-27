@@ -59,7 +59,7 @@ Open **`http://localhost:8080`** — running containers and Compose stacks appea
 Or set it up from the command line, without a password — the quickest path for scripts and AI agents ([details](docs/cli-and-mcp.md#set-up-from-the-command-line)):
 
 ```bash
-docker exec ddd /ddd containers                                   # what is there; [media] marks bulk folders
+docker exec ddd /ddd containers --sizes                           # what is there and how large; [media] marks bulk folders
 docker exec ddd /ddd settings set stack:media --skip-media        # leave media out of every backup
 docker exec ddd /ddd schedule add --name Nightly --cron "0 3 * * *" --all --keep 7
 ```

@@ -1702,7 +1702,7 @@ test "the_guide_for_agents_says_how_to_begin" {
     let doc = ddd.mcp.llms_txt()
     for part in ["## Recommended Setup Workflow", "docker exec ddd /ddd llms", "GET /api/auth/status", "POST /api/auth/login", "POST /api/auth/logout", "ddd_session", "Origin: http://",
                  "POST /api/container-settings", "skips ALL volumes and bind mounts, including `/config`", "job-specific overrides",
-                 "docker exec ddd /ddd containers --json", "ddd settings set stack:media --skip-media", "ddd schedule add", "looks_like_media", "/api/schedules/<id>/run[?wait=true"] {
+                 "docker exec ddd /ddd containers --sizes --json", "ddd containers [<target>] [--sizes] [--json]", "`mount_sizes`", "`mount_size_errors`", "ddd settings set stack:media --skip-media", "ddd schedule add", "looks_like_media", "/api/schedules/<id>/run[?wait=true"] {
         assert doc.contains(part)
     }
     let before_login = try { doc.split_once("## Authentication")?.before } catch { _ => "" }
@@ -3725,14 +3725,19 @@ test "media_is_told_by_where_it_is_mounted" {
 
 test "the_commands_for_settings_and_jobs_are_taken_apart" {
     assert test_args("containers --json").json && test_args("containers").error == ""
-    for good in ["settings", "settings --json", "settings get", "settings stack:arr", "settings get container:web --json", "settings reset stack:arr", "settings set stack:arr --skip-media",
+    let one = test_args("containers stack:immich --sizes --json")
+    assert one.error == "" && one.json && one.has("--sizes") && one.pos == ["stack:immich"].to_vec()
+    assert test_args("containers --sizes").has("--sizes") && !test_args("containers").has("--sizes")
+    assert test_args("containers --sizes=1").error == "--sizes takes no value" && test_args("containers stack:a stack:b").error.starts_with("Name at most one target")
+    assert test_args("containers web").error.contains(ddd.cli.TARGET_HELP) && ddd.cli.help_text("containers").contains("--sizes") && test_args("containers --sizes --help").help
+    for good in ["containers --sizes", "containers container:web", "settings", "settings --json", "settings get", "settings stack:arr", "settings get container:web --json", "settings reset stack:arr", "settings set stack:arr --skip-media",
                  "settings set container:web --exclude /cache --exclude web:/tmp/ --include /x --leave-out *.log --clear-leave-out --quiesce default --image never", "settings set container:web --keep-media --json",
                  "schedule list", "schedule list --json", "schedule add stack:blog --every 6h", "schedule add --all --skip stack:arr --skip container:x --every=daily --keep 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --keep-yearly 1",
                  "schedule set --id a --keep 0", "schedule set --id a --disabled --no-offsite --retries 5 --changes --quiesce stop --image always", "schedule add container:web --schedule @monthly --ping-url https://hc-ping.com/x",
                  "schedule rm a", "schedule run a --no-wait --json"] {
         assert test_args(good).error == ""
     }
-    for bad in ["containers web", "containers --all", "settings change", "settings web", "settings get a:b", "settings get stack:a stack:b", "settings get --skip-media", "settings reset", "settings reset stack:a --quiesce stop", "settings set", "settings set stack:a",
+    for bad in ["containers web", "containers --all", "containers --nope", "containers --sizes=1", "containers stack:a stack:b", "containers stack:", "settings --sizes", "settings change", "settings web", "settings get a:b", "settings get stack:a stack:b", "settings get --skip-media", "settings reset", "settings reset stack:a --quiesce stop", "settings set", "settings set stack:a",
                 "settings set stack:a --skip-media --keep-media", "settings set stack:a --skipmedia", "settings set stack:a --exclude tv", "settings set stack:a --exclude /", "settings set stack:a --exclude C:/Program", "settings set stack:a --exclude /x --include /x",
                 "settings set stack:a --quiesce nap", "settings set stack:a --image backup", "settings set stack:a --leave-out !x", "settings set stack:a --leave-out", "settings set stack:a --skip-media=yes", "settings set stack: --skip-media",
                 "schedule", "schedule show", "schedule list a", "schedule list --keep 3", "schedule rm", "schedule rm a b", "schedule run", "schedule run a --keep 3", "schedule add blog --every 6h", "schedule add --all stack:x --every 6h",
@@ -3766,6 +3771,29 @@ fn arr_now() -> ddd.orchestrator.DiscoverySnapshot {
     m.looks_like_media = true
     web.mount_details.push(m)
     ddd.orchestrator.DiscoverySnapshot { docker_version: "", host_os: "", host_arch: "", total_containers: 3u64, stacks: [ddd.orchestrator.DiscoveredStack { name: "arr", containers: [sonarr, radarr] }], standalone: [web] }
+}
+
+test "the_list_of_containers_can_be_narrowed_and_measured" {
+    let snap = arr_now()
+    let stack = ddd.cli.only_target(snap, "stack:arr") ?? snap
+    assert stack.stacks.len() == 1u64 && stack.stacks[0u64].containers.len() == 2u64 && stack.standalone.is_empty() && stack.total_containers == 2u64
+    let radarr = ddd.cli.only_target(snap, "container:radarr") ?? snap
+    assert radarr.stacks.len() == 1u64 && radarr.stacks[0u64].containers.len() == 1u64 && radarr.stacks[0u64].containers[0u64].name == "radarr" && radarr.standalone.is_empty()
+    let web = ddd.cli.only_target(snap, "container:web") ?? snap
+    assert web.stacks.is_empty() && web.standalone.len() == 1u64 && web.total_containers == 1u64
+    assert ddd.cli.only_target(snap, "stack:web") is .None && ddd.cli.only_target(snap, "container:arr") is .None
+
+    // DDD alone is not measured, nor what has no mounts.
+    let ddd_itself = found("ddd", "", true)
+    ddd_itself.mount_details.push(mount_at("/data"))
+    snap.standalone.push(ddd_itself)
+    snap.standalone.push(found("bare", "", false))
+    assert ddd.cli.size_targets(snap) == ["stack:arr", "container:web"].to_vec()
+
+    let sizes = [ddd.orchestrator.MountSizeItem { key: "radarr:/config", bytes: 1536u64, files: 2u64 }, ddd.orchestrator.MountSizeItem { key: "radarr:/movies", bytes: 3221225472u64, files: 9u64, capped: true }].to_vec()
+    assert ddd.cli.size_note(sizes, "radarr", "/config") == "1.5 KiB" && ddd.cli.size_note(sizes, "radarr", "/movies") == ">= 3.0 GiB" && ddd.cli.size_note(sizes, "sonarr", "/config") == ""
+    assert ddd.cli.unmeasured(snap, "container:radarr", sizes).is_empty()
+    assert ddd.cli.unmeasured(snap, "stack:arr", sizes) == ["sonarr:/config", "sonarr:/tv", "sonarr:/downloads"].to_vec()
 }
 
 test "the_command_line_changes_only_the_settings_it_names" {
