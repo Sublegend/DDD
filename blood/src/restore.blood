@@ -431,6 +431,7 @@ pub fn remove_sandbox(sock_path: str, sandbox_id: str) -> SandboxRemoval needs {
 /// A volume or folder a restore has already prepared. Services of one stack share these, so what they shared before
 /// is shared again and is unpacked only once.
 struct Prepared {
+    fresh: bool = false, // this restore made the volume
     source: str, // volume name, or "bind:" and its original host path, or "host:" and a path on this host
     target: str,
     filled: bool,
@@ -479,7 +480,7 @@ struct Underway {
     moved: ddd.moving.Move,
 }
 
-fn no_plan() -> MountPlan { MountPlan { worker_binds: [], targets: [], mounts: [], created: [], error: "", dump_fills: "", can_wait: true, covered: [], through: [], mixed: [] } }
+fn no_plan() -> MountPlan { MountPlan { worker_binds: [], targets: [], mounts: [], created: [], fresh: [], error: "", dump_fills: "", can_wait: true, covered: [], through: [], mixed: [] } }
 
 fn set_out(archive_path: str, req: RestoreRequest, part: StackPart, stage: str) -> Underway {
     Underway {
@@ -528,6 +529,7 @@ struct MountPlan {
     targets: Vec<ddd.tar_gzip.ExtractTarget>,
     mounts: Vec<ddd.golden_record.TargetMount>,
     created: Vec<str>, // volumes that did not exist before
+    fresh: Vec<str>,   // these, and those that a service before this one made
     error: str,
     dump_fills: str,   // the worker's name for a place that a dump fills as a whole and whose old contents are replaced
     can_wait: bool,    // those can stay in there while the dump is loaded
@@ -1546,7 +1548,7 @@ fn supports_subpath(sock_path: str) -> bool needs { std.sys.Net } {
     pair.before != "1" || minor >= 45u64
 }
 
-const DUMP_TOO_LATE: str = "The database is loaded from a dump, into a volume or folder that a service before it has filled already. Restore the stack with if_one_fails \"undo\", which leaves that place to the database"
+const DUMP_TOO_LATE: str = "The database is loaded from a dump, into a volume or folder that another service has filled already. Restore the stack with if_one_fails \"undo\", or take the copied files of the database (db_source \"files\")"
 
 /// Decide where every mount goes, create the volumes, and list the work for the worker.
 fn plan_mounts(
@@ -1566,7 +1568,7 @@ fn plan_mounts(
     mut r: RestoreResult,
 ) -> MountPlan needs { std.sys.Net } {
     let originals = ddd.folders.use_originals(req.folders, req.mode, clone)
-    let p = MountPlan { worker_binds: [ddd.orchestrator.build_backup_mount_entry(self_cfg)].to_vec(), targets: [], mounts: [], created: [], error: "", dump_fills: "", can_wait: true, covered: [], through: [], mixed: [] }
+    let p = MountPlan { worker_binds: [ddd.orchestrator.build_backup_mount_entry(self_cfg)].to_vec(), targets: [], mounts: [], created: [], fresh: [], error: "", dump_fills: "", can_wait: true, covered: [], through: [], mixed: [] }
     let .Some(existing) = list_existing_volume_names(sock_path) else { p.error = NO_VOLUME_LIST; return p }
     let filled = Vec.new<(str, str, str)>() // host folders of this container that are filled as a whole, the worker's names for them, and where they are in the archive
     let .Some(running) = list_running_mounted_volumes(sock_path) else { p.error = NO_VOLUME_LIST; return p }
@@ -1754,11 +1756,12 @@ fn plan_mounts(
                 if !archived && !is_db && !connect {
                     warn(mut r, if existed { "${m.destination} is not in this backup. The existing volume '${vol}' is used as it is" } else { "${m.destination} is not in this backup and starts empty" })
                 }
-                shared.push(Prepared { source: source, target: vol, filled: false })
+                shared.push(Prepared { source: source, target: vol, filled: false, fresh: p.created.contains(vol) })
                 shared.len() - 1u64
             }
         }
         let vol = shared[slot].target.clone()
+        if shared[slot].fresh { p.fresh.push(vol.clone()) }
         r.restored_volumes.push(vol.clone())
         if shared[slot].filled && is_db && (archived || db.skip == ".") { p.error = DUMP_TOO_LATE; return p }
         if (archived || is_db) && !shared[slot].filled && (is_db || !leave.contains("${if is_volume { "volume" } else { "bind" }}:${m.source}")) {
@@ -1766,7 +1769,7 @@ fn plan_mounts(
             // Seen through a subpath, old contents beside it are out of the way.
             if is_db && db.skip == "." && m.subpath.is_empty() {
                 p.dump_fills = wdst.clone()
-                p.can_wait = subpaths || p.created.contains(vol)
+                p.can_wait = subpaths || p.fresh.contains(vol)
             }
             add_target(mut p, vol.clone(), wdst, if is_file { "${wdst}/${base}" } else { wdst.clone() }, root, true, if is_db { db.skip.clone() } else { "" }, if is_db { db.conf.clone() } else { [] }, [])
             // Docker mounts no part of a volume that is not there.
@@ -1799,9 +1802,9 @@ fn add_target(mut p: MountPlan, source: str, wdst: str, dest: str, root: str, re
     for c in conf_targets(if skip == "." { root.clone() } else { "${root}/${skip}" }, conf) { p.targets.push(c.clone()) }
     if replace && dest != wdst {
         // A single file in a volume of its own. Nothing in the archive matches this; it only clears the volume.
-        p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "the volume for ${root}", dest_dir: wdst.clone(), replace_existing: true, mark_empty: !p.created.contains(source) })
+        p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "the volume for ${root}", dest_dir: wdst.clone(), replace_existing: true, mark_empty: !p.fresh.contains(source) })
     }
-    p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: root.clone(), dest_dir: dest.clone(), replace_existing: replace && dest == wdst, single_file: !replace && dest != wdst, mark_empty: dest == wdst && !p.created.contains(source), skip: skip.clone(), skip_inner: inner.clone(), on_host: source.starts_with("/") })
+    p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: root.clone(), dest_dir: dest.clone(), replace_existing: replace && dest == wdst, single_file: !replace && dest != wdst, mark_empty: dest == wdst && !p.fresh.contains(source), skip: skip.clone(), skip_inner: inner.clone(), on_host: source.starts_with("/") })
 }
 
 fn left_out_of(scan: ddd.tar_gzip.TarScanResult) -> Vec<str> {
@@ -3324,7 +3327,10 @@ fn restore_stack_steps(
             let kind = if m.mount_type == "volume" { "volumes" } else { "binds" }
             let saved = scan.dir_mounts.contains("data/${kind}/${own_safe[i]}")
             if saved { places.push(place.clone()) }
-            if by_dump.use_dump && by_dump.mount == i && (saved || by_dump.skip == ".") { if db.use_dump { dump_at = place } else { maybe_at = place } }
+            // Or saved through another mount of the same place.
+            let saved_too = saved
+            for k in 0u64..own_mounts.len() { if own_mounts[k].mount_type == m.mount_type && own_mounts[k].source == m.source && scan.dir_mounts.contains("data/${kind}/${own_safe[k]}") { saved_too = true } }
+            if by_dump.use_dump && by_dump.mount == i && (saved_too || by_dump.skip == ".") { if db.use_dump { dump_at = place } else { maybe_at = place } }
         }
         for b in move planned { binds.push(move b) }
         if suffix.is_empty() {

@@ -954,6 +954,33 @@ def scenario_db_helper_version():
     need("dst", "postgres:15-alpine")
 
 
+def scenario_db_helper_undone():
+    """The dump does not load, and a service before made the new volume. All of it goes, and nobody is told that data is lost."""
+    reset("dst")
+    shared_stack(["-v", "qdata:/d"], [], ["-v", "qdata:/var/lib/postgresql/data"])
+    # A function from a library that only this container has: the dump is fine, but no other server can load it.
+    docker("dst", "exec", "two", "sh", "-c", 'd=$(pg_config --pkglibdir) && cp "$d/plpgsql.so" "$d/mine.so"')
+    two_sql("create function mine() returns language_handler as '$libdir/mine', 'plpgsql_call_handler' language c")
+    a = api("dst", "POST", "/api/backup/stack?sync=1", {"stack": "q", "containers": ["q-ready-1", "two"]})["archive_name"]
+    docker("dst", "rm", "-f", "two", "q-ready-1")
+    docker("dst", "volume", "rm", "qdata")
+    r = api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": a, "mode": "direct"})
+    check("a dump that does not load is undone as a whole", not r.get("ok") and "mine" in r.get("error", "") and r.get("undone") is True and "is gone" not in str(r), r)
+    expect("and nothing of it is left", docker("dst", "volume", "ls", "-q", "-f", "name=qdata") + docker("dst", "ps", "-aq", "-f", "name=two"), "")
+
+
+def scenario_db_helper_twice():
+    """The volume is saved through one mount of the database, its data is in another, and a service before has it as well."""
+    reset("dst")
+    a = shared_stack(["-v", "qdata:/d"], [], ["-v", "qdata:/app", "-v", "qdata:/data", "-e", "PGDATA=/data/pg"], exclude=["two:/data"])
+    for what in ("over the old volume", "on an empty computer"):
+        two_sql("update t set v = 3")
+        docker("dst", "rm", "-f", "two", "q-ready-1", check=False)
+        if what != "over the old volume":
+            docker("dst", "volume", "rm", "qdata")
+        restore_shared(f"a volume with two places in the database, {what}", a)
+
+
 def scenario_live_drive():
     """A volume here can be a network drive although the backup holds files for it. Nothing is written there."""
     reset("dst")
@@ -3038,7 +3065,7 @@ def scenario_sandbox_lifecycle():
 
 
 NEEDS = {"connections": "", "sandbox_lifecycle": "", "metrics": "", "hooks": "", "webdav": "", "config": "", "patterns": "", "rehearsal": "", "rot": "", "cli": "", "files": "", "files_encrypted": "", "offsite": "", "ages": "", "encrypted": "", "messages": "", "failed_dump": "", "retries": "", "unmounted": "", "mcp": "", "changes": "", "changes_stack": "", "jobs": "", "small_databases": "", "mongo": "", "makers": "", "versions": "", "own_image": "", "beside": None, "db_choice": None, "direct": "stack", "sandbox": "stack", "compose": "stack", "single": None, "single_compose": "web", "again": "web",
-         "moved": "web", "nested": None, "pick": None, "app_folder": "", "network_drive": "", "live_drive": "", "inside": "", "db_part": "", "db_folder": "", "db_twice": "", "db_twice_volumes": "", "db_helper": "", "db_helper_above": "", "db_helper_late": "", "db_helper_version": "", "left_out": ""}
+         "moved": "web", "nested": None, "pick": None, "app_folder": "", "network_drive": "", "live_drive": "", "inside": "", "db_part": "", "db_folder": "", "db_twice": "", "db_twice_volumes": "", "db_helper": "", "db_helper_above": "", "db_helper_late": "", "db_helper_version": "", "db_helper_undone": "", "db_helper_twice": "", "left_out": ""}
 
 
 # None: works with the archives of the shared stack; "": brings everything itself; else the archive to carry over.
