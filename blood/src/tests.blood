@@ -3604,6 +3604,88 @@ test "media_is_told_by_where_it_is_mounted" {
     assert !old.looks_like_media
 }
 
+test "the_commands_for_settings_and_jobs_are_taken_apart" {
+    assert test_args("containers --json").json && test_args("containers").error == ""
+    for good in ["settings", "settings --json", "settings get", "settings stack:arr", "settings get container:web --json", "settings reset stack:arr", "settings set stack:arr --skip-media",
+                 "settings set container:web --exclude /cache --exclude web:/tmp/ --include /x --leave-out *.log --clear-leave-out --quiesce default --image never", "settings set container:web --keep-media --json",
+                 "schedule list", "schedule list --json", "schedule add stack:blog --every 6h", "schedule add --all --skip stack:arr --skip container:x --every=daily --keep 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --keep-yearly 1",
+                 "schedule set --id a --keep 0", "schedule set --id a --disabled --no-offsite --retries 5 --changes --quiesce stop --image always", "schedule add container:web --schedule @monthly --ping-url https://hc-ping.com/x",
+                 "schedule rm a", "schedule run a --no-wait --json"] {
+        assert test_args(good).error == ""
+    }
+    for bad in ["containers web", "containers --all", "settings change", "settings web", "settings get a:b", "settings get stack:a stack:b", "settings get --skip-media", "settings reset", "settings reset stack:a --quiesce stop", "settings set", "settings set stack:a",
+                "settings set stack:a --skip-media --keep-media", "settings set stack:a --skipmedia", "settings set stack:a --exclude tv", "settings set stack:a --exclude /", "settings set stack:a --exclude C:/Program", "settings set stack:a --exclude /x --include /x",
+                "settings set stack:a --quiesce nap", "settings set stack:a --image backup", "settings set stack:a --leave-out !x", "settings set stack:a --leave-out", "settings set stack:a --skip-media=yes", "settings set stack: --skip-media",
+                "schedule", "schedule show", "schedule list a", "schedule list --keep 3", "schedule rm", "schedule rm a b", "schedule run", "schedule run a --keep 3", "schedule add blog --every 6h", "schedule add --all stack:x --every 6h",
+                "schedule add stack:x --skip stack:y --every 6h", "schedule add --all --skip y --every 6h", "schedule add stack:x --cron 6h", "schedule add stack:x --every soon", "schedule add stack:x --schedule soon", "schedule add stack:x --every 6h --every 7h",
+                "schedule add stack:x --every 6h --retries 6", "schedule add stack:x --every 6h --retries x", "schedule add stack:x --every 6h --keep many", "schedule add stack:x --every 6h --keep 999999999", "schedule add stack:x --every 6h --ping-url nowhere",
+                "schedule add stack:x --every 6h --enabled --disabled", "schedule add stack:x --every 6h --no-wait", "schedule add stack:x --every 6h --leave-out x"] {
+        assert test_args(bad).error != ""
+    }
+    // A cron expression has spaces, so it comes as one word.
+    assert ddd.cli.parse(["schedule", "add", "--all", "--cron", "0 3 * * *"].to_vec()).error == ""
+    assert ddd.cli.parse(["schedule", "add", "--all", "--cron", "0 3 * *"].to_vec()).error != ""
+    assert ddd.cli.parse(["schedule", "add", "--all", "--every", "0 3 * * *"].to_vec()).error.contains("--cron")
+    assert test_args("schedule add stack:x --exclude /tv").error.contains("ddd settings set")
+    assert test_args("settings stack:arr").pos[0u64] == "get" && test_args("settings").pos.len() == 1u64
+
+    for c in ["containers", "settings", "schedule"] {
+        for h in ["${c} --help", "${c} -h", "help ${c}"] { assert test_args(h).help && ddd.cli.help_text(test_args(h).cmd).starts_with("ddd ${c}") }
+        assert ddd.cli.help_text(c).contains("Exit code") && ddd.cli.help_text("").contains("ddd ${c} ")
+    }
+    assert test_args("schedule add --help").help && test_args("settings set stack:a --help").help
+    assert ddd.cli.help_text("schedule").contains("There is no --exclude here") && ddd.cli.help_text("schedule").contains("ddd settings")
+}
+
+fn arr_now() -> ddd.orchestrator.DiscoverySnapshot {
+    let sonarr = found("sonarr", "arr", false)
+    let radarr = found("radarr", "arr", false)
+    let web = found("web", "", false)
+    for (d, media) in [("/config", false), ("/tv", true), ("/downloads", true)] { let m = mount_at(d); m.looks_like_media = media; sonarr.mount_details.push(m) }
+    for (d, media) in [("/config", false), ("/movies", true)] { let m = mount_at(d); m.looks_like_media = media; radarr.mount_details.push(m) }
+    let m = mount_at("/music")
+    m.looks_like_media = true
+    web.mount_details.push(m)
+    ddd.orchestrator.DiscoverySnapshot { docker_version: "", host_os: "", host_arch: "", total_containers: 3u64, stacks: [ddd.orchestrator.DiscoveredStack { name: "arr", containers: [sonarr, radarr] }], standalone: [web] }
+}
+
+test "the_command_line_changes_only_the_settings_it_names" {
+    let snap = arr_now()
+    // As the web page writes them: with the container for a stack, without it for a container
+    assert (ddd.cli.media_mounts(snap, "stack:arr", []) ?? []) == ["sonarr:/tv", "sonarr:/downloads", "radarr:/movies"].to_vec()
+    assert (ddd.cli.media_mounts(snap, "stack:arr", ["/tv", "radarr:/movies"].to_vec()) ?? []) == ["sonarr:/downloads"].to_vec()
+    assert (ddd.cli.media_mounts(snap, "container:web", []) ?? []) == ["/music"].to_vec()
+    assert (ddd.cli.media_mounts(snap, "container:sonarr", []) ?? []) == ["/tv", "/downloads"].to_vec()
+    assert ddd.cli.media_mounts(snap, "stack:web", []) is .None && ddd.cli.media_mounts(snap, "container:arr", []) is .None
+
+    let old = ddd.state.ContainerSettings { target: "container:web", quiesce_mode: "stop", exclude: ["/a", "web:/b"], leave_out: ["*.log"], pre_exec: "php on", post_exec: "php off", exec_timeout_s: 90u64, media_ok: true }
+    let s = ddd.cli.changed_settings(old, test_args("settings set container:web --skip-media --exclude /c/ --exclude /a --leave-out cache/"), ["/music"].to_vec())
+    assert s.exclude == ["/a", "web:/b", "/music", "/c"].to_vec() && s.leave_out == ["*.log", "cache/"].to_vec() && !s.media_ok
+    assert s.quiesce_mode == "stop" && s.pre_exec == "php on" && s.post_exec == "php off" && s.exec_timeout_s == 90u64
+    let t = ddd.cli.changed_settings(s, test_args("settings set container:web --include /b --include web:/a --clear-leave-out --leave-out tmp/ --quiesce default --image never --keep-media"), [])
+    assert t.exclude == ["/music", "/c"].to_vec() && t.leave_out == ["tmp/"].to_vec() && t.media_ok && t.quiesce_mode == "" && t.include_image == "never"
+
+    // In a stack a path alone means every container, and a container only its own
+    let stack = ddd.state.ContainerSettings { target: "stack:arr", exclude: ["/tv", "sonarr:/tv", "radarr:/tv", "sonarr:/x"] }
+    assert ddd.cli.changed_settings(stack, test_args("settings set stack:arr --include /tv"), []).exclude == ["sonarr:/x"].to_vec()
+    assert ddd.cli.changed_settings(stack, test_args("settings set stack:arr --include sonarr:/tv"), []).exclude == ["/tv", "radarr:/tv", "sonarr:/x"].to_vec()
+    assert ddd.cli.settings_line(t) == "leaves out /music, /c; patterns tmp/; image never; runs commands around a backup; media is wanted"
+}
+
+test "the_command_line_makes_and_changes_jobs" {
+    let none = ddd.state.ScheduleItem { id: "", target_kind: "", schedule: "" }
+    let one = ddd.cli.changed_schedule(none, test_args("schedule add stack:blog --every 6h --keep-weekly 4 --name Blog"))
+    assert one.target_kind == "stack" && one.target_name == "blog" && one.targets.is_empty() && one.schedule == "6h" && one.keep_last == 7u64 && one.keep_weekly == 4u64 && one.name == "Blog" && one.enabled && one.offsite && one.retries == 2u64
+    assert ddd.state.schedule_error(one) == ""
+    let many = ddd.cli.changed_schedule(one, test_args("schedule set stack:blog container:web stack:blog --keep 0 --disabled --no-offsite --changes --retries 0"))
+    assert many.target_kind == "list" && many.target_name == "" && many.targets == ["stack:blog", "container:web"].to_vec()
+    assert many.schedule == "6h" && many.keep_last == 0u64 && many.keep_weekly == 4u64 && many.name == "Blog" && !many.enabled && !many.offsite && many.style == "changes" && many.retries == 0u64
+    let all = ddd.cli.changed_schedule(many, test_args("schedule set --all --skip stack:arr --enabled --offsite --full"))
+    assert all.target_kind == "all" && all.targets.is_empty() && all.skip == ["stack:arr"].to_vec() && all.enabled && all.offsite && all.style == "" && all.retries == 0u64
+    let kept = ddd.cli.changed_schedule(all, test_args("schedule set --id x --keep 5"))
+    assert kept.target_kind == "all" && kept.skip == ["stack:arr"].to_vec() && kept.keep_last == 5u64
+}
+
 test "a_changed_job_takes_the_place_of_the_old_one" {
     let jobs = [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h", last_run_epoch: 50u64, last_status: "complete", last_success_epoch: 60u64 }, ddd.state.ScheduleItem { id: "b", target_kind: "all", schedule: "1h" }].to_vec()
     // What it claims about its runs does not count.

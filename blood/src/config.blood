@@ -51,7 +51,7 @@ pub struct Plan {
     made_at: str,
 }
 
-fn is_plain_id(id: str) -> bool {
+pub fn is_plain_id(id: str) -> bool {
     let b: [u8] = id
     if b.len() == 0u64 || b.len() > 80u64 { return false }
     for i in 0u64..b.len() {

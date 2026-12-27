@@ -345,13 +345,16 @@ pub fn record_files(ctx: McpContext, res: ddd.browse.FilesResult) needs { std.sy
     record_mcp_history(ctx, "files_restore", if res.container.is_empty() { res.archive_filename.clone() } else { res.container.clone() }, res.ok, res.archive_filename, res.bytes, res.files, res.total_wall_ms, ddd.server.files_message(res))
 }
 
-fn record_mcp_audit(ctx: McpContext, tool_name: str, target: str, ok: bool, detail: str) needs { std.sys.Fs, std.sys.Clock } {
+fn record_mcp_audit(ctx: McpContext, tool_name: str, target: str, ok: bool, detail: str) needs { std.sys.Fs, std.sys.Clock } { record_audit(ctx, "mcp:${tool_name}", target, ok, detail) }
+
+/// Note in the audit log what a process beside the server did.
+pub fn record_audit(ctx: McpContext, action: str, target: str, ok: bool, detail: str) needs { std.sys.Fs, std.sys.Clock } {
     if !ddd.mount_guard.problem(ctx.self_cfg).is_empty() { return }
     let now_s = ddd.posix.now_epoch_secs()
     let _ = ddd.state.append_audit(ctx.backup_dir, ddd.state.AuditEntry {
         timestamp_epoch: now_s,
         timestamp_iso: ddd.posix.format_epoch_iso(now_s),
-        action: "mcp:${tool_name}",
+        action: action.clone(),
         actor_ip: ctx.actor.clone(),
         target: ddd.posix.clip(target, 200u64),
         ok: ok,
