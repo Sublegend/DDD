@@ -271,7 +271,7 @@ def run():
             check(f"read-only finds no secret in {path}", b"topsecret" not in (s := call(LOCKED, method, path, **ro))[1], s)
     tool = lambda name, who: call(LOCKED, "POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {"archive_filename": "web_1.tar.gz", "confirm": True}}}).encode(), **who)[1]
     tools = json.loads(call(LOCKED, "POST", "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', **full)[1])["result"]["tools"]
-    check("the tools were found", len(tools) >= 18, len(tools))
+    check("the tools were found", len(tools) >= 21, len(tools))
     for t in tools:
         said = tool(t["name"], ro)
         if t["description"].startswith("[Read-only]"):

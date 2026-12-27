@@ -61,6 +61,79 @@ fn get_str_list(v: view std.json.Value, key: str) -> Vec<str> {
     out
 }
 
+/// An argument that may be left out: none when it is missing or null. One of the wrong kind is an error, never ignored,
+/// because what is saved would not be what the caller meant.
+fn maybe<T>(args: view std.json.Value, key: str, kind: str, read: |view std.json.Value| -> Option<T>) -> Result<Option<T>, str> {
+    let .Some(v) = args.get_view(key) else { return .Ok(.None) }
+    if v is std.json.Value.Null { return .Ok(.None) }
+    match read(v) { .Some(x) => .Ok(.Some(x)), .None => .Err("${key} must be ${kind}") }
+}
+
+fn maybe_str(args: view std.json.Value, key: str) -> Result<Option<str>, str> { maybe(args, key, "a string", { (v: view std.json.Value) -> Option<str> => v.as_str() }) }
+
+fn maybe_bool(args: view std.json.Value, key: str) -> Result<Option<bool>, str> { maybe(args, key, "true or false", { (v: view std.json.Value) -> Option<bool> => v.as_bool() }) }
+
+fn maybe_list(args: view std.json.Value, key: str) -> Result<Option<Vec<str>>, str> {
+    maybe(args, key, "a list of strings", { (v: view std.json.Value) -> Option<Vec<str>> =>
+        match v {
+            std.json.Value.List { items } => {
+                let out = Vec.new<str>()
+                for i in 0u64..items.len() {
+                    let .Some(s) = items[i].as_str() else { return .None }
+                    if !s.trim().is_empty() { out.push(s.trim()) }
+                }
+                .Some(out)
+            }
+            _ => .None,
+        }
+    })
+}
+
+const SETTINGS_ARGS: str = "target exclude leave_out quiesce_mode include_image media_ok skip_media reset pre_exec post_exec exec_timeout_s confirm"
+
+/// The arguments of ddd_set_container_settings: the change, and whether media mounts are to be found and left out.
+pub fn settings_change(args: view std.json.Value) -> Result<(ddd.state.SettingsChange, bool), str> {
+    if args is std.json.Value.Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            if !SETTINGS_ARGS.split(" ").contains(keys[i]) { return .Err("ddd_set_container_settings has no argument '${keys[i]}'") }
+        }
+    }
+    let c = ddd.state.SettingsChange { target: maybe_str(args, "target")? ?? "" }
+    if !ddd.cli.is_target(c.target) { return .Err("'${c.target}' ${ddd.cli.TARGET_HELP}") }
+    c.reset = maybe_bool(args, "reset")? ?? false
+    c.confirm = maybe_bool(args, "confirm")? ?? false
+    let skip_media = maybe_bool(args, "skip_media")? ?? false
+    if maybe_list(args, "exclude")? is .Some(given) {
+        let mounts = Vec.new<str>()
+        for raw in given {
+            let .Some(m) = ddd.cli.mount_name(raw) else { return .Err("exclude: '${raw}' is not the path of a mount in the container, /path or container:/path") }
+            if !mounts.contains(m) { mounts.push(m) }
+        }
+        c.exclude = .Some(mounts)
+    }
+    c.leave_out = maybe_list(args, "leave_out")?
+    c.quiesce_mode = maybe_str(args, "quiesce_mode")?
+    c.include_image = maybe_str(args, "include_image")?
+    c.media_ok = maybe_bool(args, "media_ok")?
+    c.pre_exec = maybe_str(args, "pre_exec")?
+    c.post_exec = maybe_str(args, "post_exec")?
+    c.exec_timeout_s = maybe(args, "exec_timeout_s", "a number of seconds", { (v: view std.json.Value) -> Option<u64> => v.as_u64() })?
+    if skip_media {
+        if (c.media_ok ?? false) { return .Err("Use skip_media or media_ok, not both") }
+        c.media_ok = .Some(false)
+    }
+    let asked = c.reset || c.exclude is .Some(_) || c.leave_out is .Some(_) || c.quiesce_mode is .Some(_) || c.include_image is .Some(_) || c.media_ok is .Some(_) || c.pre_exec is .Some(_) || c.post_exec is .Some(_) || c.exec_timeout_s is .Some(_)
+    if !asked { return .Err("Say what to change") }
+    .Ok((c, skip_media))
+}
+
+/// The saved settings, all or those of one target, as this caller may see them.
+fn saved_settings_json(ctx: McpContext, target: str, notes: Vec<str>) -> str needs { std.sys.Fs } {
+    let all = ddd.state.load_container_settings(ctx.backup_dir)
+    if ctx.role == ddd.auth.AuthRole.ReadOnly { all = ddd.state.containers_without_secrets(all) }
+    if target.is_empty() { "{\"ok\":true,\"settings\":${std.json.encode(all)}}" } else { ddd.cli.settings_json(all, target, notes) }
+}
+
 fn folders_arg(args: view std.json.Value) -> str {
     let s = get_jstr(args, "folders")
     if s.is_empty() { "auto" } else { s }
@@ -128,9 +201,9 @@ docker exec ddd /ddd schedule run <id> --json
 
 ### Over the network: REST and MCP
 1. Discover: `GET /api/containers` (MCP: `ddd_list_containers`) lists stacks and containers with their mounts; `looks_like_media` marks those that look like media or downloads. `POST /api/mount-sizes?target=stack:<name>` says how large the mounts are.
-2. Set the defaults of each container or stack with `POST /api/container-settings`: mounts to leave out (`exclude`, such as media, downloads and caches), patterns as in a .gitignore (`leave_out`), `quiesce_mode`, `include_image` and commands around a backup. Example: `{"target":"stack:media","exclude":["sonarr:/tv","radarr:/movies"],"leave_out":["cache/","*.log"]}`. It replaces the whole entry of that target, so read `GET /api/container-settings` first and send back what is to stay. There is no MCP tool for this; use `ddd settings`, REST or the web page (**Backup settings**).
+2. Set the defaults of each container or stack with `POST /api/container-settings`: mounts to leave out (`exclude`, such as media, downloads and caches), patterns as in a .gitignore (`leave_out`), `quiesce_mode`, `include_image` and commands around a backup. Example: `{"target":"stack:media","exclude":["sonarr:/tv","radarr:/movies"],"leave_out":["cache/","*.log"]}`. It replaces the whole entry of that target, so read `GET /api/container-settings` first and send back what is to stay. MCP: `ddd_set_container_settings` changes only what it names, and `"skip_media":true` leaves out the media mounts by itself; `ddd_get_container_settings` shows what is saved.
 3. Create jobs with `POST /api/schedules` (MCP: `ddd_create_schedule`): targets, time and retention. Do not repeat the exclusions there.
-4. Start one with `POST /api/schedules/<id>/run?wait=true`, which answers when it is over, or without `?wait=true` and follow `GET /api/jobs/<id>`. Then check `GET /api/backups`, `GET /api/backups/<file>/inspect` and `backups_ok` in `GET /api/health`.
+4. Start one with `POST /api/schedules/<id>/run?wait=true`, which answers when it is over, or without `?wait=true` and follow `GET /api/jobs/<id>`. MCP: `ddd_run_schedule` waits for the result. Then check `GET /api/backups`, `GET /api/backups/<file>/inspect` and `backups_ok` in `GET /api/health`.
 
 For a single run with other options use `POST /api/backup/container` or `POST /api/backup/stack` (MCP: `ddd_backup_container`, `ddd_backup_stack`). What a job or a run lists in `exclude` and `leave_out` is added to the saved settings. A one-off backup brings a left-out mount back by naming it in `selected_volumes` or `selected_binds`, which then select only the mounts they name.
 
@@ -165,13 +238,16 @@ For a single run with other options use `POST /api/backup/container` or `POST /a
   - `ddd_browse_backup`: List one folder of an archive, or search it by file name (`{"archive_filename":"...","service":"","folder":"data/volumes/app_data","search":""}`).
   - `ddd_preflight_restore`: Verify archive, build a `guide` (is this the same computer, where each host folder goes and what is there now, are the images available, which version was each database and which one is here, which secrets are missing) and check live Docker conflicts, dependency order, bind mounts, and isolated target volumes (`{"archive_filename":"...","target_name":"..."}`). Works for both container `.tar.gz` and `stack_*.tar`.
   - `ddd_list_schedules`: List configured interval/cron backup schedules.
+  - `ddd_get_container_settings`: The saved backup settings of all containers and stacks, or of one (`{"target":"stack:media"}`; `saved` is false when it has none). A read-only token sees `********` in place of `pre_exec` and `post_exec`.
   - `ddd_list_offsite`: List the archives in the offsite storage (an S3 bucket or a WebDAV folder), and which of them are also here.
   - `ddd_audit_log`: Read recent entries from `/backups/.ddd/audit.jsonl` (`{"limit":50}`).
 - Safe non-destructive (blocked under `DDD_READONLY_TOKEN`):
   - `ddd_backup_container`: Synchronous backup with optional `scope` (`full`|`data_only`|`config_only`|`custom`; `config_only` skips ALL volumes and bind mounts, also `/config`), `include_db_dump`, `include_volumes`, `include_binds`, `include_config`, `include_secrets`, `selected_volumes`, `selected_binds`, `exclude` (mounts to leave out; anything new is still included), `leave_out` (files and folders inside them, as in a .gitignore: `cache/`, `*.log`, `/config/Logs`, `db:*.bak`; the files of a database server always stay), `quiesce_mode` (`auto`|`live`|`pause`|`stop`; auto keeps containers running, pauses them for the moment their SQLite files are copied, pauses Redis, and stops a database that has no dump while its files are copied), `include_image` (`auto`|`always`|`never`; auto saves the image itself when no registry offers it).
   - `ddd_backup_stack`: Synchronous concurrent stack backup (`{"stack":"...","containers":[...],"scope":"full"}`). Auto-discovers stack containers if `containers` is omitted. `service_options` works as in the REST API. Backups made here follow the saved compression level (or `compression_level` 1-9) and show up in the history.
   - `ddd_restore_sandbox`: Safe clone restore (`*-restored` container(s), isolated volumes, isolated stack network, skips conflicting ports; never clobbers running containers). Privileged mode, devices, host namespaces and other access to the host are left out, with a warning.
-  - `ddd_create_schedule`: Add/update an interval (`6h`, `daily`) or 5-field cron (`0 3 * * *`) backup job for one container or stack, a `list` of `targets`, or `all` except `skip`, with a `name`, `keep_last` per target (and `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`), `quiesce_mode` and `include_image`. It follows the backup settings of each container and stack; `exclude` and `leave_out` are job-specific overrides on top of them, so put media, downloads and caches into `POST /api/container-settings`. `style` `changes` saves only what changed since the last full backup. Cron times are in the time zone of the server (`TZ`, else UTC).
+  - `ddd_create_schedule`: Add/update an interval (`6h`, `daily`) or 5-field cron (`0 3 * * *`) backup job for one container or stack, a `list` of `targets`, or `all` except `skip`, with a `name`, `keep_last` per target (and `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`), `quiesce_mode` and `include_image`. It follows the backup settings of each container and stack; `exclude` and `leave_out` are job-specific overrides on top of them, so put media, downloads and caches into `ddd_set_container_settings`. `style` `changes` saves only what changed since the last full backup. Cron times are in the time zone of the server (`TZ`, else UTC).
+  - `ddd_set_container_settings`: Set how every backup of a `stack:<name>` or `container:<name>` is made (`{"target":"stack:media","skip_media":true,"leave_out":["cache/"]}`). Only what is named changes: `exclude` and `leave_out` (each replaces its list; `[]` empties it), `quiesce_mode`, `include_image` (`""` for no wish), `media_ok` (the media is wanted), `pre_exec`, `post_exec`, `exec_timeout_s`. `skip_media` adds the mounts that look like media or downloads to `exclude`. `reset` forgets what was saved before. Changing `pre_exec` or `post_exec` needs `"confirm":true`, because they run commands inside the container.
+  - `ddd_run_schedule`: Run a job now by its `id` from `ddd_list_schedules` and wait for the result (`{"ok":true,"job_id":"...","job":{...}}`), so there is nothing to poll. It takes as long as the backup: set the timeout of your client accordingly.
   - `ddd_delete_schedule`: Remove a schedule by `id`.
   - `ddd_fetch_offsite`: Bring an archive back from the offsite storage, with the full backup it builds on (`{"archive_filename":"..."}`).
 - Explicitly guarded destructive (requires `"confirm": true` AND blocked under `DDD_READONLY_TOKEN`):
@@ -233,11 +309,14 @@ pub fn tools_list_json() -> str {
 {"name":"ddd_restore_files","description":"[DESTRUCTIVE - requires confirm:true] Put single files or folders of a backup back, without touching anything else. They go where they came from, or into to_folder. Refused when files are in the way, unless overwrite is true. The files of a database server cannot go back one by one.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string"},"service":{"type":"string","description":"Container name, for a stack archive"},"paths":{"type":"array","items":{"type":"string"},"description":"Paths of items from ddd_browse_backup"},"to_folder":{"type":"string","description":"Folder on the Docker host. Default: where the files came from"},"overwrite":{"type":"boolean","description":"Replace files that are there now. Default false"},"confirm":{"type":"boolean","description":"Must be true"}},"required":["archive_filename","paths","confirm"]}},
 {"name":"ddd_preflight_restore","description":"[Read-only] Verify archive integrity and run live Docker conflict checks (names, ports, networks, live volumes, dependency order, bind mounts). Supports both container .tar.gz and stack_*.tar.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string","description":"Archive filename in /backups"},"target_name":{"type":"string","description":"Optional target container name override (container archives only)"}},"required":["archive_filename"]}},
 {"name":"ddd_list_schedules","description":"[Read-only] List all configured automated interval/cron backup schedules and retention policies.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"ddd_get_container_settings","description":"[Read-only] Show the saved backup settings that every backup of a container or stack follows: mounts and patterns to leave out, quiesce mode, image, and commands around a backup. All of them, or those of one target. A read-only token sees ******** in place of the commands.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"stack:<name> or container:<name>. Omit it for all saved settings"}},"additionalProperties":false}},
 {"name":"ddd_audit_log","description":"[Read-only] Read recent security and DR audit trail entries from /backups/.ddd/audit.jsonl.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","description":"Maximum number of most recent entries to return (default 50)"}},"additionalProperties":false}},
-{"name":"ddd_backup_container","description":"[Safe non-destructive] Synchronously back up a single Docker container with optional scope presets (full, data_only, config_only, custom) and secret scrubbing.","inputSchema":{"type":"object","properties":{"style":{"type":"string","enum":["full","changes"],"description":"changes: save only what changed since the last full backup. Small, but a restore needs that full archive too. Default full"},"compression_level":{"type":"integer","minimum":1,"maximum":9,"description":"Default: the level saved in the settings"},"container":{"type":"string","description":"Container name or ID"},"scope":{"type":"string","enum":["full","data_only","config_only","custom"],"description":"Default full. config_only: metadata, Golden Record, compose and .env files only, without ANY volume or bind mount, also not /config. For an app's settings without its media use full, and leave the media mounts out with POST /api/container-settings"},"include_db_dump":{"type":"boolean"},"include_volumes":{"type":"boolean"},"include_binds":{"type":"boolean"},"include_config":{"type":"boolean"},"include_secrets":{"type":"boolean","description":"Default true, which a complete recovery needs. false leaves out passwords and .env, for an archive to share: the user must enter them again after a restore"},"selected_volumes":{"type":"array","items":{"type":"string"}},"selected_binds":{"type":"array","items":{"type":"string"}},"quiesce_mode":{"type":"string","enum":["auto","live","pause","stop"],"description":"What happens to running containers. auto (default): nothing stops unless its data needs it"},"include_image":{"type":"string","enum":["auto","always","never"],"description":"Save the image itself. auto (default): only when no registry offers it"},"exclude":{"type":"array","items":{"type":"string"},"description":"Mounts to leave out: /path, or container:/path in a stack"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Files and folders inside the mounts to leave out, as in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack"}},"required":["container"]}},
-{"name":"ddd_backup_stack","description":"[Safe non-destructive] Synchronously back up a Docker Compose stack concurrently into a stack_*.tar bundle.","inputSchema":{"type":"object","properties":{"style":{"type":"string","enum":["full","changes"],"description":"changes: save only what changed since the last full backup. Small, but a restore needs that full archive too. Default full"},"compression_level":{"type":"integer","minimum":1,"maximum":9,"description":"Default: the level saved in the settings"},"service_options":{"type":"array","description":"What to save of single containers. Omitted fields follow the options for the whole stack","items":{"type":"object","properties":{"container":{"type":"string"},"include_db_dump":{"type":"boolean"},"include_volumes":{"type":"boolean"},"include_binds":{"type":"boolean"},"selected_volumes":{"type":"array","items":{"type":"string"}},"selected_binds":{"type":"array","items":{"type":"string"}}},"required":["container"]}},"stack":{"type":"string","description":"Compose stack / project name"},"containers":{"type":"array","items":{"type":"string"},"description":"Optional list of container names (auto-discovered from stack if omitted)"},"scope":{"type":"string","enum":["full","data_only","config_only","custom"],"description":"Default full. config_only: metadata, Golden Record, compose and .env files only, without ANY volume or bind mount, also not /config. For an app's settings without its media use full, and leave the media mounts out with POST /api/container-settings"},"include_db_dump":{"type":"boolean"},"include_volumes":{"type":"boolean"},"include_binds":{"type":"boolean"},"include_config":{"type":"boolean"},"include_secrets":{"type":"boolean"},"quiesce_mode":{"type":"string","enum":["auto","live","pause","stop"],"description":"What happens to running containers. auto (default): nothing stops unless its data needs it"},"include_image":{"type":"string","enum":["auto","always","never"],"description":"Save the image itself. auto (default): only when no registry offers it"},"exclude":{"type":"array","items":{"type":"string"},"description":"Mounts to leave out: /path, or container:/path in a stack"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Files and folders inside the mounts to leave out, as in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack"}},"required":["stack"]}},
+{"name":"ddd_backup_container","description":"[Safe non-destructive] Synchronously back up a single Docker container with optional scope presets (full, data_only, config_only, custom) and secret scrubbing.","inputSchema":{"type":"object","properties":{"style":{"type":"string","enum":["full","changes"],"description":"changes: save only what changed since the last full backup. Small, but a restore needs that full archive too. Default full"},"compression_level":{"type":"integer","minimum":1,"maximum":9,"description":"Default: the level saved in the settings"},"container":{"type":"string","description":"Container name or ID"},"scope":{"type":"string","enum":["full","data_only","config_only","custom"],"description":"Default full. config_only: metadata, Golden Record, compose and .env files only, without ANY volume or bind mount, also not /config. For an app's settings without its media use full, and leave the media mounts out with ddd_set_container_settings"},"include_db_dump":{"type":"boolean"},"include_volumes":{"type":"boolean"},"include_binds":{"type":"boolean"},"include_config":{"type":"boolean"},"include_secrets":{"type":"boolean","description":"Default true, which a complete recovery needs. false leaves out passwords and .env, for an archive to share: the user must enter them again after a restore"},"selected_volumes":{"type":"array","items":{"type":"string"}},"selected_binds":{"type":"array","items":{"type":"string"}},"quiesce_mode":{"type":"string","enum":["auto","live","pause","stop"],"description":"What happens to running containers. auto (default): nothing stops unless its data needs it"},"include_image":{"type":"string","enum":["auto","always","never"],"description":"Save the image itself. auto (default): only when no registry offers it"},"exclude":{"type":"array","items":{"type":"string"},"description":"Mounts to leave out: /path, or container:/path in a stack"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Files and folders inside the mounts to leave out, as in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack"}},"required":["container"]}},
+{"name":"ddd_backup_stack","description":"[Safe non-destructive] Synchronously back up a Docker Compose stack concurrently into a stack_*.tar bundle.","inputSchema":{"type":"object","properties":{"style":{"type":"string","enum":["full","changes"],"description":"changes: save only what changed since the last full backup. Small, but a restore needs that full archive too. Default full"},"compression_level":{"type":"integer","minimum":1,"maximum":9,"description":"Default: the level saved in the settings"},"service_options":{"type":"array","description":"What to save of single containers. Omitted fields follow the options for the whole stack","items":{"type":"object","properties":{"container":{"type":"string"},"include_db_dump":{"type":"boolean"},"include_volumes":{"type":"boolean"},"include_binds":{"type":"boolean"},"selected_volumes":{"type":"array","items":{"type":"string"}},"selected_binds":{"type":"array","items":{"type":"string"}}},"required":["container"]}},"stack":{"type":"string","description":"Compose stack / project name"},"containers":{"type":"array","items":{"type":"string"},"description":"Optional list of container names (auto-discovered from stack if omitted)"},"scope":{"type":"string","enum":["full","data_only","config_only","custom"],"description":"Default full. config_only: metadata, Golden Record, compose and .env files only, without ANY volume or bind mount, also not /config. For an app's settings without its media use full, and leave the media mounts out with ddd_set_container_settings"},"include_db_dump":{"type":"boolean"},"include_volumes":{"type":"boolean"},"include_binds":{"type":"boolean"},"include_config":{"type":"boolean"},"include_secrets":{"type":"boolean"},"quiesce_mode":{"type":"string","enum":["auto","live","pause","stop"],"description":"What happens to running containers. auto (default): nothing stops unless its data needs it"},"include_image":{"type":"string","enum":["auto","always","never"],"description":"Save the image itself. auto (default): only when no registry offers it"},"exclude":{"type":"array","items":{"type":"string"},"description":"Mounts to leave out: /path, or container:/path in a stack"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Files and folders inside the mounts to leave out, as in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack"}},"required":["stack"]}},
 {"name":"ddd_restore_sandbox","description":"[Safe non-destructive] Restore a container or stack archive as an isolated safe clone (*-restored) with unique volumes and non-clashing ports. Never touches running containers.","inputSchema":{"type":"object","properties":{"db_source":{"type":"string","enum":["auto","files","dump"],"description":"Where a PostgreSQL, MySQL, MariaDB or MongoDB server gets its data. auto (default): the dump if the files were copied while the database ran, else the files."},"image_source":{"type":"string","enum":["auto","backup"],"description":"auto (default): use the image of that name on this computer if there is one. backup: insist on the exact one of the backup"},"archive_filename":{"type":"string","description":"Container .tar.gz or stack_*.tar filename"},"target_name":{"type":"string","description":"Optional clone container name (container archives)"},"target_suffix":{"type":"string","description":"Optional clone suffix for stack services (default: -restored)"},"network_name":{"type":"string","description":"Optional isolated Docker network name for stack clone"},"selected_services":{"type":"array","items":{"type":"string"},"description":"Optional subset of stack services to restore"},"bind_path_overrides":{"type":"array","items":{"type":"object","properties":{"source_path":{"type":"string","description":"Original host path of the folder"},"container_path":{"type":"string","description":"Used when source_path is empty"},"target_host_path":{"type":"string","description":"New host path, or \"volume\" for a Docker volume"}},"required":["target_host_path"]}},"folders":{"type":"string","enum":["auto","original","volumes"],"description":"Where host folders go. auto (default): back to their original paths for an in-place restore, Docker volumes for a copy"},"replace_folders":{"type":"boolean","description":"Allow replacing host folders that hold files (default false: the restore is refused)"},"confirm":{"type":"boolean","description":"Must be true together with replace_folders, which deletes what is in these folders"}},"required":["archive_filename"]}},
-{"name":"ddd_create_schedule","description":"[Safe non-destructive] Create a backup job for one container or stack, a chosen list, or everything. Its parts are backed up one after the other (interval like 6h/daily or 5-field cron like '0 3 * * *') with retention by number (keep_last) and by age (keep_daily, keep_weekly, keep_monthly, keep_yearly). It follows the backup settings of each container and stack (POST /api/container-settings), so set those first.","inputSchema":{"type":"object","properties":{"target_kind":{"type":"string","enum":["container","stack","list","all"],"description":"container or stack: one, named by target_name. list: everything in targets. all: every stack and container, also those added later, except what is in skip."},"target_name":{"type":"string"},"targets":{"type":"array","items":{"type":"string"},"description":"For list: stack:<name> or container:<name>"},"skip":{"type":"array","items":{"type":"string"},"description":"For all: stack:<name> or container:<name> to leave out"},"name":{"type":"string","description":"What to call this job"},"schedule":{"type":"string","description":"Interval (e.g. 6h, 24h, daily) or 5-field cron (e.g. 0 3 * * *)"},"keep_last":{"type":"integer","minimum":0,"description":"Number of newest archives to retain (default 7)"},"keep_daily":{"type":"integer","minimum":0,"description":"Also keep the newest archive of each of the last N days that have one (default 0). keep_weekly, keep_monthly and keep_yearly work the same; an archive stays if any rule keeps it, and with 0 for all of them everything stays"},"keep_weekly":{"type":"integer","minimum":0},"keep_monthly":{"type":"integer","minimum":0},"keep_yearly":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0,"maximum":5,"description":"How often to try again what failed, after 5, 15 and then 45 minutes (default 2)"},"style":{"type":"string","enum":["full","changes"],"description":"changes: save only what changed since the last full backup. Small, but a restore needs that full archive too. Default full"},"quiesce_mode":{"type":"string","enum":["auto","live","pause","stop"],"description":"What happens to running containers. auto (default): nothing stops unless its data needs it"},"include_image":{"type":"string","enum":["auto","always","never"],"description":"Save the image itself. auto (default): only when no registry offers it"},"offsite":{"type":"boolean","description":"Copy the backups to the S3 bucket, if one is set. Default true"},"ping_url":{"type":"string","description":"A monitor that hears how each run went and raises the alarm when none comes: a Healthchecks.io ping address or an Uptime Kuma push address"},"exclude":{"type":"array","items":{"type":"string"},"description":"Job-specific override: mounts that only this job leaves out, on top of the saved backup settings. /path, or container:/path in a stack. For media, downloads and caches use POST /api/container-settings instead, so that manual backups and the web page leave them out too"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Job-specific override: files and folders inside the mounts that only this job leaves out, on top of the saved backup settings. As in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack. For what is never worth a backup use POST /api/container-settings instead"}},"required":["target_kind","schedule"]}},
+{"name":"ddd_set_container_settings","description":"[Safe non-destructive] Set how every backup of a container or stack is made, scheduled or by hand. The place to leave out media, downloads and caches. Only what is named changes, the rest stays as it is. Changing pre_exec or post_exec requires confirm:true, because these commands run inside the container.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"stack:<name> or container:<name>"},"exclude":{"type":"array","items":{"type":"string"},"description":"Mounts to leave out: /path, or container:/path in a stack, e.g. /downloads or sonarr:/tv. Replaces the saved list; [] empties it"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Files and folders inside the mounts to leave out, as in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack. Replaces the saved list; [] empties it"},"quiesce_mode":{"type":"string","enum":["","auto","live","pause","stop"],"description":"What happens to running containers. Empty: no wish"},"include_image":{"type":"string","enum":["","auto","always","never"],"description":"Save the image itself. Empty: no wish"},"media_ok":{"type":"boolean","description":"true: its media mounts are wanted in the backup, so the web page stops asking"},"skip_media":{"type":"boolean","description":"true: find the mounts that look like media or downloads (looks_like_media in ddd_list_containers), add them to exclude, and clear media_ok"},"reset":{"type":"boolean","description":"true: forget everything saved for this target, also its commands. Other fields of the same call then start afresh"},"pre_exec":{"type":"string","description":"Command to run with sh inside the container before a backup; only for container:<name>. If it fails there is no backup. Empty removes it. Needs confirm:true"},"post_exec":{"type":"string","description":"Command to run after a backup, always tried. Empty removes it. Needs confirm:true"},"exec_timeout_s":{"type":"integer","minimum":0,"description":"How long each command may take, 0 for the usual time"},"confirm":{"type":"boolean","description":"Must be true to change pre_exec or post_exec. Not needed for anything else"}},"required":["target"],"additionalProperties":false}},
+{"name":"ddd_run_schedule","description":"[Safe non-destructive] Run a scheduled backup job now and wait for its result, so there is nothing to poll. It takes as long as the backup does. Refused while the job is already waiting or running. Old backups of the job are removed by its retention, as after every run.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"ID of the job, from ddd_list_schedules"}},"required":["id"],"additionalProperties":false}},
+{"name":"ddd_create_schedule","description":"[Safe non-destructive] Create a backup job for one container or stack, a chosen list, or everything. Its parts are backed up one after the other (interval like 6h/daily or 5-field cron like '0 3 * * *') with retention by number (keep_last) and by age (keep_daily, keep_weekly, keep_monthly, keep_yearly). It follows the backup settings of each container and stack (ddd_set_container_settings), so set those first.","inputSchema":{"type":"object","properties":{"target_kind":{"type":"string","enum":["container","stack","list","all"],"description":"container or stack: one, named by target_name. list: everything in targets. all: every stack and container, also those added later, except what is in skip."},"target_name":{"type":"string"},"targets":{"type":"array","items":{"type":"string"},"description":"For list: stack:<name> or container:<name>"},"skip":{"type":"array","items":{"type":"string"},"description":"For all: stack:<name> or container:<name> to leave out"},"name":{"type":"string","description":"What to call this job"},"schedule":{"type":"string","description":"Interval (e.g. 6h, 24h, daily) or 5-field cron (e.g. 0 3 * * *)"},"keep_last":{"type":"integer","minimum":0,"description":"Number of newest archives to retain (default 7)"},"keep_daily":{"type":"integer","minimum":0,"description":"Also keep the newest archive of each of the last N days that have one (default 0). keep_weekly, keep_monthly and keep_yearly work the same; an archive stays if any rule keeps it, and with 0 for all of them everything stays"},"keep_weekly":{"type":"integer","minimum":0},"keep_monthly":{"type":"integer","minimum":0},"keep_yearly":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0,"maximum":5,"description":"How often to try again what failed, after 5, 15 and then 45 minutes (default 2)"},"style":{"type":"string","enum":["full","changes"],"description":"changes: save only what changed since the last full backup. Small, but a restore needs that full archive too. Default full"},"quiesce_mode":{"type":"string","enum":["auto","live","pause","stop"],"description":"What happens to running containers. auto (default): nothing stops unless its data needs it"},"include_image":{"type":"string","enum":["auto","always","never"],"description":"Save the image itself. auto (default): only when no registry offers it"},"offsite":{"type":"boolean","description":"Copy the backups to the S3 bucket, if one is set. Default true"},"ping_url":{"type":"string","description":"A monitor that hears how each run went and raises the alarm when none comes: a Healthchecks.io ping address or an Uptime Kuma push address"},"exclude":{"type":"array","items":{"type":"string"},"description":"Job-specific override: mounts that only this job leaves out, on top of the saved backup settings. /path, or container:/path in a stack. For media, downloads and caches use ddd_set_container_settings instead, so that manual backups and the web page leave them out too"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Job-specific override: files and folders inside the mounts that only this job leaves out, on top of the saved backup settings. As in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack. For what is never worth a backup use ddd_set_container_settings instead"}},"required":["target_kind","schedule"]}},
 {"name":"ddd_list_offsite","description":"[Read-only] List the archives in the offsite storage (an S3 bucket or a WebDAV folder), whether each is also in the backup folder (here), and which local archives still wait to be copied.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"ddd_fetch_offsite","description":"[Safe non-destructive] Bring an archive back from the offsite storage into the backup folder, together with the full backup it builds on. Then restore it like any other. Never overwrites a file.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string","description":"A name from ddd_list_offsite"}},"required":["archive_filename"]}},
 {"name":"ddd_delete_schedule","description":"[Safe non-destructive] Delete a backup schedule by its ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
@@ -254,6 +333,7 @@ pub fn is_readonly_mcp_tool(tool_name: str) -> bool {
         || tool_name == "ddd_browse_backup"
         || tool_name == "ddd_preflight_restore"
         || tool_name == "ddd_list_schedules"
+        || tool_name == "ddd_get_container_settings"
         || tool_name == "ddd_audit_log"
         || tool_name == "ddd_list_offsite"
 }
@@ -379,19 +459,32 @@ pub fn record_audit(ctx: McpContext, action: str, target: str, ok: bool, detail:
     })
 }
 
+fn run_answer(ran: Result<ddd.state.JobRecord, str>) -> (bool, str) {
+    match ran { .Ok(job) => ddd.server.tool_answer(job.id, .Some(job.clone())), .Err(e) => (false, error_json(e)) }
+}
+
 /// One request to a process of its own, which changes the jobs on disk.
 pub fn handle_mcp_jsonrpc(raw_json: str, ctx: McpContext) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
-    handle_mcp_request(raw_json, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => ddd.state.change_jobs_on_disk(ctx.backup_dir, c) })
+    handle_mcp_request(
+        raw_json,
+        ctx,
+        { (c: ddd.state.JobChange) -> (bool, bool) => ddd.state.change_jobs_on_disk(ctx.backup_dir, c) },
+        { (c: ddd.state.SettingsChange) -> str => ddd.state.change_container_settings(ctx.backup_dir, c) },
+        { (sid: str) -> (bool, str) => run_answer(ddd.server.run_schedule_here(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, ctx.place, ddd.zones.Zone.utc(), sid, ctx.actor)) },
+    )
 }
 
 /// Pure JSON-RPC 2.0 MCP request handler.
 /// Returns `Option<str>`: `.None` for notifications (no response required), `.Some(json)` for requests.
 /// The server keeps the jobs in memory, so `change_jobs` is for whoever holds them. It answers whether anything changed
-/// and whether that is saved.
+/// and whether that is saved. `change_settings` answers with an error text. `run_schedule` starts a job, waits for its end
+/// and answers whether it is complete, and what to tell.
 pub fn handle_mcp_request(
     raw_json: str,
     ctx: McpContext,
     change_jobs: |ddd.state.JobChange| -> (bool, bool),
+    change_settings: |ddd.state.SettingsChange| -> str,
+    run_schedule: |str| -> (bool, str),
 ) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     let val = try { std.json.Value.parse(raw_json)? } catch {
         _ => return .Some(rpc_error("null", -32700i64, "Parse error: invalid JSON"))
@@ -581,6 +674,14 @@ pub fn handle_mcp_request(
         return .Some(tool_result_text(resp_id, "{\"ok\":true,\"schedules\":${std.json.encode(items)}}", false))
     }
 
+    if tool_name == "ddd_get_container_settings" {
+        let (target, bad) = match maybe_str(args, "target") { .Ok(t) => ((t ?? "").trim(), ""), .Err(e) => ("", e) }
+        if bad.is_empty() && !target.is_empty() && !ddd.cli.is_target(target) { bad = "'${target}' ${ddd.cli.TARGET_HELP}" }
+        record_mcp_audit(ctx, tool_name, if target.is_empty() { "container settings" } else { target.clone() }, bad.is_empty(), bad)
+        if !bad.is_empty() { return .Some(tool_result_text(resp_id, error_json(bad), true)) }
+        return .Some(tool_result_text(resp_id, saved_settings_json(ctx, target, []), false))
+    }
+
     if tool_name == "ddd_audit_log" {
         let limit = get_ju64(args, "limit", 50u64)
         let all = ddd.state.load_audit(ctx.backup_dir)
@@ -671,6 +772,45 @@ pub fn handle_mcp_request(
         record_mcp_audit(ctx, tool_name, fname, res.ok, "sandbox container restore -> ${res.restored_container_name}")
         record_mcp_restore(ctx, res)
         return .Some(tool_result_text(resp_id, std.json.encode(res), !res.ok))
+    }
+
+    if tool_name == "ddd_set_container_settings" {
+        let (c, skip_media) = match settings_change(args) {
+            .Ok(asked) => asked,
+            .Err(e) => {
+                record_audit(ctx, "container_settings", get_jstr(args, "target"), false, e)
+                return .Some(tool_result_text(resp_id, error_json(e), true))
+            }
+        }
+        let notes = Vec.new<str>()
+        let bad = ""
+        // Docker is asked before the settings are locked, for it can be slow.
+        match ddd.cli.look_at_docker(ctx) {
+            .Some(snap) => {
+                let left_out = ddd.state.with_change(ddd.state.settings_of(ddd.state.load_container_settings(ctx.backup_dir), c.target), c).exclude
+                match ddd.cli.media_mounts(snap, c.target, left_out) {
+                    .Some(found) => {
+                        notes = ddd.cli.unknown_mounts(snap, c.target, c.exclude ?? [])
+                        if skip_media && found.is_empty() { notes.push("${c.target} has no other mounts that look like media or downloads") }
+                        if skip_media { c.skip = found }
+                    }
+                    .None => if skip_media { bad = "There is no ${c.target} right now, so its media cannot be found. Name the mounts with exclude" } else { notes.push("There is no ${c.target} right now") },
+                }
+            }
+            .None => if skip_media { bad = ddd.cli.NO_DOCKER.clone() },
+        }
+        if bad.is_empty() { bad = change_settings(c) }
+        record_audit(ctx, "container_settings", c.target, bad.is_empty(), if bad.is_empty() { "Backup settings changed" } else { bad.clone() })
+        if !bad.is_empty() { return .Some(tool_result_text(resp_id, error_json(bad), true)) }
+        return .Some(tool_result_text(resp_id, saved_settings_json(ctx, c.target, notes), false))
+    }
+
+    if tool_name == "ddd_run_schedule" {
+        let sid = get_jstr(args, "id").trim()
+        if sid.is_empty() { return .Some(tool_result_text(resp_id, error_json("Missing id. ddd_list_schedules shows the id of each job"), true)) }
+        let (ok, body) = run_schedule(sid)
+        record_mcp_audit(ctx, tool_name, sid, ok, if ok { "complete" } else { "not complete" })
+        return .Some(tool_result_text(resp_id, body, !ok))
     }
 
     if tool_name == "ddd_create_schedule" {
@@ -851,6 +991,7 @@ pub fn run_mcp_stdio(
         place: ddd.offsite.Place.from_env(self_cfg.ca_file),
         actor: "stdio-mcp",
     }
+    let zone = ddd.zones.find(std.sys.Env.var("TZ") ?? "") ?? ddd.zones.Zone.utc()
     let reader = std.io.StdinLineReader.new(std.io.Options {})
     while true {
         let line_opt: Option<str> = try { reader.next_line()? } catch { _ => break }
@@ -859,7 +1000,14 @@ pub fn run_mcp_stdio(
             .None => break,
         }
         if line.is_empty() { continue }
-        if handle_mcp_request(line, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => ddd.state.ask_for_change(backup_dir, c, 100u64) }) is .Some(resp) {
+        let answer = handle_mcp_request(
+            line,
+            ctx,
+            { (c: ddd.state.JobChange) -> (bool, bool) => ddd.state.ask_for_change(backup_dir, c, ddd.state.PATIENCE) },
+            { (c: ddd.state.SettingsChange) -> str => ddd.state.change_container_settings(backup_dir, c) },
+            { (sid: str) -> (bool, str) => run_answer(ddd.server.run_schedule_beside(sock_path, ctx.self_cfg, backup_dir, ctx.place, zone, sid, ctx.actor)) },
+        )
+        if answer is .Some(resp) {
             let one_line = strip_newlines(resp)
             let out_line = "${one_line}\n"
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(out_line).view_of())? } catch { _ => break }

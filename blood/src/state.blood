@@ -427,6 +427,52 @@ pub fn save_container_settings(backup_dir: str, asked: ContainerSettings) -> str
     if save_all_container_settings(backup_dir, all) { "" } else { "The backup folder is not writable" }
 }
 
+/// Which settings of a container or stack to change. What is not named stays as it is.
+pub struct SettingsChange {
+    target: str,
+    reset: bool = false,   // begin with nothing instead of what is saved
+    confirm: bool = false, // needed to change a command, for it runs inside the container
+    exclude: Option<Vec<str>> = .None,
+    leave_out: Option<Vec<str>> = .None,
+    skip: Vec<str> = [],   // mounts to leave out as well
+    quiesce_mode: Option<str> = .None,
+    include_image: Option<str> = .None,
+    media_ok: Option<bool> = .None,
+    pre_exec: Option<str> = .None,
+    post_exec: Option<str> = .None,
+    exec_timeout_s: Option<u64> = .None,
+}
+
+/// The settings after a change.
+pub fn with_change(old: ContainerSettings, c: SettingsChange) -> ContainerSettings {
+    let s = if c.reset { ContainerSettings { target: c.target.clone() } } else { old.clone() }
+    if c.exclude is .Some(v) { s.exclude = v.clone() }
+    for m in c.skip { if !s.exclude.contains(m) { s.exclude.push(m.clone()) } }
+    if c.leave_out is .Some(v) { s.leave_out = v.clone() }
+    if c.quiesce_mode is .Some(v) { s.quiesce_mode = v.clone() }
+    if c.include_image is .Some(v) { s.include_image = v.clone() }
+    if c.media_ok is .Some(v) { s.media_ok = v }
+    // The mark that stands for a command means the one that is there.
+    if c.pre_exec is .Some(v) { s.pre_exec = if v == ddd.notify.KEPT { old.pre_exec.clone() } else { v.clone() } }
+    if c.post_exec is .Some(v) { s.post_exec = if v == ddd.notify.KEPT { old.post_exec.clone() } else { v.clone() } }
+    if c.exec_timeout_s is .Some(v) { s.exec_timeout_s = v }
+    s
+}
+
+pub fn settings_of(all: Vec<ContainerSettings>, target: str) -> ContainerSettings {
+    for s in all { if s.target == target { return s.clone() } }
+    ContainerSettings { target: target.clone() }
+}
+
+/// Change the saved settings of one container or stack. Returns an error text.
+pub fn change_container_settings(backup_dir: str, c: SettingsChange) -> str needs { std.sys.Fs } {
+    let old = settings_of(load_container_settings(backup_dir), c.target)
+    let next = with_change(old, c)
+    let new_command = (c.pre_exec is .Some(_) && next.pre_exec != old.pre_exec) || (c.post_exec is .Some(_) && next.post_exec != old.post_exec)
+    if new_command && !c.confirm { return "Safety guard: pre_exec and post_exec are commands that run inside the container, so changing them requires explicit confirm:true. Nothing was changed" }
+    save_container_settings(backup_dir, next)
+}
+
 pub fn load_settings(backup_dir: str) -> AppSettings needs { std.sys.Fs } {
     let path = "${backup_dir}/.ddd/settings.json"
     let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return AppSettings {} }
@@ -1075,6 +1121,9 @@ pub fn change_jobs_on_disk(backup_dir: str, c: JobChange) -> (bool, bool) needs 
 
 fn asks_dir(backup_dir: str) -> str { "${backup_dir}/.ddd/asks" }
 
+/// How long to wait for the server, in tenths of a second.
+pub const PATIENCE: u64 = 100u64
+
 /// Why a question to the server has no answer.
 pub enum Unheard {
     Nobody // no server is running, and the question is withdrawn
@@ -1114,6 +1163,7 @@ pub fn ask_for_change(backup_dir: str, c: JobChange, patience: u64) -> (bool, bo
 pub struct RunAsk {
     run: str = "", // id of a schedule
     job: str = "", // id of a job
+    by: str = "cli", // who asks
 }
 
 @derive(std.Json)

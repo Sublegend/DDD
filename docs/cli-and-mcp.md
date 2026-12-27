@@ -167,9 +167,21 @@ Every MCP invocation is logged to `/backups/.ddd/audit.jsonl`.
 
 | Tier | Tools | Guardrails |
 |---|---|---|
-| **Read-only** | `ddd_health`, `ddd_list_containers`, `ddd_list_backups`, `ddd_inspect_backup`, `ddd_browse_backup`, `ddd_preflight_restore`, `ddd_list_schedules`, `ddd_audit_log`, `ddd_list_offsite` | Allowed with `DDD_READONLY_TOKEN` |
-| **Non-destructive** | `ddd_backup_container`, `ddd_backup_stack`, `ddd_restore_sandbox`, `ddd_create_schedule`, `ddd_delete_schedule`, `ddd_fetch_offsite` | Requires full access (`DDD_API_TOKEN` or stdio) |
+| **Read-only** | `ddd_health`, `ddd_list_containers`, `ddd_list_backups`, `ddd_inspect_backup`, `ddd_browse_backup`, `ddd_preflight_restore`, `ddd_list_schedules`, `ddd_get_container_settings`, `ddd_audit_log`, `ddd_list_offsite` | Allowed with `DDD_READONLY_TOKEN` |
+| **Non-destructive** | `ddd_backup_container`, `ddd_backup_stack`, `ddd_restore_sandbox`, `ddd_set_container_settings`, `ddd_create_schedule`, `ddd_run_schedule`, `ddd_delete_schedule`, `ddd_fetch_offsite` | Requires full access (`DDD_API_TOKEN` or stdio) |
 | **Destructive** | `ddd_restore_files`, `ddd_restore_inplace`, `ddd_delete_backup` | Requires `"confirm": true`; blocked under `DDD_READONLY_TOKEN` |
+
+Setting up backups over MCP takes the same steps as [the command line](#set-up-from-the-command-line):
+
+| Tool | What it does |
+|---|---|
+| `ddd_get_container_settings` | Shows all saved backup settings, or those of one `target` (`stack:<name>` / `container:<name>`). A read-only token sees `********` in place of hook commands |
+| `ddd_set_container_settings` | Changes only the settings it names: `exclude`, `leave_out`, `quiesce_mode`, `include_image`, `media_ok`, and hooks. `skip_media: true` finds the media and download mounts and leaves them out; `reset: true` forgets everything saved for the target |
+| `ddd_run_schedule` | Runs a job by its `id` and answers when it is over, with the result. Set your client's timeout to the length of the backup |
+
+- `exclude` and `leave_out` replace the saved list; `[]` empties it. Exclusions belong here, not in `ddd_create_schedule`, where they count for that one job only.
+- `pre_exec` and `post_exec` run commands inside the container, so changing them requires `"confirm": true`. Calls that don't name them keep them.
+- With a running DDD, `ddd_run_schedule` goes through its queue over HTTP and stdio alike, so the Web UI shows the progress. Without one, the stdio server runs the job itself after 10 seconds.
 
 ---
 

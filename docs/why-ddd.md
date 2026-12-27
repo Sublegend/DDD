@@ -56,7 +56,7 @@ An unread archive is a hope, not a backup:
 ### 6. Native AI Agent & MCP Interface
 Built into the same `FROM scratch` binary with no Node sidecar:
 - **MCP JSON-RPC 2.0** over Streamable HTTP (`POST /mcp`) and stdio (`/ddd mcp`), plus `GET /llms.txt`.
-- **18 safety-tiered tools** (read-only, non-destructive, and `confirm: true` destructive), secret-redacting `DDD_READONLY_TOKEN` access, synchronous `?wait=true` REST endpoints, and a full `audit.jsonl` trail. See [CLI, REST API & MCP](cli-and-mcp.md).
+- **21 safety-tiered tools** (read-only, non-destructive, and `confirm: true` destructive), secret-redacting `DDD_READONLY_TOKEN` access, synchronous `?wait=true` REST endpoints, and a full `audit.jsonl` trail. See [CLI, REST API & MCP](cli-and-mcp.md).
 
 ---
 
