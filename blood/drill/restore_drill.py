@@ -870,6 +870,90 @@ def scenario_db_helper():
                 expect(f"and the database is as it was {what} ({how})", sql("select v from t"), "1")
 
 
+def shared_stack(first, last, db_mounts, image="postgres:15-alpine", **options):
+    """A stack q whose services q-ready-1 and q-late-1 have mounts of the database `two` between them. Returns its backup."""
+    label = lambda s, *more: [x for l in ("project=q", f"service={s}", *more) for x in ("--label", f"com.docker.compose.{l}")]
+    helper = lambda s, mounts, *more: docker("dst", "run", "-d", "--init", "--name", f"q-{s}-1", *label(s, *more), *mounts, "alpine:3.19", "sleep", "infinity")
+    names = ["two"]
+    if first:
+        helper("ready", first)
+        names.append("q-ready-1")
+    docker("dst", "run", "-d", "--name", "two", *label("db", *(["depends_on=ready:service_started:false"] if first else [])), *db_mounts, "-e", "POSTGRES_PASSWORD=x", image)
+    if last:
+        helper("late", last, "depends_on=db:service_started:false")
+        names.append("q-late-1")
+    two_ready()
+    two_sql("create table t as select 1 as v")
+    return api("dst", "POST", "/api/backup/stack?sync=1", {"stack": "q", "containers": names, **options})["archive_name"]
+
+
+def two_ready():
+    wait("the database", lambda: docker("dst", "exec", "two", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"))
+
+
+def two_sql(q):
+    return docker("dst", "exec", "two", "psql", "-U", "postgres", "-Atc", q, check=False)
+
+
+def restore_shared(name, archive, **options):
+    docker("dst", "rm", "-f", "two", "q-ready-1", "q-late-1", check=False)
+    r = api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": archive, "mode": "direct", **options})
+    check(f"{name}: the stack is restored", r.get("ok"), r.get("error"))
+    if r.get("ok"):
+        two_ready()
+        expect(f"{name}: the database is as it was", two_sql("select v from t"), "1")
+    return r
+
+
+def scenario_db_helper_above():
+    """A service of the stack has the folder of the database, and one above a folder of it. The outer one is filled first."""
+    for name, first in (("a folder above the database", ["-v", "/srv/app:/app", "-v", "/srv/app/pgdata:/d"]),
+                        ("a folder above another one of it", ["-v", "/srv/app/conf:/conf", "-v", "/srv/app/pgdata:/d"])):
+        reset("dst")
+        on("dst", "sh", "-c", "rm -rf /srv/app; mkdir -p /srv/app/pgdata /srv/app/conf/pg; echo old > /srv/app/conf/f; echo old > /srv/app/conf/pg/f")
+        a = shared_stack(first, [], ["-v", "/srv/app/conf/pg:/conf", "-v", "/srv/app/pgdata:/var/lib/postgresql/data"])
+        for what in ("over the old", "on an empty computer"):
+            two_sql("update t set v = 3")
+            docker("dst", "rm", "-f", "two", "q-ready-1", check=False)
+            on("dst", "sh", "-c", "echo changed | tee /srv/app/conf/f > /srv/app/conf/pg/f" if what == "over the old" else "rm -rf /srv/app")
+            restore_shared(f"{name}, {what}", a, replace_folders=what == "over the old")
+            expect(f"{name}, {what}: and so is all beside it", on("dst", "sh", "-c", "cat /srv/app/conf/f /srv/app/conf/pg/f; ls -A /srv/app", check=False).split(), ["old", "old", "conf", "pgdata"])
+    on("dst", "rm", "-rf", "/srv/app")
+
+
+def scenario_db_helper_late():
+    """A service after the database has its volume too. An old Docker leaves the database for last when the volume exists."""
+    reset("dst")
+    a = shared_stack([], ["-v", "qdata:/d"], ["-v", "qdata:/var/lib/postgresql/data"])
+    for how in ("undo", "auto"):
+        two_sql("update t set v = 3")
+        restore_shared(f"a helper after its database ({how})", a, if_one_fails=how)
+
+
+def scenario_db_helper_version():
+    """Only the image tells that the files do not open and the dump is needed, and a service before has the same volume."""
+    reset("dst")
+    need("dst", "postgres:15-alpine")
+    need("dst", "postgres:16-alpine")
+    docker("dst", "tag", "postgres:15-alpine", "mydb:latest")
+    a = shared_stack(["-v", "qdata:/d"], [], ["-v", "qdata:/var/lib/postgresql/data"], "mydb:latest", include_image="never", quiesce="stop")
+    docker("dst", "rm", "-f", "two", "q-ready-1")
+    docker("dst", "rmi", "-f", image_id("postgres:15-alpine"))  # with every name it has
+    docker("dst", "tag", "postgres:16-alpine", "mydb:latest")
+    for what in ("on an empty computer", "over the old volume"):
+        docker("dst", "rm", "-f", "two", "q-ready-1", check=False)
+        if what != "over the old volume":
+            docker("dst", "volume", "rm", "qdata")
+        r = restore_shared(f"a newer server, {what}", a)
+        check(f"a newer server, {what}: the dump was used", "rebuilt from its dump" in str(r), [(x.get("image"), x.get("warnings"), x.get("logs")) for x in r.get("restored_services", [])])
+        two_sql("update t set v = 3")
+    docker("dst", "rm", "-f", "two", "q-ready-1", check=False)
+    docker("dst", "volume", "rm", "qdata")
+    r = api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": a, "mode": "direct", "if_one_fails": "keep"})
+    check("one service after the other, that is refused", not r.get("ok") and "if_one_fails" in r.get("error", ""), r)
+    need("dst", "postgres:15-alpine")
+
+
 def scenario_live_drive():
     """A volume here can be a network drive although the backup holds files for it. Nothing is written there."""
     reset("dst")
@@ -2954,7 +3038,7 @@ def scenario_sandbox_lifecycle():
 
 
 NEEDS = {"connections": "", "sandbox_lifecycle": "", "metrics": "", "hooks": "", "webdav": "", "config": "", "patterns": "", "rehearsal": "", "rot": "", "cli": "", "files": "", "files_encrypted": "", "offsite": "", "ages": "", "encrypted": "", "messages": "", "failed_dump": "", "retries": "", "unmounted": "", "mcp": "", "changes": "", "changes_stack": "", "jobs": "", "small_databases": "", "mongo": "", "makers": "", "versions": "", "own_image": "", "beside": None, "db_choice": None, "direct": "stack", "sandbox": "stack", "compose": "stack", "single": None, "single_compose": "web", "again": "web",
-         "moved": "web", "nested": None, "pick": None, "app_folder": "", "network_drive": "", "live_drive": "", "inside": "", "db_part": "", "db_folder": "", "db_twice": "", "db_twice_volumes": "", "db_helper": "", "left_out": ""}
+         "moved": "web", "nested": None, "pick": None, "app_folder": "", "network_drive": "", "live_drive": "", "inside": "", "db_part": "", "db_folder": "", "db_twice": "", "db_twice_volumes": "", "db_helper": "", "db_helper_above": "", "db_helper_late": "", "db_helper_version": "", "left_out": ""}
 
 
 # None: works with the archives of the shared stack; "": brings everything itself; else the archive to carry over.

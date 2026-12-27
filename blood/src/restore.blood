@@ -446,6 +446,7 @@ struct StackPart {
     older: Vec<Older>,
     as_is: Vec<str>,    // folders of the host that no service of this restore writes to
     inside: Vec<ddd.tar_gzip.Inside>, // folders of the host that this restore fills, and what was left out of them
+    leave: Vec<str>,    // volumes and folders that a service of this restore loads its database into: no other one fills them
 }
 
 /// One container on its way back, from the first check to its start.
@@ -886,7 +887,7 @@ pub fn restore_archive(
     let scan = scan_backup(self_cfg.backup_dir, req.archive_filename, bases, false)
     let shared = Vec.new<Prepared>()
     let mounts = Vec.new<ddd.golden_record.TargetMount>()
-    let alone = StackPart { in_stack: false, networks: [], network_mode: "", image_archive: base_file(self_cfg.backup_dir, bases, scan.base_archive, scan.base_member, scan.base_image), base_path: base_file(self_cfg.backup_dir, bases, scan.base_archive, scan.base_member, "-"), older: older, as_is: [], inside: [] }
+    let alone = StackPart { in_stack: false, networks: [], network_mode: "", image_archive: base_file(self_cfg.backup_dir, bases, scan.base_archive, scan.base_member, scan.base_image), base_path: base_file(self_cfg.backup_dir, bases, scan.base_archive, scan.base_member, "-"), older: older, as_is: [], inside: [], leave: [] }
     let res = restore_scanned(sock_path, self_cfg, path, scan, req, alone, mut shared, mut mounts)
     end_turn(lock)
     for l in res.logs { said.push(l.clone()) }
@@ -1268,7 +1269,7 @@ fn fill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd.tar_
         let err = ddd.docker_api.create_volume(sock_path, dump_volume(u.stage), helper_labels(self_cfg))
         if !err.is_empty() { return "The volume for the database dump could not be created: ${err}" }
     }
-    u.plan = plan_mounts(sock_path, self_cfg, u.req, u.gr, scan, u.safe, u.db, u.orig_name, u.target, u.clone, u.sandbox_id, mut shared, mut u.r)
+    u.plan = plan_mounts(sock_path, self_cfg, u.req, u.gr, scan, u.safe, u.db, u.orig_name, u.target, u.clone, u.sandbox_id, u.part.leave, mut shared, mut u.r)
     if !u.plan.error.is_empty() { return u.plan.error.clone() }
     keep_left_out(mut u.plan, u.gr, scan, u.safe, u.part, !u.group.is_empty())
     if u.req.mode == "direct" && !u.clone { 
@@ -1545,6 +1546,8 @@ fn supports_subpath(sock_path: str) -> bool needs { std.sys.Net } {
     pair.before != "1" || minor >= 45u64
 }
 
+const DUMP_TOO_LATE: str = "The database is loaded from a dump, into a volume or folder that a service before it has filled already. Restore the stack with if_one_fails \"undo\", which leaves that place to the database"
+
 /// Decide where every mount goes, create the volumes, and list the work for the worker.
 fn plan_mounts(
     sock_path: str,
@@ -1558,6 +1561,7 @@ fn plan_mounts(
     target_name: str,
     clone: bool,
     sandbox_id: str,
+    leave: Vec<str>, // as in `StackPart`
     mut shared: Vec<Prepared>,
     mut r: RestoreResult,
 ) -> MountPlan needs { std.sys.Net } {
@@ -1645,6 +1649,7 @@ fn plan_mounts(
             p.mounts.push(ddd.golden_record.TargetMount { kind: "bind", source: host.clone(), destination: m.destination.clone(), read_only: m.read_only || own, propagation: m.propagation.clone() })
             r.restored_volumes.push(host.clone())
             if place.as_is { continue }
+            if !is_db && leave.contains(host) { continue }
             // Services can share a folder, or mount a folder and one inside it.
             let done = false
             let covered = false
@@ -1658,6 +1663,7 @@ fn plan_mounts(
                     inner.push(below.to_owned())
                 }
             }
+            if done && is_db && (archived || db.skip == ".") { p.error = DUMP_TOO_LATE; return p }
             if done { continue }
             shared.push(Prepared { source: "host:${host}", target: host.clone(), filled: true })
             // What an earlier service put into this folder came from this backup as well, and so did a folder inside it.
@@ -1754,7 +1760,8 @@ fn plan_mounts(
         }
         let vol = shared[slot].target.clone()
         r.restored_volumes.push(vol.clone())
-        if (archived || is_db) && !shared[slot].filled {
+        if shared[slot].filled && is_db && (archived || db.skip == ".") { p.error = DUMP_TOO_LATE; return p }
+        if (archived || is_db) && !shared[slot].filled && (is_db || !leave.contains("${if is_volume { "volume" } else { "bind" }}:${m.source}")) {
             shared[slot].filled = true
             // Seen through a subpath, old contents beside it are out of the way.
             if is_db && db.skip == "." && m.subpath.is_empty() {
@@ -2953,6 +2960,7 @@ fn is_service_selected(name: str, selected: Vec<str>) -> bool {
 
 struct StackMember {
     dump_at: str, // the volume or folder of the host that its database is loaded into from a dump
+    maybe_at: str, // the same, when only the image can tell whether the dump is needed
     places: Vec<str>, // volumes and folders of the host that it fills
     name: str,
     service: str,
@@ -3012,6 +3020,7 @@ pub fn restore_stack_and_tell(
 /// One service of a stack and how it is restored.
 struct StackJob {
     dump_at: str, // as in `StackMember`
+    maybe_at: str,
     places: Vec<str>,
     needs_first: Vec<ddd.golden_record.DependsOnEntry>,
     member: u64, // its place in the list of scans
@@ -3110,15 +3119,11 @@ fn restore_together(
         if !subpaths && cannot_keep(under[i].gr, under[i].db, existing) { last.push(i) } else { order.push(i) }
     }
     for i in last { order.push(i) }
-    let dumps = Vec.new<str>()
-    let filled_by = Vec.new<Vec<str>>()
-    for j in jobs { dumps.push(j.dump_at.clone()); filled_by.push(j.places.clone()) }
-    let early = dumps_in_use(dumps, filled_by)
-    let rest = Vec.new<u64>()
-    for i in order { if !early.contains(i) { rest.push(i) } }
-    order = early
-    for i in rest { order.push(i) }
     order = outer_first(order, jobs)
+    // Others can have the place of a database too, before or after it. Only the database knows about the dump.
+    let leave = Vec.new<str>()
+    for i in 0u64..n { if under[i].db.use_dump { leave.push(if jobs[i].dump_at.is_empty() { jobs[i].maybe_at.clone() } else { jobs[i].dump_at.clone() }) } }
+    for u in mut under { u.part.leave = leave.clone() }
     let made = Vec.new<str>()
     for k in before..nets.have.len() { made.push(nets.have[k].clone()) }
 
@@ -3175,8 +3180,8 @@ fn restore_together(
     (0u64, "", false)
 }
 
-/// The services whose database is loaded from a dump into a place that an earlier service fills too. Whoever comes first
-/// fills it, and that has to be the one that knows about the dump.
+/// The services whose database is loaded from a dump into a place that an earlier service fills too. One service after the
+/// other, that one would start on what is not there yet.
 pub fn dumps_in_use(dumps: Vec<str>, places: Vec<Vec<str>>) -> Vec<u64> {
     let out = Vec.new<u64>()
     for i in 0u64..dumps.len() {
@@ -3307,6 +3312,8 @@ fn restore_stack_steps(
             if b.has_data && req.replace_folders && !b.place.host.is_empty() && !b.place.as_is { replaces = true }
         }
         let dump_at = ""
+        let maybe_at = ""
+        let by_dump = if db.use_dump || req.db_source != "auto" { db.clone() } else { plan_database(gr, scan, ddd.orchestrator.mount_safe_names(ddd.golden_record.read_mounts(gr)), RestoreRequest { archive_filename: "", db_source: "dump" }) }
         let places = Vec.new<str>()
         let own_mounts = ddd.golden_record.read_mounts(gr)
         let own_safe = ddd.orchestrator.mount_safe_names(own_mounts)
@@ -3317,7 +3324,7 @@ fn restore_stack_steps(
             let kind = if m.mount_type == "volume" { "volumes" } else { "binds" }
             let saved = scan.dir_mounts.contains("data/${kind}/${own_safe[i]}")
             if saved { places.push(place.clone()) }
-            if db.use_dump && db.mount == i && (saved || db.skip == ".") { dump_at = place }
+            if by_dump.use_dump && by_dump.mount == i && (saved || by_dump.skip == ".") { if db.use_dump { dump_at = place } else { maybe_at = place } }
         }
         for b in move planned { binds.push(move b) }
         if suffix.is_empty() {
@@ -3341,7 +3348,7 @@ fn restore_stack_steps(
         })
         scans.push(scan.clone())
         lists.push(move listed_files)
-        members.push(StackMember { dump_at: dump_at, places: move places, name: mem.name.clone(), service: service, path: path, scan: move scan })
+        members.push(StackMember { dump_at: dump_at, maybe_at: maybe_at, places: move places, name: mem.name.clone(), service: service, path: path, scan: move scan })
     }
     let bases = "${stage}/base"
     let base_err = fetch_bases(self_cfg.backup_dir, bases, scans)
@@ -3453,6 +3460,7 @@ fn restore_stack_steps(
         for b in binds { if b.service == mem.name && b.has_data && !b.place.as_is && !b.place.host.is_empty() { hosts.push(b.place.host.clone()) } }
         jobs.push(StackJob {
             dump_at: mem.dump_at.clone(),
+            maybe_at: mem.maybe_at.clone(),
             places: mem.places.clone(),
             hosts: move hosts,
             needs_first: oi.depends_on.clone(),
@@ -3460,21 +3468,22 @@ fn restore_stack_steps(
             record: records[pos].clone(),
             path: mem.path.clone(),
             sub: sub_req,
-            part: StackPart { in_stack: true, networks: move networks, network_mode: mode, image_archive: image_archive, base_path: base_file(self_cfg.backup_dir, bases, mem.scan.base_archive, mem.scan.base_member, "-"), older: older.clone(), as_is: as_is.clone(), inside: inside.clone() },
+            part: StackPart { in_stack: true, networks: move networks, network_mode: mode, image_archive: image_archive, base_path: base_file(self_cfg.backup_dir, bases, mem.scan.base_archive, mem.scan.base_member, "-"), older: older.clone(), as_is: as_is.clone(), inside: inside.clone(), leave: [] },
             notes: notes,
         })
         svc_map.push(ddd.golden_record.SvcTargetMapping { service_name: mem.service.clone(), orig_name: oi.name.clone(), restored_name: target, restored_id: "" })
     }
 
-    // Only when all is unpacked before anything starts can the database go before a service that it waits for.
+    // Only when all is unpacked before anything starts can a service come before the database whose place it shares.
     let dumps = Vec.new<str>()
     let filled_by = Vec.new<Vec<str>>()
-    for j in jobs { dumps.push(j.dump_at.clone()); filled_by.push(j.places.clone()) }
+    let maybe = Vec.new<str>()
+    for j in jobs { dumps.push(j.dump_at.clone()); maybe.push(j.maybe_at.clone()); filled_by.push(j.places.clone()) }
     let early = dumps_in_use(dumps, filled_by)
     if !early.is_empty() && req.if_one_fails == "keep" {
         return stack_failure(req, stack_name, "${ordered[early[0u64]].name}: its database is loaded from a dump, into a volume or folder that a service before it uses as well. Restore with if_one_fails \"undo\", or take the copied files of the database (db_source \"files\")")
     }
-    let together = req.if_one_fails == "undo" || (req.if_one_fails == "auto" && (replaces || !early.is_empty()))
+    let together = req.if_one_fails == "undo" || (req.if_one_fails == "auto" && (replaces || !early.is_empty() || !dumps_in_use(maybe, filled_by).is_empty()))
     let under = Vec.new<Underway>()
     if together {
         let (who, err, undone) = restore_together(sock_path, self_cfg, jobs, scans, existing, mut nets, mut shared, mut under, on_step)
