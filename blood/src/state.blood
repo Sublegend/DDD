@@ -341,21 +341,29 @@ pub fn upsert_job(mut st: AppState, move job: JobRecord) {
 /// Every write has a file of its own until it is complete, so two at once never mix. Whoever saves something that
 /// others change too must hold their lock from reading it to the end of this, or an older state can win.
 pub fn atomic_write_text(path: str, content: str) -> bool needs { std.sys.Fs } {
-    let tmp = "${path}.${std.perf.now_ns()}.tmp"
-    let made = false
-    let wrote = try {
-        let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?
-        made = true
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
-        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-        true
-    } catch {
-        _ => false
+    for attempt in 0u64..16u64 {
+        let tmp = "${path}.${std.perf.now_ns()}.${attempt}.tmp"
+        let made = false
+        let exists = false
+        let wrote = try {
+            let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?
+            made = true
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            true
+        } catch {
+            e => {
+                if !made && (e.kind is std.sys.IoKind.Exists) { exists = true }
+                false
+            }
+        }
+        if exists { continue }
+        if wrote && (try { std.sys.Fs.rename(tmp, path)?; true } catch { _ => false }) { return true }
+        // Without `made` the file belongs to another writer.
+        if made { let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () } }
+        return false
     }
-    if wrote && (try { std.sys.Fs.rename(tmp, path)?; true } catch { _ => false }) { return true }
-    // Without `made` the file belongs to another writer.
-    if made { let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () } }
     false
 }
 
