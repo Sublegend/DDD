@@ -768,6 +768,30 @@ def scenario_db_part():
                 expect(f"{name}, {what}: the database and all beside it are back", (look(), sql("select v from t")), want)
 
 
+def scenario_db_folder():
+    """A database that ran during the backup, with its data in a folder of the host that is missing or empty now."""
+    reset("dst")
+    ready = lambda: wait("the database", lambda: docker("dst", "exec", "inn", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"))
+    on("dst", "sh", "-c", "rm -rf /srv/app; mkdir -p /srv/app/pgdata")
+    docker("dst", "run", "-d", "--name", "inn", "-v", "/srv/app/pgdata:/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=x", "postgres:15-alpine")
+    ready()
+    docker("dst", "exec", "inn", "psql", "-U", "postgres", "-c", "create table t as select 7 as v")
+    one = back_up("inn")["archive_name"]
+    stack = api("dst", "POST", "/api/backup/stack?sync=1", {"stack": "s", "containers": ["inn"]})["archive_name"]
+    for name, run in (("alone", lambda: restore(one)), ("in a stack", lambda: api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": stack, "mode": "direct"})),
+                      ("in a stack that is undone as a whole", lambda: api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": stack, "mode": "direct", "if_one_fails": "undo"}))):
+        for folder, prepare in (("missing", "rm -rf /srv/app"), ("empty", "rm -rf /srv/app; mkdir -p /srv/app/pgdata")):
+            docker("dst", "rm", "-f", "inn", check=False)
+            on("dst", "sh", "-c", prepare)
+            r = run()
+            check(f"a database {name} is restored into a folder that is {folder}", r.get("ok"), r.get("error"))
+            if r.get("ok"):
+                ready()
+                expect("with its data", docker("dst", "exec", "inn", "psql", "-U", "postgres", "-Atc", "select v from t", check=False), "7")
+                expect("its owner, and nothing of DDD", on("dst", "sh", "-c", "stat -c '%u %a' /srv/app/pgdata; ls -A /srv/app/pgdata | grep -F .ddd", check=False), "70 700")
+    on("dst", "rm", "-rf", "/srv/app")
+
+
 def scenario_db_twice(volumes=False):
     """A database whose data a second mount shows as well: a folder above it, or the same volume or folder again."""
     reset("dst")
@@ -784,12 +808,14 @@ def scenario_db_twice(volumes=False):
          lambda: folder("echo changed > /srv/app/etc/f; echo x > /srv/app/junk"), lambda: folder("rm -rf /srv/app"), lambda: folder("cat /srv/app/etc/f; ls -A /srv/app").split(), ["old", "etc", "pgdata"]),
         ("the same folder twice", lambda: folder("mkdir -p /srv/app/etc /srv/app/pgdata; echo old > /srv/app/etc/f"), ["-v", "/srv/app:/app", "-v", "/srv/app:/data", "-e", "PGDATA=/data/pgdata"],
          lambda: folder("echo changed > /srv/app/etc/f; echo x > /srv/app/junk"), lambda: folder("rm -rf /srv/app"), lambda: folder("cat /srv/app/etc/f; ls -A /srv/app").split(), ["old", "etc", "pgdata"]),
+        ("two folders above it", lambda: folder("mkdir -p /srv/app/etc /srv/app/store/pgdata; echo old > /srv/app/etc/f; echo old > /srv/app/store/g"), ["-v", "/srv/app:/app", "-v", "/srv/app/store:/store", "-v", f"/srv/app/store/pgdata:{data}"],
+         lambda: folder("echo changed > /srv/app/etc/f; echo changed > /srv/app/store/g; echo x > /srv/app/junk"), lambda: folder("rm -rf /srv/app"), lambda: folder("cat /srv/app/etc/f /srv/app/store/g; ls -A /srv/app /srv/app/store").split(), ["old", "old", "/srv/app:", "etc", "store", "/srv/app/store:", "g", "pgdata"]),
         ("two parts of a volume", lambda: in_volume("mkdir -p /v/pg /v/cfg; echo old > /v/cfg/f"), part("/etc/app", "cfg") + part(data, "pg"),
          lambda: in_volume("echo changed > /v/cfg/f; echo x > /v/junk"), lambda: docker("dst", "volume", "rm", "all", check=False), lambda: in_volume("cat /v/cfg/f; ls -A /v").split(), ["old", "cfg", "pg"]),
         ("a server that is not root", lambda: in_volume("mkdir -p /v/pg /v/cfg; echo old > /v/cfg/f; chown 70:70 /v/pg"), ["--user", "70:70"] + part(data, "pg"),
          lambda: in_volume("echo changed > /v/cfg/f; echo x > /v/junk"), lambda: docker("dst", "volume", "rm", "all", check=False), lambda: in_volume("cat /v/cfg/f; ls -A /v").split(), ["old", "cfg", "pg"]),
     )
-    for name, begin, mounts, change, clear, look, want in cases[2:] if volumes else cases[:2]:
+    for name, begin, mounts, change, clear, look, want in cases[3:] if volumes else cases[:3]:
         begin()
         docker("dst", "run", "-d", "--name", "two", *mounts, *pg, "postgres:15-alpine")
         ready()
@@ -842,6 +868,117 @@ def scenario_db_helper():
             if r.get("ok"):
                 ready()
                 expect(f"and the database is as it was {what} ({how})", sql("select v from t"), "1")
+
+
+def shared_stack(first, last, db_mounts, image="postgres:15-alpine", **options):
+    """A stack q whose services q-ready-1 and q-late-1 have mounts of the database `two` between them. Returns its backup."""
+    label = lambda s, *more: [x for l in ("project=q", f"service={s}", *more) for x in ("--label", f"com.docker.compose.{l}")]
+    helper = lambda s, mounts, *more: docker("dst", "run", "-d", "--init", "--name", f"q-{s}-1", *label(s, *more), *mounts, "alpine:3.19", "sleep", "infinity")
+    names = ["two"]
+    if first:
+        helper("ready", first)
+        names.append("q-ready-1")
+    docker("dst", "run", "-d", "--name", "two", *label("db", *(["depends_on=ready:service_started:false"] if first else [])), *db_mounts, "-e", "POSTGRES_PASSWORD=x", image)
+    if last:
+        helper("late", last, "depends_on=db:service_started:false")
+        names.append("q-late-1")
+    two_ready()
+    two_sql("create table t as select 1 as v")
+    return api("dst", "POST", "/api/backup/stack?sync=1", {"stack": "q", "containers": names, **options})["archive_name"]
+
+
+def two_ready():
+    wait("the database", lambda: docker("dst", "exec", "two", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"))
+
+
+def two_sql(q):
+    return docker("dst", "exec", "two", "psql", "-U", "postgres", "-Atc", q, check=False)
+
+
+def restore_shared(name, archive, **options):
+    docker("dst", "rm", "-f", "two", "q-ready-1", "q-late-1", check=False)
+    r = api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": archive, "mode": "direct", **options})
+    check(f"{name}: the stack is restored", r.get("ok"), r.get("error"))
+    if r.get("ok"):
+        two_ready()
+        expect(f"{name}: the database is as it was", two_sql("select v from t"), "1")
+    return r
+
+
+def scenario_db_helper_above():
+    """A service of the stack has the folder of the database, and one above a folder of it. The outer one is filled first."""
+    for name, first in (("a folder above the database", ["-v", "/srv/app:/app", "-v", "/srv/app/pgdata:/d"]),
+                        ("a folder above another one of it", ["-v", "/srv/app/conf:/conf", "-v", "/srv/app/pgdata:/d"])):
+        reset("dst")
+        on("dst", "sh", "-c", "rm -rf /srv/app; mkdir -p /srv/app/pgdata /srv/app/conf/pg; echo old > /srv/app/conf/f; echo old > /srv/app/conf/pg/f")
+        a = shared_stack(first, [], ["-v", "/srv/app/conf/pg:/conf", "-v", "/srv/app/pgdata:/var/lib/postgresql/data"])
+        for what in ("over the old", "on an empty computer"):
+            two_sql("update t set v = 3")
+            docker("dst", "rm", "-f", "two", "q-ready-1", check=False)
+            on("dst", "sh", "-c", "echo changed | tee /srv/app/conf/f > /srv/app/conf/pg/f" if what == "over the old" else "rm -rf /srv/app")
+            restore_shared(f"{name}, {what}", a, replace_folders=what == "over the old")
+            expect(f"{name}, {what}: and so is all beside it", on("dst", "sh", "-c", "cat /srv/app/conf/f /srv/app/conf/pg/f; ls -A /srv/app", check=False).split(), ["old", "old", "conf", "pgdata"])
+    on("dst", "rm", "-rf", "/srv/app")
+
+
+def scenario_db_helper_late():
+    """A service after the database has its volume too. An old Docker leaves the database for last when the volume exists."""
+    reset("dst")
+    a = shared_stack([], ["-v", "qdata:/d"], ["-v", "qdata:/var/lib/postgresql/data"])
+    for how in ("undo", "auto"):
+        two_sql("update t set v = 3")
+        restore_shared(f"a helper after its database ({how})", a, if_one_fails=how)
+
+
+def scenario_db_helper_version():
+    """Only the image tells that the files do not open and the dump is needed, and a service before has the same volume."""
+    reset("dst")
+    need("dst", "postgres:15-alpine")
+    need("dst", "postgres:16-alpine")
+    docker("dst", "tag", "postgres:15-alpine", "mydb:latest")
+    a = shared_stack(["-v", "qdata:/d"], [], ["-v", "qdata:/var/lib/postgresql/data"], "mydb:latest", include_image="never", quiesce="stop")
+    docker("dst", "rm", "-f", "two", "q-ready-1")
+    docker("dst", "rmi", "-f", image_id("postgres:15-alpine"))  # with every name it has
+    docker("dst", "tag", "postgres:16-alpine", "mydb:latest")
+    for what in ("on an empty computer", "over the old volume"):
+        docker("dst", "rm", "-f", "two", "q-ready-1", check=False)
+        if what != "over the old volume":
+            docker("dst", "volume", "rm", "qdata")
+        r = restore_shared(f"a newer server, {what}", a)
+        check(f"a newer server, {what}: the dump was used", "rebuilt from its dump" in str(r), [(x.get("image"), x.get("warnings"), x.get("logs")) for x in r.get("restored_services", [])])
+        two_sql("update t set v = 3")
+    docker("dst", "rm", "-f", "two", "q-ready-1", check=False)
+    docker("dst", "volume", "rm", "qdata")
+    r = api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": a, "mode": "direct", "if_one_fails": "keep"})
+    check("one service after the other, that is refused", not r.get("ok") and "if_one_fails" in r.get("error", ""), r)
+    need("dst", "postgres:15-alpine")
+
+
+def scenario_db_helper_undone():
+    """The dump does not load, and a service before made the new volume. All of it goes, and nobody is told that data is lost."""
+    reset("dst")
+    shared_stack(["-v", "qdata:/d"], [], ["-v", "qdata:/var/lib/postgresql/data"])
+    # A function from a library that only this container has: the dump is fine, but no other server can load it.
+    docker("dst", "exec", "two", "sh", "-c", 'd=$(pg_config --pkglibdir) && cp "$d/plpgsql.so" "$d/mine.so"')
+    two_sql("create function mine() returns language_handler as '$libdir/mine', 'plpgsql_call_handler' language c")
+    a = api("dst", "POST", "/api/backup/stack?sync=1", {"stack": "q", "containers": ["q-ready-1", "two"]})["archive_name"]
+    docker("dst", "rm", "-f", "two", "q-ready-1")
+    docker("dst", "volume", "rm", "qdata")
+    r = api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": a, "mode": "direct"})
+    check("a dump that does not load is undone as a whole", not r.get("ok") and "mine" in r.get("error", "") and r.get("undone") is True and "is gone" not in str(r), r)
+    expect("and nothing of it is left", docker("dst", "volume", "ls", "-q", "-f", "name=qdata") + docker("dst", "ps", "-aq", "-f", "name=two"), "")
+
+
+def scenario_db_helper_twice():
+    """The volume is saved through one mount of the database, its data is in another, and a service before has it as well."""
+    reset("dst")
+    a = shared_stack(["-v", "qdata:/d"], [], ["-v", "qdata:/app", "-v", "qdata:/data", "-e", "PGDATA=/data/pg"], exclude=["two:/data"])
+    for what in ("over the old volume", "on an empty computer"):
+        two_sql("update t set v = 3")
+        docker("dst", "rm", "-f", "two", "q-ready-1", check=False)
+        if what != "over the old volume":
+            docker("dst", "volume", "rm", "qdata")
+        restore_shared(f"a volume with two places in the database, {what}", a)
 
 
 def scenario_live_drive():
@@ -2928,7 +3065,7 @@ def scenario_sandbox_lifecycle():
 
 
 NEEDS = {"connections": "", "sandbox_lifecycle": "", "metrics": "", "hooks": "", "webdav": "", "config": "", "patterns": "", "rehearsal": "", "rot": "", "cli": "", "files": "", "files_encrypted": "", "offsite": "", "ages": "", "encrypted": "", "messages": "", "failed_dump": "", "retries": "", "unmounted": "", "mcp": "", "changes": "", "changes_stack": "", "jobs": "", "small_databases": "", "mongo": "", "makers": "", "versions": "", "own_image": "", "beside": None, "db_choice": None, "direct": "stack", "sandbox": "stack", "compose": "stack", "single": None, "single_compose": "web", "again": "web",
-         "moved": "web", "nested": None, "pick": None, "app_folder": "", "network_drive": "", "live_drive": "", "inside": "", "db_part": "", "db_twice": "", "db_twice_volumes": "", "db_helper": "", "left_out": ""}
+         "moved": "web", "nested": None, "pick": None, "app_folder": "", "network_drive": "", "live_drive": "", "inside": "", "db_part": "", "db_folder": "", "db_twice": "", "db_twice_volumes": "", "db_helper": "", "db_helper_above": "", "db_helper_late": "", "db_helper_version": "", "db_helper_undone": "", "db_helper_twice": "", "left_out": ""}
 
 
 # None: works with the archives of the shared stack; "": brings everything itself; else the archive to carry over.
