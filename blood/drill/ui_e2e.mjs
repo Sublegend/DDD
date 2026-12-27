@@ -413,7 +413,7 @@ async function main() {
     await browser.click('#schAll');
     // Everything is backed up by default. Media is pointed out once, and the answer is kept with the stack.
     const withMedia = `(() => {
-      const mount = destination => ({ mount_type: 'bind', source: '/srv' + destination, destination }), c = (name, stack_name, ...m) => ({ name, stack_name, image: 'x', state: 'running', db_type: '', mount_details: m.map(mount), volumes: [], binds: [], ports: [] });
+      const mount = destination => ({ mount_type: 'bind', source: '/srv' + destination, destination, looks_like_media: destination !== '/config' }), c = (name, stack_name, ...m) => ({ name, stack_name, image: 'x', state: 'running', db_type: '', mount_details: m.map(mount), volumes: [], binds: [], ports: [] });
       state.discovery = { stacks: [{ name: 'arr', containers: [c('sonarr', 'arr', '/config', '/tv'), c('radarr', 'arr', '/config', '/movies')] }], standalone: [c('player', '', '/config', '/music')] };
       renderTargets();
       return { asks: [...document.querySelectorAll('.ask')].map(a => a.innerText.replace(/\\s+/g, ' ')), rows: document.getElementById('schTargets').innerText, off: sf.off.size };

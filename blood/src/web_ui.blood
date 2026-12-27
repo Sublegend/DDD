@@ -1051,9 +1051,8 @@ const imgName = img => { const s = String(img || ''); const short = s.replace(/(
 const files = n => count(n) + (n === 1 ? ' file' : ' files');
 /* Docker Desktop shows C:\x as /run/desktop/mnt/host/c/x. For display only: requests keep the real path. */
 const hostPath = p => String(p).replace(/^\/run\/desktop\/mnt\/host\/([a-z])(\/.*)?$/i, (_, d, rest) => d.toUpperCase() + ':' + (rest || '/').replace(/\//g, '\\'));
-/* Bulk media and download mounts, judged by where they are mounted. Config folders never count. */
-const MEDIA_RE = /^\/(?:(?:data|mnt|srv|storage)\/)?(?:movies|films|tv|shows|series|anime|music|audiobooks|media|downloads|torrents|usenet|incomplete)(?:\/|$)/i;
-const isMedia = m => !/\/config(?:\/|$)/i.test(m.destination) && MEDIA_RE.test(m.destination);
+/* Bulk media and download mounts. The server judges them, so that the API and the command line say the same. */
+const isMedia = m => Boolean(m && m.looks_like_media);
 const DB_NAMES = { postgres: 'Postgres', postgresql: 'Postgres', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB', mongo: 'MongoDB', redis: 'Redis', sqlite: 'SQLite', influxdb: 'InfluxDB', clickhouse: 'ClickHouse', elasticsearch: 'Elasticsearch', opensearch: 'OpenSearch', mssql: 'SQL Server', neo4j: 'Neo4j', couchdb: 'CouchDB', cassandra: 'Cassandra', cockroachdb: 'CockroachDB', qdrant: 'Qdrant', meilisearch: 'Meilisearch' };
 /* DDD exports these with their own tool. The files of the others are copied while they stand still. */
 const DUMPS = ['postgres', 'mysql', 'mariadb', 'mongodb', 'sqlite'];

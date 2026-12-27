@@ -3593,6 +3593,17 @@ test "the_command_line_is_taken_apart" {
     assert ddd.cli.printable("a\nb\u{1b}[2J") == "a?b?[2J"
 }
 
+test "media_is_told_by_where_it_is_mounted" {
+    for p in ["/movies", "/tv/", "/Movies", "/data/movies", "/data/movies/4k", "/mnt/downloads", "/srv/media", "/storage/torrents", "/usenet", "/incomplete", "/media"] { assert ddd.golden_record.is_media_mount(p) }
+    for p in ["/config", "/config/downloads", "/data/config/movies", "/media/config", "/data", "/data/", "/", "", "movies", "/moviesx", "/app/movies", "/data/data/movies", "/var/lib/postgresql/data", "/mnt"] { assert !ddd.golden_record.is_media_mount(p) }
+    // The web page asks the server, and older records know nothing of it.
+    let html = ddd.web_ui.index_html()
+    assert html.contains("m.looks_like_media") && !html.contains("MEDIA_RE")
+    assert std.json.encode(mount_at("/x")).contains("\"looks_like_media\":false")
+    let old = std.json.decode<ddd.golden_record.MountInfo>("{\"mount_type\":\"bind\",\"source\":\"/a\",\"destination\":\"/tv\"}")?
+    assert !old.looks_like_media
+}
+
 fn kept_file(name: str, made: u64) -> ddd.orchestrator.BackupArchiveItem {
     ddd.orchestrator.BackupArchiveItem { filename: name.clone(), path: "", size_bytes: 1u64, modified_epoch: made, modified_iso: "", kind: "container", target_name: name.clone() }
 }

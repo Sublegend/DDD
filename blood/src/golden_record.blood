@@ -12,6 +12,16 @@ pub struct MountInfo {
     driver: str = "",      // of a volume that Docker does not simply keep in a folder of its own
     driver_opts: Vec<str> = [], // its options, as "key=value"
     propagation: str = "", // non-default bind mount propagation (e.g. "rslave", "rshared")
+    looks_like_media: bool = false, // set for whoever chooses what to back up, see `is_media_mount`; no archive holds it
+}
+
+/// Is this where a container keeps bulk media or downloads, judged by the path alone? Config folders never count.
+/// The web page, the API, the MCP tools and the command line all go by this.
+pub fn is_media_mount(destination: str) -> bool {
+    let parts = ascii_lower(destination).split("/")
+    if !destination.starts_with("/") || parts.contains("config") { return false }
+    let at: u64 = if parts.len() > 2u64 && ["data", "mnt", "srv", "storage"].to_vec().contains(parts[1u64]) { 2u64 } else { 1u64 }
+    ["movies", "films", "tv", "shows", "series", "anime", "music", "audiobooks", "media", "downloads", "torrents", "usenet", "incomplete"].to_vec().contains(parts[at])
 }
 
 /// A mount of a restored container.
@@ -3065,6 +3075,7 @@ pub fn evaluate_preflight_with_volumes(
                                 source: src,
                                 destination: dst,
                                 read_only: get_bool_field(items[mi], "read_only", false),
+                                looks_like_media: is_media_mount(dst),
                             })
                         } else if mt == "volume" {
                             let pv = if effective_target != orig_name {
