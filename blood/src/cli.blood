@@ -135,7 +135,7 @@ pub fn parse(args: Vec<str>) -> Args {
     }
     if a.help { return a }
     let n = a.pos.len()
-    if (a.cmd == "serve" || a.cmd == "mcp" || a.cmd == "health") && n > 0u64 { a.error = "ddd ${a.cmd} does not know what to do with '${a.pos[0u64]}'" }
+    if (a.cmd == "serve" || a.cmd == "mcp" || a.cmd == "health" || a.cmd == "llms") && n > 0u64 { a.error = "ddd ${a.cmd} does not know what to do with '${a.pos[0u64]}'" }
     if a.cmd == "backup" && n != 1u64 { a.error = "Name one container" }
     if a.cmd == "stack" && n == 0u64 { a.error = "Name a stack" }
     if a.cmd == "list" && n > 2u64 { a.error = "Name one archive, and one folder in it" }
@@ -173,13 +173,16 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "health" {
         return "ddd health [--port 8080]\n\nAsk the DDD that runs in this container whether it answers. Docker does so every 30 seconds.${shared}"
     }
+    if cmd == "llms" {
+        return "ddd llms\n\nPrint the guide for AI agents and scripts: how to set DDD up, the REST API and the MCP tools. The same text as GET /llms.txt.\nIt needs no Docker, no backup folder and no login.${shared}"
+    }
     if cmd == "verify" {
         return "ddd verify <archive>... | --all [--json]\n\nRead archives and check every file against its SHA-256, with the full backup a small one builds on.${shared}"
     }
     if cmd == "restore" {
         return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
     }
-    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
+    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
 }
 
 /// Does the server on this computer answer? That is all it says: a backup that failed is no reason for Docker or its

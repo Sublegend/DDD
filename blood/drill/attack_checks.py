@@ -19,7 +19,7 @@ def check(name, good, seen=""):
 
 
 def docker(*a):
-    return subprocess.run(["docker", *a], capture_output=True, text=True)
+    return subprocess.run(["docker", *a], capture_output=True, text=True, encoding="utf-8")
 
 
 def raw(port, data, wait=5):
@@ -171,7 +171,17 @@ def run():
 
     # Login
     check("health says little without a login", b"docker" not in call(LOCKED, "GET", "/api/health")[1])
-    st, _, h = call(LOCKED, "POST", "/api/auth/login", b'{"password":"right-password"}')
+    seen = call(LOCKED, "GET", "/llms.txt")
+    check("the guide for agents needs no login", seen[0] == 200 and b"## REST API Endpoints" in seen[1] and b"POST /api/auth/login" in seen[1], seen)
+    check("it is the same for everyone, so it says nothing about this DDD", seen[1] == call(LOCKED, "GET", "/llms.txt", **full)[1] == call(OPEN, "GET", "/llms.txt")[1])
+    said = docker("run", "--rm", "--network", "none", IMAGE, "llms")
+    check("ddd llms prints it without Docker or a backup folder", said.returncode == 0 and said.stdout.strip() == seen[1].decode().strip(), (said.returncode, said.stdout[:200], said.stderr))
+    check("ddd llms takes nothing else", all(docker("run", "--rm", IMAGE, "llms", x).returncode == 2 for x in ("now", "--nope")))
+    for method, path in (("GET", "/api/containers"), ("GET", "/metrics"), ("POST", "/mcp"), ("POST", "/llms.txt"), ("GET", "/llms.txt/")):
+        check(f"{method} {path} still needs a login", (s := call(LOCKED, method, path, None if method == "GET" else b"{}")[0]) == 401, s)
+    s = call(LOCKED, "POST", "/api/auth/login", b'{"password":"right-password"}', Origin="http://evil.example")[0]
+    check("a login from another web page: 403", s == 403, s)
+    st, _, h = call(LOCKED, "POST", "/api/auth/login", b'{"password":"right-password"}', Origin=f"http://127.0.0.1:{LOCKED}")
     cookie = h.get("Set-Cookie", "").split(";")[0]
     check("login works", st == 200 and call(LOCKED, "GET", "/api/backups", Cookie=cookie)[0] == 200, st)
     call(LOCKED, "POST", "/api/auth/logout", b"", Cookie=cookie)
@@ -249,7 +259,7 @@ def run():
     routes += [("DELETE", "/api/backups/web_1.tar.gz"), ("DELETE", "/api/schedules/x"), ("POST", "/api/schedules/x/run"), ("POST", "/api/jobs/x/cancel"), ("GET", "/api/jobs/x"), ("GET", "/api/backups/web_1.tar.gz/inspect"),
                ("GET", "/api/backups/web_1.tar.gz/download"), ("GET", "/api/backups/web_1.tar.gz/files"), ("GET", "/api/backups/web_1.tar.gz/files/download")]
     check("the routes were found", len(routes) > 40, routes)
-    may, public = {"/mcp", "/api/restore/preflight", "/api/restore/stack/preflight"}, {"/", "/index.html", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+    may, public = {"/mcp", "/api/restore/preflight", "/api/restore/stack/preflight"}, {"/", "/index.html", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout", "/llms.txt"}
     for method, path in routes:
         body = None if method == "GET" else b"{}"
         if path not in public:

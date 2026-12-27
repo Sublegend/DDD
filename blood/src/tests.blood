@@ -1580,6 +1580,24 @@ test "the_version_is_the_same_everywhere" {
     assert llms.contains("# DDD ${label} ") && !llms.contains("__DDD_VERSION__")
 }
 
+test "the_guide_for_agents_says_how_to_begin" {
+    let doc = ddd.mcp.llms_txt()
+    for part in ["## Recommended Setup Workflow", "docker exec ddd /ddd llms", "GET /api/auth/status", "POST /api/auth/login", "POST /api/auth/logout", "ddd_session", "Origin: http://",
+                 "POST /api/container-settings", "skips ALL volumes and bind mounts, including `/config`", "job-specific overrides"] {
+        assert doc.contains(part)
+    }
+    let before_login = try { doc.split_once("## Authentication")?.before } catch { _ => "" }
+    assert before_login.contains("## Recommended Setup Workflow") && before_login.contains("POST /api/schedules")
+
+    // Whoever only sees the tools learns the same.
+    let tools = ddd.mcp.tools_list_json()
+    let read = try { let _ = std.json.Value.parse(tools)?; true } catch { _ => false }
+    assert read
+    let job = try { tools.split_once("\"name\":\"ddd_create_schedule\"")?.after.split_once("\"name\":\"ddd_")?.before } catch { _ => "" }
+    assert job.contains("Job-specific override: mounts") && job.contains("Job-specific override: files") && job.contains("POST /api/container-settings")
+    assert tools.contains("without ANY volume or bind mount")
+}
+
 test "guessing_access_tokens_is_slowed_down" {
     let rl = ddd.auth.LoginRateLimiter.for_tokens()
     for _ in 0u64..19u64 { let _ = rl.record_failure("10.0.0.1", 1000u64) }
@@ -3565,6 +3583,11 @@ test "the_command_line_is_taken_apart" {
         assert test_args(h).help
         assert ddd.cli.help_text(test_args(h).cmd).contains("Exit code")
     }
+    let l = test_args("llms")
+    assert l.cmd == "llms" && l.error == "" && !l.help
+    for bad in ["llms now", "llms --json", "llms --port 8080", "llms --nope"] { assert test_args(bad).error != "" }
+    for h in ["llms --help", "llms -h", "help llms"] { assert test_args(h).help && ddd.cli.help_text(test_args(h).cmd).starts_with("ddd llms") }
+    assert ddd.cli.help_text("").contains("ddd llms ")
     assert ddd.cli.help_text("restore").contains("--file") && test_args("help verify").cmd == "verify"
     assert ddd.cli.size_text(1023u64) == "1023 B" && ddd.cli.size_text(1536u64) == "1.5 KiB" && ddd.cli.size_text(3221225472u64) == "3.0 GiB"
     assert ddd.cli.printable("a\nb\u{1b}[2J") == "a?b?[2J"
