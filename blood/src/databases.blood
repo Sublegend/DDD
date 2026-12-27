@@ -1,0 +1,249 @@
+namespace ddd.databases;
+
+// Which database a container runs, in which version, and whether another version can open its files.
+
+/// A program that only works with a database carries its name as well.
+const NOT_A_SERVER: [str; 13] = ["exporter", "express", "commander", "admin", "insight", "backup", "client", "operator", "proxy", "browser", "dashboard", "webui", "mongosh"]
+
+/// Name in the image -> what DDD calls the database.
+const ENGINES: [(str, str); 34] = [
+    ("postgres", "postgres"), ("timescale", "postgres"), ("postgis", "postgres"), ("pgvect", "postgres"),
+    // Percona also makes images of MongoDB, so its name alone decides last.
+    ("mariadb", "mariadb"), ("mysql", "mysql"), ("mongo", "mongodb"), ("percona", "mysql"),
+    ("redis", "redis"), ("valkey", "redis"), ("keydb", "redis"),
+    ("influxdb", "influxdb"), ("clickhouse", "clickhouse"), ("elasticsearch", "elasticsearch"), ("opensearch", "opensearch"),
+    ("couchdb", "couchdb"), ("cassandra", "cassandra"), ("scylla", "scylla"), ("neo4j", "neo4j"), ("mssql", "mssql"),
+    ("cockroach", "cockroachdb"), ("arangodb", "arangodb"), ("rethinkdb", "rethinkdb"), ("questdb", "questdb"),
+    ("qdrant", "qdrant"), ("weaviate", "weaviate"), ("milvus", "milvus"), ("meilisearch", "meilisearch"),
+    ("typesense", "typesense"), ("etcd", "etcd"), ("surrealdb", "surrealdb"), ("dragonfly", "dragonfly"),
+    ("couchbase", "couchbase"), ("orientdb", "orientdb"),
+]
+
+/// The database server an image holds, judged by its name; empty when it does not look like one.
+pub fn engine_of_image(image: str) -> str {
+    let (repo, _) = ddd.docker_api.parse_image_repo_tag(ddd.golden_record.ascii_lower(try { image.split_once("@")?.before } catch { _ => image.clone() }))
+    let parts = repo.split("/")
+    let base = parts[parts.len() - 1u64].clone()
+    // mcr.microsoft.com/mssql/server
+    if base == "server" && parts.len() > 1u64 { base = parts[parts.len() - 2u64].clone() }
+    for w in NOT_A_SERVER { if base.contains(w) { return "" } }
+    for (name, engine) in ENGINES { if base.contains(name) { return engine.clone() } }
+    ""
+}
+
+/// DDD can export these with their own tool and load the export again.
+pub fn has_dump_tool(engine: str) -> bool {
+    engine == "postgres" || engine == "mysql" || engine == "mariadb" || engine == "mongodb"
+}
+
+/// The dump inside `db_dumps/`.
+pub fn dump_file(engine: str) -> str {
+    if engine == "mongodb" { "all_databases.archive" } else { "all_databases.sql" }
+}
+
+pub fn title(engine: str) -> str {
+    for (k, t) in [("postgres", "PostgreSQL"), ("mysql", "MySQL"), ("mariadb", "MariaDB"), ("mongodb", "MongoDB"), ("redis", "Redis"), ("influxdb", "InfluxDB"), ("sqlite", "SQLite"), ("clickhouse", "ClickHouse"), ("elasticsearch", "Elasticsearch"), ("opensearch", "OpenSearch"), ("mssql", "SQL Server"), ("neo4j", "Neo4j"), ("couchdb", "CouchDB")] {
+        if k == engine { return t.clone() }
+    }
+    engine.clone()
+}
+
+// Asks the programs of the container itself. Exit code 97: there is no such server in here.
+const VERSION_SCRIPT: str = r#"
+first() { for b in "$@"; do command -v "$b" >/dev/null 2>&1 && { echo "$b"; return; }; done; }
+arg=--version
+case "$1" in
+  postgres) b=$(first postgres); [ -n "$b" ] || b=$(ls /usr/lib/postgresql/*/bin/postgres 2>/dev/null | tail -n 1);;
+  mysql|mariadb) b=$(first mariadbd mysqld);;
+  mongodb) b=$(first mongod);;
+  redis) b=$(first valkey-server keydb-server redis-server);;
+  influxdb) b=$(first influxd influxdb3); [ "$b" = influxd ] && arg=version;;
+  clickhouse) b=$(first clickhouse-server clickhouse);;
+  *) exit 0;;
+esac
+[ -n "$b" ] || exit 97
+exec "$b" $arg
+"#
+
+/// Ask a running container for its database version. Returns whether a server is in there at all, and the version.
+pub fn ask_version(sock_path: str, container_id: str, engine: str) -> (bool, str) needs { std.sys.Net, std.os.Libc } {
+    let res = try { ddd.docker_api.exec_run(sock_path, container_id, ["sh", "-c", std.text.replace(VERSION_SCRIPT, "\r", ""), "sh", engine.clone()].to_vec())? } catch { _ => return (true, "") }
+    if res.exit_code == 97i64 { return (false, "") }
+    if res.exit_code != 0i64 { return (true, "") }
+    (true, version_in(try { res.stdout.to_str()? } catch { _ => "" }))
+}
+
+/// The first thing in a text that looks like a version: "mysqld  Ver 8.0.36 for Linux", "1:10.11.16+maria~ubu2204".
+pub fn version_in(text: str) -> str {
+    let b: [u8] = text
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            i = i + 1u64
+            continue
+        }
+        let start = i
+        while i < b.len() && ((b[i] >= 48u8 && b[i] <= 57u8) || (b[i] == 46u8 && i + 1u64 < b.len() && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8)) { i = i + 1u64 }
+        let v: view str = text[start..i]
+        if v.contains(".") && i - start < 32u64 { return v.to_owned() }
+    }
+    ""
+}
+
+/// Official images name the version in their environment.
+pub fn version_in_env(engine: str, env: Vec<str>) -> str {
+    let names: Vec<str> = if engine == "postgres" {
+        ["PG_VERSION"].to_vec()
+    } else if engine == "mysql" || engine == "mariadb" {
+        ["MARIADB_VERSION", "MYSQL_VERSION"].to_vec()
+    } else if engine == "mongodb" {
+        ["MONGO_VERSION"].to_vec()
+    } else if engine == "redis" {
+        ["VALKEY_VERSION", "REDIS_VERSION"].to_vec()
+    } else if engine == "influxdb" {
+        ["INFLUXDB_VERSION"].to_vec()
+    } else {
+        []
+    }
+    for n in names {
+        let v = version_in(ddd.golden_record.find_env_val(env, n))
+        if !v.is_empty() { return v }
+    }
+    // Bitnami says it the same way in all of its images, and Percona in its own.
+    if !ddd.golden_record.find_env_val(env, "BITNAMI_APP_NAME").is_empty() { return version_in(ddd.golden_record.find_env_val(env, "APP_VERSION")) }
+    if engine == "mysql" { return version_in(ddd.golden_record.find_env_val(env, "PS_VERSION")) }
+    if engine == "mongodb" { return version_in(ddd.golden_record.find_env_val(env, "PSMDB_VERSION")) }
+    ""
+}
+
+/// Engine and version from a Golden Record. Backups from before DDD stored the version still have the image's
+/// environment, which names it for official images.
+pub fn recorded(gr: view std.json.Value) -> (str, str) {
+    let engine = ""
+    let version = ""
+    if gr.get_view("database") is .Some(dv) {
+        engine = ddd.orchestrator.get_jstr(dv, "type")
+        version = ddd.orchestrator.get_jstr(dv, "version")
+    }
+    if version.is_empty() && !engine.is_empty() {
+        if gr.get_view("config") is .Some(cfg) {
+            version = version_in_env(engine, ddd.golden_record.read_str_array(cfg, "image_env"))
+            if version.is_empty() { version = version_in_env(engine, ddd.golden_record.read_str_array(cfg, "env")) }
+        }
+    }
+    (engine, version)
+}
+
+fn series(version: str) -> (u64, u64) {
+    let p = version.split(".")
+    let a = try { std.text.parse_u64(p[0u64])? } catch { _ => return (0u64, 0u64) }
+    let b = if p.len() > 1u64 { try { std.text.parse_u64(p[1u64])? } catch { _ => 0u64 } } else { 0u64 }
+    (a, b)
+}
+
+fn patch(version: str) -> u64 {
+    let p = version.split(".")
+    if p.len() < 3u64 { return 0u64 }
+    let digits = std.bytes.Bytes.new()
+    let b: [u8] = p[2u64]
+    for c in b { if c < 48u8 || c > 57u8 { break }; digits.push_byte(c) }
+    try { std.text.parse_u64(digits.to_str()?)? } catch { _ => 0u64 }
+}
+
+/// What happens when `to` opens database files written by `from`:
+/// "" the same series, or not known; "upgrade" it converts them; "refuses" it does not start on them.
+pub fn files_in_other_version(engine: str, from: str, to: str) -> str {
+    let (fa, fb) = series(from)
+    let (ta, tb) = series(to)
+    if fa == 0u64 || ta == 0u64 { return "" }
+    if engine == "postgres" {
+        return if fa != ta || (fa < 10u64 && fb != tb) { "refuses" } else { "" }
+    }
+    if fa == ta && fb == tb {
+        // Within 8.0, MySQL goes forward only.
+        return if engine == "mysql" && fa == 8u64 && fb == 0u64 && patch(to) > 0u64 && patch(to) < patch(from) { "refuses" } else { "" }
+    }
+    if engine != "mysql" && engine != "mariadb" && engine != "mongodb" && engine != "redis" { return if fa == ta { "" } else { "upgrade" } }
+    if ta < fa || (ta == fa && tb < fb) { return "refuses" }
+    // These two only take one step at a time.
+    if engine == "mongodb" && ta > fa && (ta > fa + 1u64 || tb > 0u64) { return "refuses" }
+    // Up to 4.4 every second number was a step of its own.
+    if engine == "mongodb" && ((fa == 4u64 && ta == 4u64 && tb > fb + 2u64) || (fa == 4u64 && ta == 5u64 && fb < 4u64) || (fa == 3u64 && ta == 4u64 && fb < 6u64)) { return "refuses" }
+    if engine == "mysql" && ((fa == 5u64 && fb < 7u64 && ta >= 8u64) || (fa == 8u64 && fb < 4u64 && ta >= 9u64)) { return "refuses" }
+    if engine == "mysql" && ((fa == 5u64 && (ta > 8u64 || (ta == 8u64 && tb > 0u64))) || (fa == 8u64 && fb == 0u64 && ta > 8u64)) { return "refuses" }
+    "upgrade"
+}
+
+/// The mount that holds a database's data, and the data folder below it: "." when they are the same. Of a volume that is
+/// mounted in part, it is the path in the whole volume, because that is what a backup holds.
+pub fn data_place(engine: str, env: Vec<str>, mounts: Vec<ddd.golden_record.MountInfo>) -> Option<(u64, str)> {
+    let first = place_in(data_dir(engine, env), mounts)
+    if !(first is .None) || !ddd.golden_record.find_env_val(env, "PGDATA").is_empty() { return first }
+    // Other makers of images keep it elsewhere.
+    for dir in other_dirs(engine) {
+        let p = place_in(dir, mounts)
+        if !(p is .None) { return p }
+    }
+    .None
+}
+
+fn other_dirs(engine: str) -> Vec<str> {
+    if engine == "postgres" { ["/bitnami/postgresql/data"].to_vec() }
+    else if engine == "mongodb" { ["/bitnami/mongodb/data/db"].to_vec() }
+    else if engine == "mysql" { ["/bitnami/mysql/data"].to_vec() }
+    else if engine == "mariadb" { ["/config/databases", "/bitnami/mariadb/data"].to_vec() } // LinuxServer, Bitnami
+    else { [] }
+}
+
+fn place_in(dir: str, mounts: Vec<ddd.golden_record.MountInfo>) -> Option<(u64, str)> {
+    let best: Option<u64> = .None
+    for i in 0u64..mounts.len() {
+        let d = ddd.posix.plain_path(mounts[i].destination)
+        if !ddd.posix.is_within(dir, d) { continue }
+        let better = match best { .Some(b) => d.len() > ddd.posix.plain_path(mounts[b].destination).len(), .None => true }
+        if better { best = .Some(i) }
+    }
+    let i = match best { .Some(b) => b, .None => return .None }
+    let below: view str = dir[ddd.posix.plain_path(mounts[i].destination).len()..dir.len()]
+    let rel = ddd.golden_record.strip_leading_slash(below.to_owned())
+    let part = ddd.golden_record.strip_leading_slash(ddd.posix.plain_path("/${mounts[i].subpath}"))
+    if !part.is_empty() { rel = if rel.is_empty() { part.clone() } else { "${part}/${rel}" } }
+    .Some((i, if rel.is_empty() { "." } else { rel.clone() }))
+}
+
+/// The data folder as seen from mount `i`, empty when it is not in there. The same volume, or a folder above it, can be
+/// mounted a second time.
+pub fn place_from(mounts: Vec<ddd.golden_record.MountInfo>, place: (u64, str), i: u64) -> str {
+    if place.0 == i { return place.1.clone() }
+    let d = mounts[place.0]
+    let m = mounts[i]
+    if d.mount_type != m.mount_type { return "" }
+    // A backup has the whole volume, whatever part of it a container sees.
+    if d.mount_type == "volume" { return if d.source == m.source { place.1.clone() } else { "" } }
+    let host = ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(d.source))
+    if place.1 != "." { host = "${host}/${place.1}" }
+    let above = ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(m.source))
+    if host == above { return "." }
+    if above == "/" || !ddd.posix.is_within(host, above) { return "" }
+    let below: view str = host[(above.len() + 1u64)..host.len()]
+    below.to_owned()
+}
+
+pub fn data_dir(engine: str, env: Vec<str>) -> str {
+    let dir = if engine == "postgres" { ddd.golden_record.find_env_val(env, "PGDATA") } else if engine == "mongodb" { "/data/db" } else { "/var/lib/mysql" }
+    if dir.is_empty() { "/var/lib/postgresql/data" } else { ddd.posix.plain_path(dir) }
+}
+
+/// Can files of a running server be in this mount? Of those that DDD knows less about: anywhere but beside its settings.
+pub fn holds_files(engine: str, env: Vec<str>, mounts: Vec<ddd.golden_record.MountInfo>, i: u64) -> bool {
+    if engine.is_empty() || engine == "sqlite" { return false }
+    if has_dump_tool(engine) { return match data_place(engine, env, mounts) { .Some(p) => p.0 == i, .None => false } }
+    let d = "${mounts[i].destination}/"
+    for w in ["/etc/", "/conf", "/cert", "/ssl/", "/log", "/run/", "/tmp/"] { if d.contains(w) { return false } }
+    true
+}
+
+/// Settings that live in the data folder and that a dump does not contain.
+pub fn settings_files(engine: str) -> Vec<str> {
+    if engine == "postgres" { ["postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf"].to_vec() } else if engine == "mongodb" { [] } else { [".my-healthcheck.cnf"].to_vec() }
+}

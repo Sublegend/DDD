@@ -1,0 +1,275 @@
+namespace ddd.webdav;
+
+// Offsite copies in a folder on a WebDAV server (Nextcloud, a Hetzner Storage Box, Synology …).
+//
+// A file goes up under a name of its own, `<archive>.uploading`, and only gets its real one when all of it is there, with a
+// request that the server refuses if that name is taken. So a copy is either whole or absent, and none is replaced.
+// WebDAV has no common way to continue half an upload: after a break the file starts again from its beginning.
+
+pub struct Entry {
+    name: str,
+    size: u64,
+    is_folder: bool,
+    epoch: u64, // when it was last changed there, 0 when the server does not say
+}
+
+/// Everything from the environment, checked. `url` is the folder itself.
+pub fn place_of(url: str, user: str, password: str, ca_file: str) -> ddd.offsite.Place {
+    let p = ddd.offsite.Place { is_set: false, dav: true, error: "", address: ddd.outbound.Address { secure: true, host: "", port: 443u16, path: "/" }, bucket: "", area: "", prefix: "", key_id: user.trim(), secret: std.text.replace(std.text.replace(password, "\r", ""), "\n", ""), ca_file: ca_file.clone() }
+    if url.trim().is_empty() && p.key_id.is_empty() && p.secret.is_empty() { return p }
+    p.is_set = true
+    if url.trim().is_empty() { p.error = "DDD_WEBDAV_URL is not set"; return p }
+    match ddd.outbound.parse_address(url) {
+        .Some(a) => { p.address = a }
+        .None => { p.error = "DDD_WEBDAV_URL is not an address such as https://cloud.example.com/remote.php/dav/files/alex/backups. The login goes into DDD_WEBDAV_USER and DDD_WEBDAV_PASSWORD"; return p }
+    }
+    if p.address.path.contains("?") { p.error = "DDD_WEBDAV_URL must be the address of a folder, without a ? in it"; return p }
+    while p.address.path.ends_with("/") { let v: view str = p.address.path[0u64..(p.address.path.len() - 1u64)]; p.address.path = v.to_owned() }
+    p.address.path = std.text.replace(p.address.path, " ", "%20")
+    if p.key_id.is_empty() { p.error = "DDD_WEBDAV_USER is not set"; return p }
+    if p.secret.is_empty() { p.error = "DDD_WEBDAV_PASSWORD is not set"; return p }
+    if p.key_id.contains(":") { p.error = "DDD_WEBDAV_USER must not contain a colon" }
+    p
+}
+
+struct Ask {
+    method: str,
+    name: str = "", // "" for the folder itself
+    folder: str = "", // the path of another folder instead, from the root of the server
+    headers: Vec<(str, str)> = [],
+    body: str = "",
+    file: Option<ddd.outbound.FilePart> = .None,
+    range_from: u64 = 0u64,
+    into: str = "",
+    patience_s: u64 = 30u64,
+}
+
+fn ask(p: ddd.offsite.Place, roots: tls.TrustStore, r: Ask, tell: |u64| -> bool) -> ddd.outbound.Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let login = "${p.key_id}:${p.secret}"
+    let lb: [u8] = login
+    let headers = r.headers.clone()
+    headers.push(("Authorization", "Basic ${std.enc.base64_str(lb, std.enc.Base64.Standard)}"))
+    headers.push(("User-Agent", "ddd"))
+    if r.range_from > 0u64 { headers.push(("Range", "bytes=${r.range_from}-")) }
+    let to = p.address.clone()
+    if !r.folder.is_empty() { to.path = r.folder.clone() }
+    // A folder's address ends in a slash. Some servers send whoever leaves it out somewhere else.
+    to.path = if r.name.is_empty() { "${to.path}/" } else { "${to.path}/${ddd.offsite.encoded(r.name, false)}" }
+    ddd.outbound.call(ddd.outbound.Call { method: r.method.clone(), address: to, headers: headers, body: r.body.clone(), file: r.file.clone(), into: r.into.clone(), into_at: r.range_from, patience_s: r.patience_s }, roots, tell)
+}
+
+fn go_on(_: u64) -> bool { true }
+
+/// What went wrong, and whether it stays wrong until somebody changes something.
+pub fn trouble(a: ddd.outbound.Answer, p: ddd.offsite.Place) -> (str, bool) {
+    if a.status == 0u64 { return (a.error.clone(), false) }
+    let why = if a.status == 401u64 { "the user name or the password is wrong, or this login may not use WebDAV" }
+        else if a.status == 403u64 { "this login is not allowed to do that in the folder" }
+        else if a.status == 404u64 || a.status == 409u64 { "there is no such folder. Is DDD_WEBDAV_URL right?" }
+        else if a.status == 405u64 || a.status == 501u64 { "this address does not speak WebDAV. Is DDD_WEBDAV_URL right?" }
+        else if a.status == 413u64 { "a file of this size is not accepted there. The server, or a proxy in front of it, has a limit" }
+        else if a.status == 507u64 { "there is no room left" }
+        else if a.status == 423u64 { "the file is locked at the moment" }
+        else if a.status >= 300u64 && a.status < 400u64 {
+            let to = a.header("location")
+            "the address leads somewhere else${if to.is_empty() { "" } else { ", to ${ddd.posix.clip(to, 200u64)}" }}. Set DDD_WEBDAV_URL to the right one"
+        }
+        else {
+            // Nextcloud and its relatives say in words what is wrong.
+            let said = ddd.offsite.unescaped(ddd.offsite.tag(a.body, "s:message")).trim()
+            "the answer was ${a.status}${if said.is_empty() { "" } else { " (${ddd.posix.clip(said, 200u64)})" }}"
+        }
+    ("${p.address.host}: ${why}", (a.status >= 300u64 && a.status < 500u64 && a.status != 408u64 && a.status != 423u64 && a.status != 429u64) || a.status == 501u64 || a.status == 507u64)
+}
+
+// ---------------------------------------------------------------- reading a listing
+
+/// "Mon, 12 Jan 2026 09:25:56 GMT"
+pub fn http_date(s: str) -> u64 {
+    let w = s.trim().split(" ")
+    if w.len() != 6u64 || w[1u64].len() != 2u64 { return 0u64 }
+    let month = ""
+    let names = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")
+    for i in 0u64..12u64 { if names[i] == w[2u64] { month = if i < 9u64 { "0${i + 1u64}" } else { "${i + 1u64}" } } }
+    let t = try { std.time.parse_rfc3339("${w[3u64]}-${month}-${w[1u64]}T${w[4u64]}Z")?.ns / 1000000000i64 } catch { _ => 0i64 }
+    if t > 0i64 { t.to_u64() } else { 0u64 }
+}
+
+/// "/dav/a%20b/" as "a b": the last part of a path. Empty when it is not one that DDD can use.
+fn last_name(href: str) -> str {
+    let path = href.trim()
+    while path.ends_with("/") { let v: view str = path[0u64..(path.len() - 1u64)]; path = v.to_owned() }
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1u64]
+    let b: [u8] = last
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2u64 < b.len() {
+            let (hi, lo) = (ddd.server.hex_nibble(b[i + 1u64]), ddd.server.hex_nibble(b[i + 2u64]))
+            if hi > 15u8 || lo > 15u8 { return "" }
+            out.push_byte((hi << 4u8) | lo)
+            i = i + 3u64
+        } else {
+            out.push_byte(b[i])
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// The entries of a "multistatus" answer. Servers choose the prefixes of the names (`d:href`, `D:href`, `href`) and the
+/// order as they like, so this goes through the tags and only looks at what comes after the colon.
+pub fn read_listing(xml: str) -> Vec<Entry> {
+    let out = Vec.new<Entry>()
+    let now = Entry { name: "", size: 0u64, is_folder: false, epoch: 0u64 }
+    let pieces = xml.split("<")
+    for i in 1u64..pieces.len() {
+        let p = try { pieces[i].split_once(">")? } catch { _ => continue }
+        let closing = p.before.starts_with("/")
+        let first = std.text.replace(std.text.replace(std.text.replace(std.text.replace(p.before, "\r", " "), "\n", " "), "\t", " "), "/", " ").trim().split(" ")[0u64].clone()
+        let words = first.split(":")
+        let name = ddd.golden_record.ascii_lower(words[words.len() - 1u64])
+        let text = ddd.offsite.unescaped(p.after.trim())
+        if closing {
+            if name == "response" && !now.name.is_empty() { out.push(now.clone()) }
+            continue
+        }
+        if name == "response" { now = Entry { name: "", size: 0u64, is_folder: false, epoch: 0u64 } }
+        if name == "href" && now.name.is_empty() { now.name = last_name(text) }
+        if name == "collection" { now.is_folder = true }
+        if name == "getcontentlength" && !text.is_empty() { now.size = try { std.num.parse_u64(text)? } catch { _ => 0u64 } }
+        if name == "getlastmodified" && !text.is_empty() { now.epoch = http_date(text) }
+    }
+    out
+}
+
+const WHAT: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"
+
+fn propfind(p: ddd.offsite.Place, roots: tls.TrustStore, name: str, depth: str) -> ddd.outbound.Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    ask(p, roots, Ask { method: "PROPFIND", name: name.clone(), headers: [("Depth", depth.clone()), ("Content-Type", "application/xml; charset=utf-8")], body: WHAT }, go_on)
+}
+
+/// Make the folder, and those above it that are missing.
+fn make_folder(p: ddd.offsite.Place, roots: tls.TrustStore) -> ddd.outbound.Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let missing = [p.address.path.clone()].to_vec()
+    let last = ddd.outbound.failed("the folder could not be made")
+    for _ in 0u64..40u64 {
+        if missing.is_empty() { break }
+        let at = missing[missing.len() - 1u64].clone()
+        last = ask(p, roots, Ask { method: "MKCOL", folder: at.clone() }, go_on)
+        if last.status == 409u64 || last.status == 404u64 {
+            let parts = at.split("/")
+            parts.truncate(parts.len() - 1u64)
+            let above = std.text.join(parts, "/")
+            if above.is_empty() { break }
+            missing.push(above)
+            continue
+        }
+        // 405: it exists.
+        if !last.is_ok() && last.status != 405u64 { break }
+        let _ = try { missing.pop()? } catch { _ => break }
+    }
+    last
+}
+
+/// All archives and copies of the settings in the folder.
+pub fn list(p: ddd.offsite.Place, roots: tls.TrustStore) -> ddd.offsite.Listing needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let l = ddd.offsite.Listing { copies: [], configs: [], error: "", lasting: false }
+    let a = propfind(p, roots, "", "1")
+    if a.status == 404u64 || a.status == 409u64 {
+        let made = make_folder(p, roots)
+        if made.is_ok() || made.status == 405u64 { a = propfind(p, roots, "", "1") } else if made.status > 0u64 { a = made }
+    }
+    if a.status == 200u64 { a.status = 405u64 } // a web page, not a listing
+    if !a.is_ok() {
+        let (why, lasting) = trouble(a, p)
+        l.error = why
+        l.lasting = lasting
+        return l
+    }
+    for e in read_listing(a.body) {
+        if e.is_folder { continue }
+        ddd.offsite.sort_in(mut l.copies, mut l.configs, e.name, e.size, e.epoch)
+    }
+    l
+}
+
+/// Is there a file of this name, and how large is it?
+pub fn size_there(p: ddd.offsite.Place, roots: tls.TrustStore, name: str) -> Result<Option<u64>, (str, bool)> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let a = propfind(p, roots, name, "0")
+    if a.status == 404u64 { return .Ok(.None) }
+    if a.status == 200u64 { a.status = 405u64 } // a web page, not a listing
+    if !a.is_ok() { return .Err(trouble(a, p)) }
+    let all = read_listing(a.body)
+    if all.is_empty() || all[0u64].is_folder { return .Err(("${p.address.host} did not say how large ${name} is", false)) }
+    .Ok(.Some(all[0u64].size))
+}
+
+// Nextcloud refuses names that end in `.part`.
+fn part_name(name: str) -> str { "${name}.uploading" }
+
+/// Send the whole file, then give it its name. Returns what went wrong, and whether that lasts.
+pub fn upload(p: ddd.offsite.Place, roots: tls.TrustStore, path: str, name: str, size: u64, tell: |u64| -> bool) -> (str, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let part = part_name(name)
+    let sent: u64 = 0u64
+    // A server may need minutes to put a large file together before it answers.
+    let a = ask(p, roots, Ask { method: "PUT", name: part.clone(), headers: [("Content-Type", "application/octet-stream")], file: .Some(ddd.outbound.FilePart { path: path.clone(), from: 0u64, len: size }), patience_s: 600u64 }) { (n: u64) -> bool => { sent = n; tell(n) } }
+    // A proxy in front of the server can lose patience, or the connection can break, after everything has arrived.
+    // Only then can the file still be whole.
+    let late = !a.is_ok() && sent == size && (a.status == 0u64 || a.status == 502u64 || a.status == 504u64)
+    if !a.is_ok() && !late {
+        // Too large, or no room: what did arrive would only take more of it.
+        if a.status == 413u64 || a.status == 507u64 { remove_part(p, roots, name) }
+        return trouble(a, p)
+    }
+    let there: u64 = 0u64
+    for i in 0u64..(if late { 12u64 } else { 1u64 }) {
+        if i > 0u64 { std.sys.Clock.sleep(std.time.seconds(5i64)) }
+        there = match size_there(p, roots, part) { .Ok(n) => n ?? 0u64, .Err(e) => if late { 0u64 } else { return e } }
+        if there == size { break }
+    }
+    if there != size { return if late { trouble(a, p) } else { ("${p.address.host} has ${there} bytes of ${name} instead of ${size}", false) } }
+    rename(p, roots, part, name)
+}
+
+fn rename(p: ddd.offsite.Place, roots: tls.TrustStore, from: str, to: str) -> (str, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let path = "${p.address.path}/${ddd.offsite.encoded(to, false)}"
+    let whole = "${if p.address.secure { "https" } else { "http" }}://${p.address.host_header()}${path}"
+    let a = ddd.outbound.failed("")
+    // Behind a proxy a server can take its own address for another one. The path alone means the same.
+    for target in [whole, path] {
+        a = ask(p, roots, Ask { method: "MOVE", name: from.clone(), headers: [("Destination", target.clone()), ("Overwrite", "F")], patience_s: 600u64 }, go_on)
+        if a.status != 502u64 && a.status != 400u64 { break }
+    }
+    // 412: the name is taken. Whoever asks next what is there finds out by what.
+    if a.is_ok() || a.status == 412u64 { ("", false) } else { trouble(a, p) }
+}
+
+pub fn remove(p: ddd.offsite.Place, roots: tls.TrustStore, name: str) -> ddd.outbound.Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    ask(p, roots, Ask { method: "DELETE", name: name.clone() }, go_on)
+}
+
+/// Delete what an upload left that did not get to its end.
+pub fn remove_part(p: ddd.offsite.Place, roots: tls.TrustStore, name: str) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let _ = remove(p, roots, part_name(name))
+}
+
+/// A short text, under a name that is not taken.
+pub fn send_text(p: ddd.offsite.Place, roots: tls.TrustStore, name: str, text: str) -> (str, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let a = ask(p, roots, Ask { method: "PUT", name: part_name(name), headers: [("Content-Type", "application/octet-stream")], body: text.clone() }, go_on)
+    if !a.is_ok() { return trouble(a, p) }
+    let (why, lasting) = rename(p, roots, part_name(name), name)
+    if !why.is_empty() { return (why, lasting) }
+    // Still there under the first name: another DDD took the last one in the meantime.
+    if size_there(p, roots, part_name(name)) is .Ok(.Some(_)) {
+        remove_part(p, roots, name)
+        return ("${p.address.host} has another file named ${name}", false)
+    }
+    ("", false)
+}
+
+/// Read a file, into the answer or into a file here from `from` on.
+pub fn read(p: ddd.offsite.Place, roots: tls.TrustStore, name: str, from: u64, into: str, tell: |u64| -> bool) -> ddd.outbound.Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    ask(p, roots, Ask { method: "GET", name: name.clone(), range_from: from, into: into.clone() }, tell)
+}

@@ -1,0 +1,140 @@
+namespace ddd.hooks;
+
+// Commands of the user's own that run inside a container around its backup, such as one that puts an app into
+// maintenance mode and one that ends it.
+//
+// Whatever happens in between, the second one is tried once the first one has started. A file in `.ddd/hooks/` says that
+// it is still owed, so that the next start of DDD can make up for it. The commands come from DDD's settings only, never
+// from a label or an image.
+
+pub const USUAL_LIMIT_S: u64 = 300u64
+const LONGEST_S: u64 = 86400u64
+
+/// A container whose command after the backup is still to run.
+@derive(std.Json)
+pub struct Owed {
+    container_id: str = "", // "" when nothing is owed
+    name: str = "",
+    command: str = "",
+    limit_s: u64 = 0u64,
+}
+
+/// Why these cannot be saved; empty when they can.
+pub fn error_in(target: str, before: str, after: str, limit_s: u64) -> str {
+    if before.trim().is_empty() && after.trim().is_empty() { return if limit_s > LONGEST_S { "exec_timeout_s must be at most ${LONGEST_S}" } else { "" } }
+    if !target.starts_with("container:") { return "Commands belong to one container. Set them there, not for the whole stack" }
+    if before.len() > 4000u64 || after.len() > 4000u64 { return "A command can have at most 4000 characters" }
+    if before.contains("\0") || after.contains("\0") { return "A command must be text" }
+    if limit_s > LONGEST_S { return "exec_timeout_s must be at most ${LONGEST_S}" }
+    ""
+}
+
+fn marker(backup_dir: str, container_id: str) -> str { "${backup_dir}/.ddd/hooks/${container_id}" }
+
+/// What a command said, without parts of the command itself: a shell repeats it in some errors, passwords included.
+/// Everybody who may look at the history sees this.
+pub fn without_command(said: str, command: str) -> str {
+    let out = said.clone()
+    let words = Vec.new<str>()
+    let flat = command.clone()
+    for c in ["\n", "\t", "\"", "'", "=", ";", "(", ")", "|", "&", "`", ",", "<", ">", ":", "@"] { flat = std.text.replace(flat, c, " ") }
+    for w in flat.split(" ") {
+        let word = w.trim()
+        if word.starts_with("-") && !word.starts_with("--") && word.len() >= 6u64 {
+            let v: view str = word[2u64..word.len()]
+            words.push(v.to_owned())
+        }
+        if word.len() < 4u64 || word.starts_with("/") || word.starts_with("-") { continue }
+        words.push(word)
+    }
+    // Whoever knows all of a web address may often use it.
+    for w in std.text.replace(std.text.replace(std.text.replace(command, "\"", " "), "'", " "), "\n", " ").split(" ") {
+        let after = try { w.split_once("://")?.after.clone() } catch { _ => continue }
+        let below = try { after.split_once("/")?.after.clone() } catch { _ => continue }
+        for c in ["?", "&", "=", "#"] { below = std.text.replace(below, c, "/") }
+        for part in below.split("/") { if part.len() >= 4u64 { words.push(part.clone()) } }
+    }
+    // The first word is the program, which is what people need to read.
+    let first = flat.trim().split(" ")[0u64].clone()
+    words.sort_by { (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) }
+    for w in words { if w != first { out = std.text.replace(out, w, "…") } }
+    out
+}
+
+/// Run one command. Returns what went wrong, empty when it went well.
+fn run(sock_path: str, container_id: str, command: str, limit_s: u64, cancel_mark: str) -> str needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let limit = if limit_s == 0u64 { USUAL_LIMIT_S } else { limit_s }
+    let r = ddd.docker_api.exec_limited(sock_path, container_id, command, limit, cancel_mark)
+    if !r.problem.is_empty() { return r.problem }
+    if r.exit_code == 0i64 { return "" }
+    let lines = Vec.new<str>()
+    for l in r.said.split("\n") { if !l.trim().is_empty() { lines.push(l.trim()) } }
+    let from = if lines.len() > 3u64 { lines.len() - 3u64 } else { 0u64 }
+    let last = Vec.new<str>()
+    for i in from..lines.len() { last.push(lines[i].clone()) }
+    if r.exit_code == 126i64 || r.exit_code == 127i64 {
+        let all = std.text.join(last, " ")
+        if last.is_empty() || all.contains("executable file not found") || ddd.golden_record.ascii_lower(all).contains("no such file") { return "the container has no shell (sh), or the program is missing" }
+    }
+    "it ended with code ${r.exit_code}${if last.is_empty() { "" } else { ": ${ddd.posix.clip(without_command(std.text.join(last, " "), command), 300u64)}" }}"
+}
+
+/// Run the command before the backup. Returns what is owed afterwards, and why there can be no backup.
+pub fn before(sock_path: str, backup_dir: str, container_id: str, name: str, s: ddd.state.ContainerSettings, cancel_mark: str) -> (Owed, str) needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let owed = Owed {}
+    if !s.post_exec.trim().is_empty() {
+        let o = Owed { container_id: container_id.clone(), name: name.clone(), command: s.post_exec.clone(), limit_s: s.exec_timeout_s }
+        let _ = try { std.sys.Fs.make_dir_all("${backup_dir}/.ddd/hooks")? } catch { _ => () }
+        let path = marker(backup_dir, container_id)
+        let marked = try {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(o)).view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            ""
+        } catch {
+            e => if e.kind is std.sys.IoKind.Exists { "Another backup of '${name}' is running, or its command after the last one has not run yet" } else { "The backup folder is not writable" }
+        }
+        if !marked.is_empty() { return (owed, marked) }
+        owed = o
+    }
+    if s.pre_exec.trim().is_empty() { return (owed, "") }
+    let bad = run(sock_path, container_id, s.pre_exec, s.exec_timeout_s, cancel_mark)
+    (owed, if bad.is_empty() || bad == ddd.orchestrator.CANCELLED { bad } else { "The command before the backup of '${name}' did not work, so no backup was made: ${bad}" })
+}
+
+/// Run the command after the backup, if it is still owed. Returns what went wrong.
+pub fn after(sock_path: str, backup_dir: str, mut o: Owed) -> str needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    if o.container_id.is_empty() { return "" }
+    let bad = run(sock_path, o.container_id, o.command, o.limit_s, "")
+    let _ = try { std.sys.Fs.remove(marker(backup_dir, o.container_id))? } catch { std.sys.IoError { .. } => () }
+    o.container_id = ""
+    if bad.is_empty() { "" } else { "The command after the backup of '${o.name}' did not work: ${bad}. Look whether the container needs your help" }
+}
+
+/// What backups that were cut off still owe. Ask before any new backup can begin.
+pub fn left_over(backup_dir: str) -> Vec<Owed> needs { std.sys.Fs } {
+    let out = Vec.new<Owed>()
+    let entries = try { std.sys.Fs.list("${backup_dir}/.ddd/hooks")? } catch { _ => return out }
+    for e in entries {
+        let path = marker(backup_dir, e.name)
+        let o = try { std.json.decode<Owed>(std.sys.Fs.read_text(path)?)? } catch { _ => Owed {} }
+        // Cut off while it was written: then nothing has run yet.
+        if o.container_id != e.name { let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }; continue }
+        out.push(o)
+    }
+    out
+}
+
+/// Try to make up for one of them. None: its container does not run yet. After a crash of the whole computer it may need
+/// a while to come up; with `last` there is no further try.
+pub fn make_up(sock_path: str, backup_dir: str, mut o: Owed, last: bool) -> Option<str> needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let state = try {
+        let v = ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(o.container_id)}/json")?
+        match v.get_view("State") { .Some(st) => ddd.orchestrator.get_jstr(st, "Status"), .None => "gone" }
+    } catch { _ => "" }
+    if state == "running" { return .Some(after(sock_path, backup_dir, mut o)) }
+    if state != "gone" && !last { return .None }
+    let _ = try { std.sys.Fs.remove(marker(backup_dir, o.container_id))? } catch { std.sys.IoError { .. } => () }
+    .Some("The command after the backup of '${o.name}' could not run, because the container is not running")
+}

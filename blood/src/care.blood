@@ -1,0 +1,245 @@
+namespace ddd.care;
+
+// Looking after backups that are already there. A disk can change a file without telling anyone, so every archive is read
+// again from time to time and compared with its checksums.
+
+const DAY: u64 = 86400u64
+
+/// When an archive was last read. Every archive is checked as soon as it is made, so one that DDD knows as good but has
+/// no time for was checked back then. 0 for one that was never read, or was replaced since.
+pub fn last_read(it: ddd.orchestrator.BackupArchiveItem, noted: str, known: bool, now_s: u64) -> u64 {
+    let at = std.text.parse_u64(noted) ?? 0u64
+    // A file from a computer whose clock is ahead would count as new forever.
+    if at < it.modified_epoch && it.modified_epoch <= now_s { at = 0u64 }
+    if at == 0u64 && known { it.modified_epoch } else { at }
+}
+
+/// The archive that has waited longest to be read again, if one of them has waited long enough. `every` is in days, and
+/// 0 means never.
+pub fn next_check(items: Vec<ddd.orchestrator.BackupArchiveItem>, read_at: Map<str, str>, known: Vec<str>, every: u64, now_s: u64) -> Option<ddd.orchestrator.BackupArchiveItem> {
+    if every == 0u64 { return .None }
+    let found: Option<ddd.orchestrator.BackupArchiveItem> = .None
+    let oldest = now_s
+    for it in items {
+        let noted = try { read_at.get_str(it.filename)?.clone() } catch { _ => "" }
+        let at = last_read(it, noted, known.contains(it.filename), now_s)
+        if at + every * DAY > now_s || at >= oldest { continue }
+        oldest = at
+        found = .Some(it.clone())
+    }
+    found
+}
+
+/// The archives whose turn it may be. One is only tried once a day, also when there was no room for it or the time of the
+/// check could not be saved. `tried`: when each of them was.
+pub fn not_tried(items: Vec<ddd.orchestrator.BackupArchiveItem>, tried: Map<str, u64>, now_s: u64) -> Vec<ddd.orchestrator.BackupArchiveItem> {
+    let out = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+    for it in items {
+        let at = try { tried.get_str(it.filename)?.clone() } catch { _ => 0u64 }
+        // A clock that was put back must not stop the checks.
+        if at == 0u64 || now_s >= at + DAY || now_s < at { out.push(it.clone()) }
+    }
+    out
+}
+
+/// A stack archive is unpacked next to itself to look inside. Without room for that nothing can be said about it.
+pub fn room_error(backup_dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem) -> str needs { ddd.posix.PosixPerm } {
+    if it.kind != "stack" { return "" }
+    let need = it.size_bytes
+    for b in items { if b.filename == it.base { need = need + b.size_bytes } }
+    match ddd.posix.free_bytes(backup_dir) {
+        .Some(free) => if free < need + 67108864u64 { "There is not enough free space in the backup folder to check '${it.filename}'" } else { "" },
+        .None => "",
+    }
+}
+
+/// The archives whose last check failed, as long as they are still the same files.
+pub fn damaged(backup_dir: str, items: Vec<str>, checks: Map<str, str>) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for name in items {
+        let noted = try { checks.get_str(name)?.clone() } catch { _ => continue }
+        if !noted.starts_with("bad ") { continue }
+        if ddd.state.check_result(noted, ddd.state.check_stamp(backup_dir, name)) is .Some(ok) { if !ok { out.push(name.clone()) } }
+    }
+    out
+}
+
+/// What to tell the user about damaged archives. `offsite` are those with a copy of the same size offsite.
+pub fn damage_problem(bad: Vec<str>, offsite: Vec<str>) -> str {
+    if bad.is_empty() { return "" }
+    let copy = if offsite.is_empty() { "" } else { " There is a copy of ${if bad.len() == 1u64 { "it" } else { "'${offsite[0u64]}'" }} in the offsite storage. It may be intact: delete the file here, then bring the copy back." }
+    if bad.len() == 1u64 {
+        return "The backup '${bad[0u64]}' failed its check and may not be restorable. Make a new full backup, and look at the disk if this happens again.${copy}"
+    }
+    "${bad.len()} backups failed their check and may not be restorable, among them '${bad[0u64]}'. Make new full backups, and look at the disk.${copy}"
+}
+
+// ---------------------------------------------------------------- restore drills
+
+/// What a drill calls its copies: the original name with this behind it.
+pub const DRILL_SUFFIX: str = "-ddd-test"
+
+/// Everything a drill makes has this label, and whatever has it is removed again.
+const DRILL_LABEL: str = "ddd.drill=true"
+
+/// Archives without the settings or without the data cannot start anything on their own.
+pub fn can_drill(scope: str) -> bool { scope != "data_only" && scope != "config_only" && scope != "partial" }
+
+/// `skip` names containers and stacks, with or without "container:" or "stack:" before them.
+pub fn is_skipped(kind: str, name: str, skip: Vec<str>) -> bool {
+    for s in skip { if s == name || s == "${kind}:${name}" { return true } }
+    false
+}
+
+/// The newest archive of the container or stack whose last drill is longest ago, if it is long enough. One that failed
+/// gets another chance a day later, once there is a newer backup.
+pub fn next_drill(items: Vec<ddd.orchestrator.BackupArchiveItem>, scopes: Map<str, str>, done: Vec<ddd.state.DrillRecord>, every: u64, skip: Vec<str>, now_s: u64) -> Option<ddd.orchestrator.BackupArchiveItem> {
+    if every == 0u64 { return .None }
+    let newest = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+    for it in items {
+        if !can_drill(try { scopes.get_str(it.filename)?.clone() } catch { _ => "" }) || is_skipped(it.kind, it.target_name, skip) { continue }
+        let known = false
+        for n in mut newest {
+            if n.kind != it.kind || n.target_name != it.target_name { continue }
+            known = true
+            if it.modified_epoch > n.modified_epoch { n = it.clone() }
+        }
+        if !known { newest.push(it.clone()) }
+    }
+    let found: Option<ddd.orchestrator.BackupArchiveItem> = .None
+    let oldest = now_s + 1u64
+    for n in newest {
+        let at = 0u64
+        let wait = 0u64
+        for d in done {
+            if d.kind != n.kind || d.target != n.target_name { continue }
+            at = d.at_epoch
+            wait = if !d.ok && d.archive_name != n.filename { DAY } else { every * DAY }
+        }
+        if at + wait > now_s || at >= oldest { continue }
+        oldest = at
+        found = .Some(n.clone())
+    }
+    found
+}
+
+/// Failed drills of what is still drilled, as problems to show. `there` has the "kind:name" of all that has a backup.
+pub fn drill_problems(done: Vec<ddd.state.DrillRecord>, skip: Vec<str>, there: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for d in done {
+        if d.ok || is_skipped(d.kind, d.target, skip) || !there.contains("${d.kind}:${d.target}") { continue }
+        out.push("The last restore test of '${d.target}' failed: ${ddd.posix.clip(d.message, 300u64)}")
+    }
+    out
+}
+
+/// The names under `key` of everything with the drill label at one of Docker's lists.
+/// Not those of another DDD that is testing at the moment.
+fn labelled(sock_path: str, list: str, inside: str, key: str, own: str, states: Vec<(str, str)>) -> Vec<str> needs { std.sys.Net } {
+    let sep = if list.contains("?") { "&" } else { "?" }
+    let got = try { ddd.docker_api.get_json(sock_path, "${list}${sep}filters=${ddd.docker_api.url_encode_segment("{\"label\":[\"${DRILL_LABEL}\"]}")}")? } catch { _ => return [] }
+    if inside.is_empty() { return own_ones(got, key, own, states) }
+    match got.get_view(inside) { .Some(v) => own_ones(v, key, own, states), .None => [] }
+}
+
+pub fn own_ones(all: view std.json.Value, key: str, own: str, states: Vec<(str, str)>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..all.len() {
+        if all.at_view(i) is .Some(v) {
+            // Not only the filter decides what is deleted.
+            let drill = match v.get_view("Labels") { .Some(l) => ddd.orchestrator.get_jstr(l, "ddd.drill") == "true", .None => false }
+            if drill && !ddd.docker_api.is_owner_at_work(ddd.docker_api.owner_of(v), own, states) { out.push(ddd.orchestrator.get_jstr(v, key)) }
+        }
+    }
+    out
+}
+
+/// Remove everything a drill has made, also one that was cut off. Returns what is still there. `own`: the id of the
+/// container DDD runs in. Only one of its drills runs at a time, so all of them can go.
+pub fn clear_drill(sock_path: str, own: str) -> Vec<str> needs { std.sys.Net } {
+    let .Some(states) = ddd.docker_api.states_of_all(sock_path) else { return [] }
+    for id in labelled(sock_path, "/containers/json?all=1", "", "Id", own, states) { ddd.docker_api.remove_helper(sock_path, id) }
+    for v in labelled(sock_path, "/volumes", "Volumes", "Name", own, states) { ddd.docker_api.remove_volume(sock_path, v) }
+    for n in labelled(sock_path, "/networks", "", "Id", own, states) {
+        let _ = try { let _ = ddd.docker_api.delete_req(sock_path, "/networks/${ddd.docker_api.url_encode_segment(n)}")? } catch { _ => () }
+    }
+    let left = labelled(sock_path, "/containers/json?all=1", "", "Id", own, states)
+    for v in labelled(sock_path, "/volumes", "Volumes", "Name", own, states) { left.push(v.clone()) }
+    for n in labelled(sock_path, "/networks", "", "Name", own, states) { left.push(n.clone()) }
+    left
+}
+
+/// One image can go by many names, "postgres:16" and "docker.io/library/postgres:16", but has one id. None: not known.
+fn image_ids(sock_path: str) -> Option<Vec<str>> needs { std.sys.Net } {
+    let out = Vec.new<str>()
+    let all = try { ddd.docker_api.get_json(sock_path, "/images/json?all=1")? } catch { _ => return .None }
+    for i in 0u64..all.len() {
+        if all.at_view(i) is .Some(v) { out.push(ddd.orchestrator.get_jstr(v, "Id")) }
+    }
+    .Some(out)
+}
+
+/// Did this image come only after `before` was read?
+pub fn came_later(id: str, before: Option<Vec<str>>) -> bool {
+    match before { .Some(b) => !id.is_empty() && !b.contains(id), .None => false }
+}
+
+/// "web is healthy, db keeps running": how the copies did.
+pub fn how_it_went(parts: Vec<(str, str)>) -> str {
+    let out = Vec.new<str>()
+    for (name, state) in parts {
+        out.push("${name} ${if state == "healthy" { "is healthy" } else if state == "finished" { "ran and ended without an error" } else { "keeps running" }}")
+    }
+    std.text.join(out, ", ")
+}
+
+/// Restore an archive beside the original, see whether it runs, and remove the copy again. The copy has no ports, no
+/// access to the host, and no way out of its own network unless `internet` is set: a second copy of an app must not
+/// send the same mails or fetch the same jobs as the first. Only one drill may run at a time.
+pub fn run_drill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, it: ddd.orchestrator.BackupArchiveItem, internet: bool, on_step: (u64, str) -> ()) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    let no_room = room_error(self_cfg.backup_dir, ddd.orchestrator.list_backup_archives(self_cfg.backup_dir), it)
+    if !no_room.is_empty() { return (false, std.text.replace(no_room, "to check", "to test")) }
+    let stuck = clear_drill(sock_path, self_cfg.self_container_id)
+    if !stuck.is_empty() { return (false, "What an earlier restore test made cannot be removed: ${std.text.join(stuck, ", ")}") }
+    let before = image_ids(sock_path)
+    let how = if internet { "open" } else { "closed" }
+    let images = Vec.new<str>()
+    let warnings = Vec.new<str>()
+    let went = Vec.new<(str, str)>()
+    let ok = false
+    let message = ""
+    if it.kind == "stack" {
+        let res = ddd.restore.restore_stack_and_tell(sock_path, self_cfg, ddd.restore.StackRestoreRequest { archive_filename: it.filename.clone(), mode: "sandbox", target_suffix: DRILL_SUFFIX, drill: how }, on_step)
+        ok = res.ok
+        message = res.error.clone()
+        for s in res.restored_services {
+            images.push(s.image.clone())
+            went.push((s.restored_container_name.clone(), s.container_state.clone()))
+        }
+        warnings = res.warnings.clone()
+    } else {
+        on_step(30u64, "Restoring a copy")
+        let name = "${it.target_name}${DRILL_SUFFIX}"
+        let res = ddd.restore.restore_archive(sock_path, self_cfg, ddd.restore.RestoreRequest { archive_filename: it.filename.clone(), mode: "sandbox", target_name: name.clone(), attach_network: name, drill: how })
+        ok = res.ok
+        message = res.error.clone()
+        images.push(res.image.clone())
+        went.push((res.restored_container_name.clone(), res.container_state.clone()))
+        warnings = res.warnings.clone()
+    }
+    on_step(97u64, "Removing the copy")
+    let left = clear_drill(sock_path, self_cfg.self_container_id)
+    // Images that came only for the drill. Docker refuses to remove one that something else uses by now, and a restore
+    // that has found one but not made its container yet has to come first.
+    let lock = ddd.restore.wait_for_turn(self_cfg.backup_dir)
+    for i in images {
+        if i.is_empty() || i.contains("@") || !came_later(ddd.images.facts(sock_path, i).id, before) { continue }
+        let _ = try { let _ = ddd.docker_api.delete_req(sock_path, "/images/${ddd.docker_api.url_encode_segment(i)}")? } catch { _ => () }
+    }
+    ddd.restore.end_turn(lock)
+    if ok { message = how_it_went(went) } else {
+        for w in warnings { if w.contains("made without secrets") { message = "${message}. The backup was made without secrets, so its app may not start without them"; break } }
+    }
+    if !left.is_empty() { return (false, "${if ok { "The backup works, but the copy" } else { "${message}. The copy" }} could not be removed completely: ${std.text.join(left, ", ")}") }
+    (ok, message)
+}

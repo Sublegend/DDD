@@ -1,0 +1,1702 @@
+namespace ddd.worker;
+
+@derive(std.Json)
+pub struct MountSpec {
+    source_dir: str,
+    arc_prefix: str,
+    kind: str,        // "volume" | "bind" | "db_dumps" | "image"
+    volume_name: str = "",
+    host_path: str = "",
+    container_path: str = "",
+    safe_name: str = "",
+    skip: Vec<str> = [], // folders below it that stay out, such as DDD's own backups
+    leave_out: Vec<str> = [], // patterns of files and folders that stay out
+    untouched: str = "", // a folder that patterns do not apply to, "." for the whole mount
+    dumped: str = "",    // the data folder of a database that is in the backup as a dump, "." for the whole mount
+    dumped_keep: Vec<str> = [], // the only files of it that are copied
+}
+
+@derive(std.Json)
+pub struct HostFileCopySpec {
+    source_path: str,
+    arc_name: str,
+    role: str, // "compose" | "env"
+}
+
+@derive(std.Json)
+pub struct BackupJobSpec {
+    container_name: str,
+    output_path: str,
+    golden_record_path: str,
+    backup_timestamp: str,
+    stack_name: str = "",
+    service_name: str = "",
+    consistency: str = "live", // "live" | "paused" | "stopped" (while the files were copied)
+    backup_scope: str = "full", // "full" | "data_only" | "config_only" | "custom"
+    ddd_version: str = "",
+    compression_level: u8 = 6u8,
+    freeze: str = "",     // SQLite files: "" are safe already | "ask" to pause the container for them | "report" them
+    freeze_dir: str = "",
+    index_path: str = "",      // where to note the files of a full backup
+    base_archive: str = "",    // the full backup that already holds the files that did not change
+    base_member: str = "",     // the archive inside it, when it is a stack bundle
+    base_sha256: str = "",
+    base_image: str = "",      // whose archive in there has the image
+    base_index: str = "",
+    base_started_ns: i64 = 0i64,
+    seal_header: str = "",     // the beginning of an encrypted archive; its key comes in a variable
+    mounts: Vec<MountSpec>,
+    host_files: Vec<HostFileCopySpec>,
+}
+
+@derive(std.Json)
+pub struct MountSummary {
+    kind: str,
+    name: str,
+    arc_prefix: str,
+    files: u64,
+    bytes: u64,
+    host_path: str = "",
+    container_path: str = "",
+    safe_name: str = "",
+    is_file: bool = false,
+}
+
+@derive(std.Json)
+pub struct BackupWorkerOutput {
+    ok: bool,
+    error: str = "",
+    archive_path: str = "",
+    archive_sha256: str = "",
+    compressed_bytes: u64 = 0u64,
+    uncompressed_bytes: u64 = 0u64,
+    tar_stream_bytes: u64 = 0u64,
+    files_count: u64 = 0u64,
+    checksums_count: u64 = 0u64,
+    original_compose_file: str = "",
+    original_env_file: str = "",
+    warnings: Vec<str>,
+    sqlite_files: u64 = 0u64,
+    sqlite_names: str = "", // the first few
+    sqlite_frozen: bool = false,
+    frozen_ms: u64 = 0u64,
+    freeze_error: str = "",
+    started_ns: i64 = 0i64,
+    indexed: bool = false,
+    base_files: u64 = 0u64, // listed, but only in the full backup this one builds on
+    base_bytes: u64 = 0u64,
+    left_out: u64 = 0u64,   // files and folders that patterns kept out
+    files_missed: u64 = 0u64, // files the archive should hold but does not, or not faithfully
+    walk_and_read_ms: u64 = 0u64,
+    deflate_ms: u64 = 0u64,
+    write_ms: u64 = 0u64,
+    total_ms: u64 = 0u64,
+    peak_rss_kb: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct RestoreJobSpec {
+    archive_path: str,
+    targets: Vec<ddd.tar_gzip.ExtractTarget>,
+    db_dump_dest: str = "",
+    verify_checksums: bool = true,
+    apply_permissions: bool = true,
+    base_path: str = "", // the full backup, when the archive builds on one
+    undo: bool = false,  // unpack nothing; put back what a killed restore had set aside
+    hold: Vec<str> = [], // folders whose old contents stay set aside until a second job with `finish` or `undo`
+    loading: str = "",   // one of these: when it held anything, make an empty folder in it for a database to fill
+    only_move: bool = false, // with `finish`: put the new in its place, but keep the old
+    finish: Vec<Aside> = [], // unpack nothing; the restore worked, so these old contents can go
+}
+
+@derive(std.Json)
+pub struct RestoreWorkerOutput {
+    ok: bool,
+    error: str = "",
+    archive_sha256: str = "",
+    files_verified: u64 = 0u64,
+    checksums_expected: u64 = 0u64,
+    checksum_mismatches: Vec<str>,
+    missing_checksums: Vec<str>,
+    extracted_files: u64 = 0u64,
+    extracted_bytes: u64 = 0u64,
+    total_ms: u64 = 0u64,
+    peak_rss_kb: u64 = 0u64,
+    warnings: Vec<str> = [],
+    held: Vec<Aside> = [],
+    loading: bool = false, // the folder for the database was made
+    stuck: bool = false,   // it failed, and not all old contents could be put back
+}
+
+/// The lines of `checksums.sha256`. They wait in a file next to the archive: with a million files they are 100 MB, and
+/// the worker has little memory.
+struct CheckList {
+    path: str,
+    buf: std.bytes.Bytes,
+    count: u64,
+    last: str, // the newest hash
+}
+
+fn CheckList.add(mut c: CheckList, path: str, sha256: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.buf.push_str(ddd.tar_gzip.format_checksum_line(sha256, path))
+    c.count = c.count + 1u64
+    c.last = sha256.clone()
+    if c.buf.len() >= 1048576u64 { c.flush()? }
+}
+
+fn CheckList.flush(mut c: CheckList) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(c.path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, c.buf.view_of())?
+    c.buf.clear()
+}
+
+struct WalkStats {
+    files: u64,
+    bytes: u64,
+    is_file: bool,
+    base_files: u64,
+    base_bytes: u64,
+    left_out: u64,
+}
+
+/// Files up to this size are read ahead in parallel; most of the time spent on a tree of small files is waiting for disk.
+const SMALL_FILE_BYTES: u64 = 262144u64
+const READ_AHEAD_THREADS: u64 = 8u64
+const READ_AHEAD_BATCH: u64 = 64u64
+
+fn worker_threads_env() -> u64 needs { std.sys.Env } {
+    ddd.docker_api.parse_worker_threads(std.sys.Env.var("DDD_THREADS") ?? "")
+}
+
+fn io_thread_cap(override_threads: u64) -> u64 {
+    if override_threads > 0u64 { override_threads } else { READ_AHEAD_THREADS }
+}
+
+/// One directory entry, inspected and, when small, already read and hashed.
+struct Loaded {
+    found: bool,
+    kind: std.sys.FileKind,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    mtime: u64,
+    link_target: str,
+    has_data: bool,
+    data: std.bytes.Bytes,
+    sha256: str,
+    stamp: ddd.changes.Stamp,
+    in_base: bool, // unchanged since the full backup, which has it
+}
+
+fn timestamp_secs(ts: std.time.Timestamp) -> u64 {
+    if ts.ns <= 0i64 { 0u64 } else { (ts.ns / 1000000000i64).to_u64() }
+}
+
+/// Read a small file whole. Returns false, leaving it to the streaming path, if anything about it is unusual.
+fn read_small_file(path: str, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is std.sys.FileKind.File) || st.len > SMALL_FILE_BYTES { return false }
+        while into.len() < st.len {
+            if std.sys.Fs.read_some_max(fd, mut into, st.len - into.len())? == 0u64 { return false }
+        }
+        let after = std.sys.Fs.stat_fd(fd)?
+        after.len == st.len && after.modified.ns == st.modified.ns
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Loaded needs { std.sys.Fs, std.os.Libc } {
+    let out = Loaded {
+        found: false,
+        kind: std.sys.FileKind.Other,
+        uid: 0u32,
+        gid: 0u32,
+        mode: 0u32,
+        mtime: 0u64,
+        link_target: "",
+        has_data: false,
+        data: std.bytes.Bytes.new(),
+        sha256: "",
+        stamp: ddd.changes.Stamp { ino: 0u64, size: 0u64, mtime: 0i64, ctime: 0i64 },
+        in_base: false,
+    }
+    let raw = try { std.os.lstat(path)? } catch { _ => return out }
+    let st = std.sys.stat_meta(raw)
+    out.found = true
+    out.kind = st.kind
+    out.uid = std.sys.stat_uid(raw)
+    out.gid = std.sys.stat_gid(raw)
+    out.mode = std.sys.stat_mode(raw).to_u32() & 4095u32
+    out.mtime = timestamp_secs(st.modified)
+    out.stamp = ddd.changes.stamp_of(raw)
+    if earlier is .Some(e) && st.kind is std.sys.FileKind.File {
+        out.sha256 = ddd.changes.hash_if_same(e, arc, out.stamp)
+        out.in_base = !out.sha256.is_empty()
+        if out.in_base { return out }
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        out.link_target = try { std.sys.Fs.read_link(path)? } catch { _ => "" }
+    } else if st.kind is std.sys.FileKind.File && st.len <= SMALL_FILE_BYTES {
+        out.data.reserve(st.len)
+        if read_small_file(path, mut out.data) {
+            let h = std.crypto.Sha256.new()
+            h.update(out.data.view_of())
+            out.sha256 = ddd.posix.hex_encode_32(h.finish())
+            out.has_data = true
+        }
+    }
+    out
+}
+
+/// Files that are not in the archive as they should be. The text list is capped; the count is not.
+struct Misses {
+    count: u64,
+}
+
+fn note_missed(mut misses: Misses, mut warnings: Vec<str>, msg: str) {
+    misses.count = misses.count + 1u64
+    add_note(mut warnings, msg)
+}
+
+fn add_note(mut warnings: Vec<str>, msg: str) {
+    if warnings.len() < 50u64 { warnings.push(msg.clone()) }
+}
+
+fn is_present(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false }
+}
+
+fn push_jstr(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+fn archive_one_file(
+    mut writer: ddd.tar_gzip.GzipTarWriter,
+    disk_path: str,
+    arc_path: str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mut checksums: CheckList,
+    mut warnings: Vec<str>,
+    mut misses: Misses,
+    mut io_buf: std.bytes.Bytes,
+    mut stats: WalkStats,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let res = writer.add_file_stream_and_hash(disk_path, arc_path, mode, uid, gid, mut io_buf)?
+    if !res.added && res.vanished {
+        add_note(mut warnings, "Deleted while the backup ran: ${arc_path}")
+        return
+    }
+    if !res.problem.is_empty() {
+        note_missed(mut misses, mut warnings, "${arc_path} ${res.problem}")
+    } else if res.changed {
+        add_note(mut warnings, "Written to while it was copied: ${arc_path}")
+    }
+    if res.added {
+        checksums.add(arc_path, res.sha256)?
+        stats.files = stats.files + 1u64
+        stats.bytes = stats.bytes + res.bytes_written
+    }
+}
+
+/// Open a folder and make sure it is the one meant, not one that a link on the way leads to. Returns -1 if it is not.
+fn open_real_folder(path: str, real_path: str) -> i32 needs { std.sys.Fs } {
+    let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { std.sys.IoError { .. } => return -1i32 }
+    let is_it = try { std.sys.Fs.read_link("/proc/self/fd/${raw}")? == real_path } catch { std.sys.IoError { .. } => false }
+    if is_it { return raw }
+    close_folder(raw)
+    -1i32
+}
+
+fn close_folder(raw: i32) needs { std.sys.Fs } {
+    if raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+}
+
+// ---------------------------------------------------------------- SQLite files of a running application
+
+/// SQLite spreads a database over up to four files. Copied one after the other while the application writes, they do not
+/// fit together. Copied while it is paused, they are what a power cut would leave, which SQLite is built to recover from.
+const SQLITE_COMPANIONS: [str; 3] = ["-wal", "-shm", "-journal"]
+
+struct FrozenFile {
+    arc: str,
+    copy: str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+struct Frozen {
+    dbs: Vec<str>,          // archive paths of the databases
+    files: Vec<FrozenFile>, // the databases and what was next to them
+}
+
+/// Is this path one that the frozen copies answer for? A companion that appeared later belongs to a newer state.
+fn is_frozen(f: Frozen, arc: str) -> bool {
+    if f.dbs.is_empty() { return false }
+    if f.dbs.contains(arc) { return true }
+    for c in SQLITE_COMPANIONS {
+        if !arc.ends_with(c) { continue }
+        let base: view str = arc[0u64..(arc.len() - c.len())]
+        if f.dbs.contains(base.to_owned()) { return true }
+    }
+    false
+}
+
+fn looks_like_sqlite(name: str, all: Vec<str>) -> bool {
+    let n = ddd.golden_record.ascii_lower(name)
+    for end in [".db", ".db3", ".sqlite", ".sqlite3", ".sqlitedb", ".s3db", ".sdb", ".storedata", ".dat"] { if n.ends_with(end) { return true } }
+    if !n.contains(".") { return true }
+    // Under any other name it gives itself away while it is in use. The names are sorted.
+    for c in ["-wal", "-journal"] {
+        let want = "${name}${c}"
+        let lo: u64 = 0u64
+        let hi = all.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if all[mid] == want { return true }
+            if all[mid] < want { lo = mid + 1u64 } else { hi = mid }
+        }
+    }
+    false
+}
+
+pub fn is_sqlite(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !(std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.File) { return false }
+        let b = std.bytes.Bytes.with_capacity(16u64)
+        while b.len() < 16u64 { if std.sys.Fs.read_some_max(fd, mut b, 16u64 - b.len())? == 0u64 { return false } }
+        b.view_of()[0u64..15u64] == std.bytes.of_str("SQLite format 3").view_of() && b.view_of()[15u64] == 0u8
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Some file systems (network drives, old XFS) do not say in a listing what an entry is.
+fn kind_of(e: std.sys.DirEntry, here: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    if !(e.kind is std.sys.FileKind.Other) { return e.kind }
+    try { std.sys.Fs.lstat("${here}/${e.name}")?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other }
+}
+
+/// Paths of SQLite databases below a mount, relative to it; "" when the mount is one itself.
+fn find_sqlite(m: MountSpec) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+    let out = Vec.new<str>()
+    let disk_dir = m.source_dir.clone()
+    let kind = try { std.sys.Fs.lstat(disk_dir)?.kind } catch { std.sys.IoError { .. } => return out }
+    if kind is std.sys.FileKind.File {
+        if is_sqlite(disk_dir) { out.push("") }
+        return out
+    }
+    let real_root = try { std.sys.Fs.resolve(disk_dir)? } catch { std.sys.IoError { .. } => return out }
+    let todo = [""].to_vec()
+    while !todo.is_empty() {
+        let rel = try { todo.pop()? } catch { _ => break }
+        if !rel.is_empty() && m.skip.contains(rel) { continue }
+        let sub = if rel.is_empty() { "" } else { "/${rel}" }
+        let pinned = open_real_folder("${disk_dir}${sub}", "${real_root}${sub}")
+        if pinned < 0i32 { continue }
+        let here = "/proc/self/fd/${pinned}"
+        let names = Vec.new<str>()
+        let listing = try { std.sys.Fs.list_lossless("${here}/")?.entries } catch { std.sys.IoError { .. } => [] }
+        for e in listing { names.push(e.name.clone()) }
+        names.sort_by { (a: str, b: str) -> std.Ordering => a.cmp(b) }
+        for e in listing {
+            let below = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+            let kind = kind_of(e, here)
+            if m.skip.contains(below) || stays_out(m, below, kind is std.sys.FileKind.Dir) { continue }
+            match kind {
+                std.sys.FileKind.Dir => todo.push(below)
+                std.sys.FileKind.File => { if looks_like_sqlite(e.name, names) && is_sqlite("${here}/${e.name}") { out.push(below) } }
+                _ => ()
+            }
+        }
+        close_folder(pinned)
+    }
+    out
+}
+
+/// Copy a file with its owner, mode and time. False when it cannot be read or there is no room.
+fn copy_aside(from: str, to: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    try {
+        let src = std.sys.Fs.open(from, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move src)
+        // A file can say that it is larger than what is in it, and fill the disk as a copy.
+        if ddd.posix.free_bytes(ddd.posix.parent_dir(to)) is .Some(free) { if std.sys.Fs.stat_fd(src)?.len > free - ddd.docker_api.floor_of(free) { return false } }
+        let dst = std.sys.Fs.open(to, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move dst)
+        while true {
+            buf.clear()
+            if std.sys.Fs.read_some_max(src, mut buf, 262144u64)? == 0u64 { break }
+            std.sys.Fs.write_all(dst, buf.view_of())?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+struct FreezeResult {
+    frozen: Frozen,
+    found: Vec<str>,
+    ms: u64,
+    error: str,
+}
+
+fn signal(job: BackupJobSpec, name: str) needs { std.sys.Fs } {
+    let _ = try {
+        let fd = std.sys.Fs.open("${job.freeze_dir}/${name}", std.sys.OpenHow.Truncate)?
+        std.sys.Fs.close_quiet(move fd)
+    } catch { std.sys.IoError { .. } => () }
+}
+
+/// Find the SQLite databases, have the container paused, and copy them aside.
+fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let r = FreezeResult { frozen: Frozen { dbs: [], files: [] }, found: [], ms: 0u64, error: "" }
+    if job.freeze.is_empty() { return r }
+    let _ = try { std.sys.Fs.make_dir_all(job.freeze_dir)? } catch { std.sys.IoError { .. } => () }
+    let disk = Vec.new<(str, str, str)>()
+    for m in job.mounts {
+        if m.kind != "volume" && m.kind != "bind" { continue }
+        for rel in find_sqlite(m) {
+            let sub = if rel.is_empty() { "" } else { "/${rel}" }
+            disk.push((m.source_dir.clone(), rel.clone(), "${m.arc_prefix}${sub}"))
+            r.found.push(if rel.is_empty() { m.container_path.clone() } else { "${m.container_path}/${rel}" })
+        }
+    }
+    if disk.is_empty() || job.freeze != "ask" {
+        signal(job, "done")
+        return r
+    }
+    signal(job, "ask")
+    let answer = ""
+    for _ in 0u64..12000u64 {
+        answer = try { std.sys.Fs.read_text("${job.freeze_dir}/go")? } catch { _ => "" }
+        if !answer.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    if answer != "ok" {
+        r.error = if answer.is_empty() { "no answer" } else { answer }
+        signal(job, "done")
+        return r
+    }
+    let t0 = std.perf.now_ns()
+    for (source, rel, arc) in disk {
+        // Before it was paused, the application could swap a folder on the way for a link.
+        let (top, below) = if rel.is_empty() { (ddd.posix.parent_dir(source), "") } else { (source.clone(), ddd.posix.parent_dir(rel)) }
+        let pinned = ddd.posix.walk_in(top, below, false)
+        if pinned < 0i32 { continue }
+        defer ddd.posix.close_dir(pinned)
+        let path = "${ddd.posix.via(pinned)}/${ddd.golden_record.split_posix_parent_and_name(if rel.is_empty() { source.clone() } else { "/${rel}" }).1}"
+        for end in ["", "-wal", "-shm", "-journal"] {
+            let raw = try { std.os.lstat("${path}${end}")? } catch { _ => continue }
+            if !(std.sys.stat_meta(raw).kind is std.sys.FileKind.File) { continue }
+            let copy = "${job.freeze_dir}/${r.frozen.files.len()}"
+            if !copy_aside("${path}${end}", copy, mut buf) { r.error = "${arc}${end} could not be copied aside" }
+            let f = FrozenFile { arc: "${arc}${end}", copy: copy, mode: std.sys.stat_mode(raw).to_u32() & 4095u32, uid: std.sys.stat_uid(raw), gid: std.sys.stat_gid(raw) }
+            let _ = ddd.posix.apply_metadata(f.copy, f.uid, f.gid, 384u32, timestamp_secs(std.sys.stat_meta(raw).modified), false)
+            r.frozen.files.push(move f)
+        }
+        r.frozen.dbs.push(arc.clone())
+        if !r.error.is_empty() { break }
+    }
+    r.ms = (std.perf.now_ns() - t0) / 1000000u64
+    signal(job, "done")
+    if !r.error.is_empty() { r.frozen = Frozen { dbs: [], files: [] } }
+    r
+}
+
+/// Do the patterns keep this out? `inside`: its path below the mount.
+fn stays_out(m: MountSpec, inside: str, is_folder: bool) -> bool {
+    if m.leave_out.is_empty() || m.untouched == "." { return false }
+    if !m.untouched.is_empty() && (ddd.posix.is_within(inside, m.untouched) || ddd.posix.is_within(m.untouched, inside)) { return false }
+    ddd.patterns.leaves_out(m.leave_out, "${if m.container_path == "/" { "" } else { m.container_path }}/${inside}", is_folder)
+}
+
+/// Is this next to an SQLite database that is copied? Without it, the database could lose what was written last.
+fn belongs_to_kept(m: MountSpec, inside: str, name: str, names: Vec<str>) -> bool {
+    for c in SQLITE_COMPANIONS {
+        if !name.ends_with(c) { continue }
+        let db: view str = name[0u64..(name.len() - c.len())]
+        let db_inside: view str = inside[0u64..(inside.len() - c.len())]
+        if names.contains(db.to_owned()) && !stays_out(m, db_inside.to_owned(), false) { return true }
+    }
+    false
+}
+
+/// Archive a mount. A source that is not there is an error: an archive without it would pass for a good backup.
+fn walk_and_archive(
+    mut writer: ddd.tar_gzip.GzipTarWriter,
+    m: MountSpec,
+    frozen: Frozen,
+    earlier: Option<ddd.changes.Earlier>,
+    mut index: ddd.changes.IndexWriter,
+    mut checksums: CheckList,
+    mut warnings: Vec<str>,
+    mut misses: Misses,
+    mut io_buf: std.bytes.Bytes,
+    io_threads: u64,
+) -> WalkStats needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stats = WalkStats { files: 0u64, bytes: 0u64, is_file: false, base_files: 0u64, base_bytes: 0u64, left_out: 0u64 }
+    let disk_dir = m.source_dir.clone()
+    let arc_prefix = m.arc_prefix.clone()
+    let root = load_entry(disk_dir, "", .None)
+    if root.kind is std.sys.FileKind.File {
+        stats.is_file = true
+        if frozen.dbs.contains(arc_prefix) {
+            for f in frozen.files {
+                if f.arc == arc_prefix { archive_one_file(mut writer, f.copy, arc_prefix, f.mode, f.uid, f.gid, mut checksums, mut warnings, mut misses, mut io_buf, mut stats)? }
+            }
+            return stats
+        }
+        archive_one_file(mut writer, disk_dir, arc_prefix, root.mode, root.uid, root.gid, mut checksums, mut warnings, mut misses, mut io_buf, mut stats)?
+        return stats
+    }
+    if !(root.kind is std.sys.FileKind.Dir) {
+        warnings.push("Mount source is not a file or folder: ${arc_prefix}")
+        fail std.sys.io_of(2i32, arc_prefix)
+    }
+    writer.add_dir(arc_prefix, root.mode, root.uid, root.gid, root.mtime)?
+    let real_root = try { std.sys.Fs.resolve(disk_dir)? } catch { std.sys.IoError { .. } => disk_dir.clone() }
+
+    let dir_stack = [disk_dir.clone()].to_vec()
+    let rel_stack = [arc_prefix.clone()].to_vec()
+    while !dir_stack.is_empty() {
+        let cur_disk = try { dir_stack.pop()? } catch { _ => break }
+        let cur_arc = try { rel_stack.pop()? } catch { _ => break }
+
+        // The application may still be running, and could swap a folder for a link while it waits its turn here. So the
+        // folder is opened first, and everything in it is reached through the open folder.
+        let below: view str = cur_disk[disk_dir.len()..cur_disk.len()]
+        let pinned = open_real_folder(cur_disk, "${real_root}${below}")
+        let here = "/proc/self/fd/${pinned}"
+        let listing = try { if pinned < 0i32 { fail std.sys.io_of(20i32, cur_disk) }; std.sys.Fs.list_lossless("${here}/")? } catch {
+            std.sys.IoError { .. } => {
+                close_folder(pinned)
+                if is_present(cur_disk) {
+                    note_missed(mut misses, mut warnings, "Folder cannot be read: ${cur_arc}")
+                }
+                continue
+            }
+        }
+        for _ in listing.invalid {
+            note_missed(mut misses, mut warnings, "A file in ${cur_arc} has a name that is not valid UTF-8 and is not in the backup")
+        }
+        let names = Vec.with_capacity<str>(listing.entries.len())
+        let folder: view str = if below.is_empty() { "." } else { below[1u64..below.len()] }
+        let dumped = !m.dumped.is_empty() && folder == m.dumped
+        let emptied = Vec.new<str>()
+        let there = Vec.new<str>()
+        if !m.leave_out.is_empty() { for e in listing.entries { there.push(e.name.clone()) } }
+        let to_check = !m.leave_out.is_empty() && !ddd.patterns.is_log_database(there)
+        for e in listing.entries {
+            if dumped && !m.dumped_keep.contains(e.name) { continue }
+            if to_check {
+                let inside = if below.is_empty() { e.name.clone() } else { "${folder}/${e.name}" }
+                let is_folder = kind_of(e, here) is std.sys.FileKind.Dir
+                if stays_out(m, inside, is_folder) && !belongs_to_kept(m, inside, e.name, there) {
+                    stats.left_out = stats.left_out + 1u64
+                    if !is_folder { continue }
+                    emptied.push(e.name.clone())
+                }
+            }
+            names.push(e.name.clone())
+        }
+        names.sort_by { (a: str, b: str) -> std.Ordering => a.cmp(b) }
+
+        let base: u64 = 0u64
+        while base < names.len() {
+            let left = names.len() - base
+            let count = if left < READ_AHEAD_BATCH { left } else { READ_AHEAD_BATCH }
+            let batch = std.tasks.for_n_bounded(count, io_threads) { (i: u64) -> Loaded =>
+                load_entry("${here}/${names[base + i]}", "${cur_arc}/${names[base + i]}", earlier)
+            }
+            let i: u64 = 0u64
+            while i < count {
+                let e = batch[i]
+                let child_disk = "${here}/${names[base + i]}"
+                let child_path = "${cur_disk}/${names[base + i]}"
+                let child_arc = "${cur_arc}/${names[base + i]}"
+                i = i + 1u64
+                if is_frozen(frozen, child_arc) { continue }
+                if !m.skip.is_empty() && !(e.kind is std.sys.FileKind.Dir) {
+                    let own: view str = child_path[(disk_dir.len() + 1u64)..child_path.len()]
+                    if m.skip.contains(own.to_owned()) { continue }
+                }
+                if !e.found {
+                    if is_present(child_disk) {
+                        note_missed(mut misses, mut warnings, "${child_arc} cannot be inspected")
+                    } else {
+                        add_note(mut warnings, "Deleted while the backup ran: ${child_arc}")
+                    }
+                    continue
+                }
+                match e.kind {
+                    std.sys.FileKind.Dir => {
+                        writer.add_dir(child_arc, e.mode, e.uid, e.gid, e.mtime)?
+                        let inside: view str = child_path[(disk_dir.len() + 1u64)..child_path.len()]
+                        // The app may need the folder itself, with its owner and mode.
+                        if m.skip.contains(inside.to_owned()) || emptied.contains(names[base + i - 1u64]) { continue }
+                        dir_stack.push(child_path)
+                        rel_stack.push(child_arc)
+                    }
+                    std.sys.FileKind.Symlink => {
+                        if e.link_target.is_empty() {
+                            note_missed(mut misses, mut warnings, "Link cannot be read: ${child_arc}")
+                        } else {
+                            writer.add_symlink(child_arc, e.link_target, e.uid, e.gid, e.mtime)?
+                        }
+                    }
+                    std.sys.FileKind.File => {
+                        if e.in_base {
+                            checksums.add(child_arc, e.sha256)?
+                            stats.base_files = stats.base_files + 1u64
+                            stats.base_bytes = stats.base_bytes + e.stamp.size
+                        } else if e.has_data {
+                            writer.add_loaded_file(child_arc, e.data.view_of(), e.mode, e.uid, e.gid, e.mtime)?
+                            ddd.changes.note(mut index, child_arc, e.stamp, e.sha256)
+                            checksums.add(child_arc, e.sha256)?
+                            stats.files = stats.files + 1u64
+                            stats.bytes = stats.bytes + e.data.len()
+                        } else {
+                            let (had, missed) = (checksums.count, misses.count)
+                            archive_one_file(mut writer, child_disk, child_arc, e.mode, e.uid, e.gid, mut checksums, mut warnings, mut misses, mut io_buf, mut stats)?
+                            // One that changed while it was copied has another stamp the next time.
+                            if checksums.count > had && misses.count == missed { ddd.changes.note(mut index, child_arc, e.stamp, checksums.last) }
+                        }
+                    }
+                    _ => {
+                        // Sockets, FIFOs and device nodes hold no data; the application recreates them.
+                    }
+                }
+            }
+            base = base + count
+        }
+        close_folder(pinned)
+    }
+    for f in frozen.files {
+        if !f.arc.starts_with("${arc_prefix}/") { continue }
+        archive_one_file(mut writer, f.copy, f.arc, f.mode, f.uid, f.gid, mut checksums, mut warnings, mut misses, mut io_buf, mut stats)?
+    }
+    stats
+}
+
+fn build_manifest_json(
+    job: BackupJobSpec,
+    mount_summaries: Vec<MountSummary>,
+    checksums_count: u64,
+    total_files: u64,
+    total_bytes: u64,
+    orig_compose: str,
+    orig_env: str,
+    files_missed: u64,
+    sqlite: FreezeResult,
+    base_files: u64,
+    base_bytes: u64,
+    left_out: u64,
+) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\n  \"manifest_version\": \"2.1.0\",\n  \"ddd_version\": ")
+    push_jstr(mut b, job.ddd_version)
+    b.push_str(",\n  \"created_at\": ")
+    push_jstr(mut b, job.backup_timestamp)
+    b.push_str(",\n  \"container_name\": ")
+    push_jstr(mut b, job.container_name)
+    b.push_str(",\n  \"stack_name\": ")
+    push_jstr(mut b, job.stack_name)
+    b.push_str(",\n  \"service_name\": ")
+    push_jstr(mut b, if job.service_name.is_empty() { job.container_name.clone() } else { job.service_name.clone() })
+    b.push_str(",\n  \"backup_scope\": ")
+    // A backup that leaves something out is not a full one.
+    push_jstr(mut b, if job.backup_scope.is_empty() || job.backup_scope == "full" { if left_out > 0u64 { "custom" } else { "full" } } else { job.backup_scope.clone() })
+    b.push_str(",\n  \"consistency\": ")
+    push_jstr(mut b, job.consistency)
+    b.push_str(",\n  \"sqlite_files\": ")
+    b.push_u64(sqlite.found.len())
+    b.push_str(",\n  \"sqlite_frozen\": ")
+    b.push_str(if sqlite.frozen.dbs.is_empty() { "false" } else { "true" })
+    b.push_str(",\n  \"files_missed\": ")
+    b.push_u64(files_missed)
+    b.push_str(",\n  \"files_count\": ")
+    b.push_u64(total_files)
+    b.push_str(",\n  \"uncompressed_bytes\": ")
+    b.push_u64(total_bytes)
+    b.push_str(",\n  \"checksums_count\": ")
+    b.push_u64(checksums_count)
+    b.push_str(",\n  \"original_compose_file\": ")
+    push_jstr(mut b, orig_compose)
+    b.push_str(",\n  \"original_env_file\": ")
+    push_jstr(mut b, orig_env)
+    let by_dump = false
+    for m in job.mounts { if !m.dumped.is_empty() { by_dump = true } }
+    if by_dump { b.push_str(",\n  \"database_by_dump\": true") }
+    if left_out > 0u64 {
+        let used = Vec.new<str>()
+        for m in job.mounts { for p in m.leave_out { if !used.contains(p) { used.push(p.clone()) } } }
+        b.push_str(",\n  \"left_out\": {\"items\":${left_out},\"patterns\":${std.json.encode(used)}}")
+    }
+    if !job.base_archive.is_empty() {
+        b.push_str(",\n  \"base\": {\"archive\":")
+        push_jstr(mut b, job.base_archive)
+        b.push_str(",\"member\":")
+        push_jstr(mut b, job.base_member)
+        b.push_str(",\"sha256\":")
+        push_jstr(mut b, job.base_sha256)
+        b.push_str(",\"image\":")
+        push_jstr(mut b, job.base_image)
+        b.push_str(",\"files\":${base_files},\"bytes\":${base_bytes}}")
+    }
+    b.push_str(",\n  \"mounts\": [")
+    let i: u64 = 0u64
+    while i < mount_summaries.len() {
+        if i > 0u64 { b.push_str(",") }
+        let ms = mount_summaries[i]
+        b.push_str("{\"kind\":")
+        push_jstr(mut b, ms.kind)
+        b.push_str(",\"name\":")
+        push_jstr(mut b, ms.name)
+        b.push_str(",\"arc_prefix\":")
+        push_jstr(mut b, ms.arc_prefix)
+        b.push_str(",\"container_path\":")
+        push_jstr(mut b, ms.container_path)
+        b.push_str(",\"host_path\":")
+        push_jstr(mut b, ms.host_path)
+        b.push_str(",\"safe_name\":")
+        push_jstr(mut b, ms.safe_name)
+        b.push_str(if ms.is_file { ",\"is_file\":true" } else { ",\"is_file\":false" })
+        b.push_str(",\"files\":")
+        b.push_u64(ms.files)
+        b.push_str(",\"bytes\":")
+        b.push_u64(ms.bytes)
+        b.push_str("}")
+        i = i + 1u64
+    }
+    b.push_str("]\n}\n")
+    b
+}
+
+fn first_few(all: Vec<str>, n: u64) -> Vec<str> {
+    let out = all.clone()
+    if out.len() > n {
+        out.truncate(n)
+        out.push("…")
+    }
+    out
+}
+
+pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, std.tasks.Tasks, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let t_start = std.perf.now_ns()
+    let warnings = Vec.new<str>()
+    let wt = worker_threads_env()
+    let io_threads = io_thread_cap(wt)
+
+    let job_raw = try { std.sys.Fs.read_text(job_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return BackupWorkerOutput { ok: false, error: ddd.mount_guard.unread(kind), warnings: move warnings }
+        }
+        _ => {
+            return BackupWorkerOutput { ok: false, error: "Invalid job: ${job_path}", warnings: move warnings }
+        }
+    }
+    let job = try { std.json.decode<BackupJobSpec>(job_raw)? } catch {
+        _ => {
+            return BackupWorkerOutput { ok: false, error: "Invalid job JSON: ${job_path}", warnings: move warnings }
+        }
+    }
+
+    // Before anything is looked at: whatever changes from here on counts as changed the next time.
+    let started_ns = std.sys.Clock.wall().ns
+    let earlier: Option<ddd.changes.Earlier> = if job.base_archive.is_empty() { .None } else {
+        try { .Some(ddd.changes.load_index(job.base_index, job.base_started_ns)?) } catch {
+            _ => return BackupWorkerOutput { ok: false, error: "No random numbers available", warnings: move warnings }
+        }
+    }
+    let index = ddd.changes.index_writer(job.index_path)
+    let base_files: u64 = 0u64
+    let base_bytes: u64 = 0u64
+    let left_out: u64 = 0u64
+
+    let archive_key: [u8; 16] = if job.seal_header.is_empty() { [0u8; 16] } else {
+        match ddd.crypt.Keys.unlock(job.seal_header) { .Ok(k) => k, .Err(why) => return BackupWorkerOutput { ok: false, error: "The archive cannot be encrypted: ${why}", warnings: move warnings } }
+    }
+    let nonce = try { std.sys.Random.bytes(16u64)? } catch { _ => return BackupWorkerOutput { ok: false, error: "No random numbers available", warnings: move warnings } }
+    let tmp_out = "${job.output_path}.tmp"
+    let writer_opt: Option<ddd.tar_gzip.GzipTarWriter> = try {
+        .Some(ddd.tar_gzip.GzipTarWriter.open_with_threads(tmp_out, job.compression_level, wt)?)
+    } catch {
+        _ => .None
+    }
+    let writer = match writer_opt {
+        .Some(w) => move w,
+        .None => {
+            return BackupWorkerOutput { ok: false, error: "Cannot create output archive: ${tmp_out}", warnings: move warnings }
+        }
+    }
+
+    if !job.seal_header.is_empty() { writer.seal_with(job.seal_header, archive_key, nonce.view_of()) }
+    let checksums = CheckList { path: "${job.output_path}.sums.tmp", buf: std.bytes.Bytes.new(), count: 0u64, last: "" }
+    let _ = try { std.sys.Fs.remove(checksums.path)? } catch { _ => () }
+    let mount_summaries = Vec.new<MountSummary>()
+    let io_buf = std.bytes.Bytes.with_capacity(262144u64)
+    let now_s = ddd.posix.now_epoch_secs()
+    let total_files: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let orig_compose = ""
+    let orig_env = ""
+    let misses = Misses { count: 0u64 }
+    let ice = freeze_sqlite(job, mut io_buf)
+
+    let write_err = ""
+    let write_ok = try {
+        // 1. Add golden_record.json
+        let gr_bytes = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(job.golden_record_path, mut gr_bytes)?
+        let gr_sha = writer.add_bytes_and_hash("golden_record.json", gr_bytes.view_of(), 420u32, now_s)?
+        checksums.add("golden_record.json", gr_sha)?
+        total_files = total_files + 1u64
+        total_bytes = total_bytes + gr_bytes.len()
+
+        // 2. Add any batched host files (docker-compose.yml, .env)
+        for hf in job.host_files {
+            let e = load_entry(hf.source_path, "", .None)
+            if !(e.kind is std.sys.FileKind.File) {
+                // A stack without a .env file is normal.
+                if hf.role != "env" { add_note(mut warnings, "The original compose file was not found next to the stack; the generated one is used instead") }
+                continue
+            }
+            let hs = WalkStats { files: 0u64, bytes: 0u64, is_file: true, base_files: 0u64, base_bytes: 0u64, left_out: 0u64 }
+            archive_one_file(mut writer, hf.source_path, hf.arc_name, e.mode, e.uid, e.gid, mut checksums, mut warnings, mut misses, mut io_buf, mut hs)?
+            total_files = total_files + hs.files
+            total_bytes = total_bytes + hs.bytes
+            if hs.files > 0u64 && hf.role == "compose" { orig_compose = hf.arc_name.clone() }
+            if hs.files > 0u64 && hf.role == "env" { orig_env = hf.arc_name.clone() }
+        }
+
+        // 3. Stream all batched mounts (volumes, bind mounts, db dumps)
+        for m in job.mounts {
+            let ws = walk_and_archive(
+                mut writer,
+                m,
+                ice.frozen,
+                earlier,
+                mut index,
+                mut checksums,
+                mut warnings,
+                mut misses,
+                mut io_buf,
+                io_threads,
+            )?
+            total_files = total_files + ws.files
+            total_bytes = total_bytes + ws.bytes
+            base_files = base_files + ws.base_files
+            base_bytes = base_bytes + ws.base_bytes
+            left_out = left_out + ws.left_out
+            mount_summaries.push(MountSummary {
+                kind: m.kind.clone(),
+                name: m.volume_name.clone(),
+                arc_prefix: m.arc_prefix.clone(),
+                files: ws.files,
+                bytes: ws.bytes,
+                host_path: m.host_path.clone(),
+                container_path: m.container_path.clone(),
+                safe_name: m.safe_name.clone(),
+                is_file: ws.is_file,
+            })
+        }
+
+        // 4. Emit checksums.sha256
+        checksums.flush()?
+        let listed = writer.add_file_stream_and_hash(checksums.path, "checksums.sha256", 420u32, 0u32, 0u32, mut io_buf)?
+        if !listed.added || !listed.problem.is_empty() { fail std.sys.io_of(5i32, "checksums.sha256") }
+        total_files = total_files + 1u64
+        total_bytes = total_bytes + listed.bytes_written
+
+        // 5. Emit backup_manifest.json
+        let mf_buf = build_manifest_json(
+            job,
+            mount_summaries,
+            checksums.count,
+            total_files,
+            total_bytes,
+            orig_compose,
+            orig_env,
+            misses.count,
+            ice,
+            base_files,
+            base_bytes,
+            left_out,
+        )
+        let _ = writer.add_bytes_and_hash("backup_manifest.json", mf_buf.view_of(), 420u32, now_s)?
+        total_files = total_files + 1u64
+        total_bytes = total_bytes + mf_buf.len()
+
+        true
+    } catch {
+        e => {
+            write_err = "${ddd.posix.why_not_written(e.kind)}${if e.path.is_empty() { "" } else { " (${e.path})" }}"
+            false
+        }
+    }
+
+    let _ = try { std.sys.Fs.remove(checksums.path)? } catch { _ => () }
+    if !write_ok {
+        let _ = try { writer.finish()? } catch {
+            _ => ddd.tar_gzip.FinishStats {
+                archive_sha256: "",
+                compressed_bytes: 0u64,
+                uncompressed_stream_bytes: 0u64,
+                deflate_ms: 0u64,
+                write_ms: 0u64,
+            }
+        }
+        let _ = try { std.sys.Fs.remove(tmp_out)? } catch { _ => () }
+        return BackupWorkerOutput { ok: false, error: "The archive could not be written${write_err}", warnings: move warnings }
+    }
+
+    let fin = try { writer.finish()? } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp_out)? } catch { _ => () }
+            return BackupWorkerOutput { ok: false, error: "The archive could not be finished${ddd.posix.why_not_written(e.kind)}", warnings: move warnings }
+        }
+    }
+
+    // Atomic rename .tmp -> final
+    let renamed = try { std.sys.Fs.rename(tmp_out, job.output_path)?; true } catch { _ => false }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp_out)? } catch { _ => () }
+        return BackupWorkerOutput { ok: false, error: "Failed atomic rename of output archive", warnings: move warnings }
+    }
+
+    ddd.changes.flush(mut index)
+    let total_ms = (std.perf.now_ns() - t_start) / 1000000u64
+    let non_comp_ms = if total_ms > fin.deflate_ms + fin.write_ms {
+        total_ms - fin.deflate_ms - fin.write_ms
+    } else {
+        0u64
+    }
+
+    BackupWorkerOutput {
+        ok: true,
+        error: "",
+        archive_path: job.output_path,
+        archive_sha256: fin.archive_sha256,
+        compressed_bytes: fin.compressed_bytes,
+        uncompressed_bytes: total_bytes,
+        tar_stream_bytes: fin.uncompressed_stream_bytes,
+        files_count: total_files,
+        checksums_count: checksums.count,
+        original_compose_file: orig_compose,
+        original_env_file: orig_env,
+        warnings: move warnings,
+        started_ns: started_ns,
+        indexed: index.ok,
+        base_files: base_files,
+        base_bytes: base_bytes,
+        left_out: left_out,
+        files_missed: misses.count,
+        sqlite_files: ice.found.len(),
+        sqlite_names: std.text.join(first_few(ice.found, 5u64), ", "),
+        sqlite_frozen: !ice.frozen.dbs.is_empty(),
+        frozen_ms: ice.ms,
+        freeze_error: ice.error,
+        walk_and_read_ms: non_comp_ms,
+        deflate_ms: fin.deflate_ms,
+        write_ms: fin.write_ms,
+        total_ms: total_ms,
+        peak_rss_kb: ddd.posix.read_peak_rss_kb(),
+    }
+}
+
+pub fn run_verify_job(archive_path: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    ddd.tar_gzip.scan_or_extract_archive(archive_path, [], true, false)
+}
+
+// While a restore replaces the contents of a volume, the old ones wait in a folder inside it. The folder's name says
+// how far things got, so a restore that was killed can be undone by the next one:
+//   .ddd-moving-*    old files are on their way in or out; nothing new has been written
+//   .ddd-previous-*  all old files are in here; everything beside it is new and unfinished
+//   .ddd-keeping-*   the restore succeeded; what the backup had left out still has to come over from in here
+//   .ddd-trash-*     the restore succeeded; only the clean-up is missing
+const ASIDE_MOVING: str = ".ddd-moving-"
+const ASIDE_PREVIOUS: str = ".ddd-previous-"
+const ASIDE_KEEPING: str = ".ddd-keeping-"
+const ASIDE_TRASH: str = ".ddd-trash-"
+
+// In the folder with the old contents: what of them outlives the restore.
+const KEEP_LIST: str = ".ddd-keep-list"
+
+// A single file waits beside the new one, under one of these and its own name. Each step is one rename or one removal.
+const FILE_OLD: str = ".ddd-file-old-"
+const FILE_NONE: str = ".ddd-file-none-" // there was none
+
+/// A database only starts from nothing in an empty folder. While old contents wait beside it, it gets this one.
+pub const LOADING_DIR: str = ".ddd-loading"
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() { fail std.sys.io_of(84i32, dir) }
+    let out = Vec.with_capacity<str>(listing.entries.len())
+    for e in listing.entries {
+        if e.name != "lost+found" { out.push(e.name.clone()) }
+    }
+    out
+}
+
+fn delete_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Dir {
+        std.sys.Fs.remove_tree(path)?
+    } else {
+        std.sys.Fs.remove(path)?
+    }
+}
+
+fn move_back(dir: str, moving: str) needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
+    if is_present("${dir}/${moving}/${KEEP_LIST}") { delete_path("${dir}/${moving}/${KEEP_LIST}")? }
+    for n in names_in("${dir}/${moving}")? { std.sys.Fs.rename("${dir}/${moving}/${n}", "${dir}/${n}")? }
+    copy_owner("${dir}/${moving}", dir)
+    std.sys.Fs.remove_tree("${dir}/${moving}")?
+}
+
+fn put_back(dir: str, aside: str) needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
+    for n in names_in(dir)? {
+        if n != aside { delete_path("${dir}/${n}")? }
+    }
+    let moving = std.text.replace(aside, ASIDE_PREVIOUS, ASIDE_MOVING)
+    std.sys.Fs.rename("${dir}/${aside}", "${dir}/${moving}")?
+    move_back(dir, moving)?
+}
+
+fn beside(path: str, what: str) -> str {
+    let (dir, name) = ddd.golden_record.split_posix_parent_and_name(path)
+    "${dir}/${what}${name}"
+}
+
+fn set_aside_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = recover_file(path)?
+    if !is_present(path) {
+        std.sys.Fs.close_quiet(std.sys.Fs.open(beside(path, FILE_NONE), std.sys.OpenHow.CreateNew)?)
+    } else {
+        if std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Dir { fail std.sys.io_of(21i32, path) }
+        std.sys.Fs.rename(path, beside(path, FILE_OLD))?
+    }
+}
+
+/// Returns whether an old file was put back.
+fn recover_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let back = is_present(beside(path, FILE_OLD))
+    if back { std.sys.Fs.rename(beside(path, FILE_OLD), path)? }
+    if is_present(beside(path, FILE_NONE)) {
+        if !back && is_present(path) { std.sys.Fs.remove(path)? }
+        std.sys.Fs.remove(beside(path, FILE_NONE))?
+    }
+    back
+}
+
+/// Finish what a killed restore left. Returns whether old contents were put back.
+fn recover(dir: str) -> bool needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
+    let back = false
+    for n in names_in(dir)? {
+        // Anything else may be gone by now: putting old files back deletes what is beside them.
+        if !(n.starts_with(ASIDE_TRASH) || n.starts_with(ASIDE_KEEPING) || n.starts_with(ASIDE_MOVING) || n.starts_with(ASIDE_PREVIOUS)) { continue }
+        // The application can put anything here. A link with such a name would lead into other folders.
+        if !(std.sys.Fs.lstat("${dir}/${n}")?.kind is std.sys.FileKind.Dir) { continue }
+        if n.starts_with(ASIDE_TRASH) { std.sys.Fs.remove_tree("${dir}/${n}")? }
+        if n.starts_with(ASIDE_KEEPING) { std.sys.Fs.remove_tree("${dir}/${bring_over(dir, n)?}")? }
+        if n.starts_with(ASIDE_MOVING) {
+            move_back(dir, n)?
+            back = true
+        }
+        if n.starts_with(ASIDE_PREVIOUS) {
+            let had = !names_in("${dir}/${n}")?.is_empty()
+            put_back(dir, n)?
+            back = back || had
+        }
+    }
+    back
+}
+
+/// Does this path in a volume begin with a name that says how far a restore got?
+pub fn is_aside(rel: str) -> bool {
+    rel.starts_with(ASIDE_MOVING) || rel.starts_with(ASIDE_PREVIOUS) || rel.starts_with(ASIDE_KEEPING) || rel.starts_with(ASIDE_TRASH) || rel == LOADING_DIR || rel.starts_with("${LOADING_DIR}/")
+}
+
+/// Returns the name of the folder that now holds the old contents, empty when there were none. Either all of them are in
+/// it, or none. `mark_empty`: when there were none, an empty folder says so.
+pub fn set_aside(dir: str, mark_empty: bool = false) -> str needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = recover(dir)?
+    let old = names_in(dir)?
+    if old.is_empty() && !mark_empty { return "" }
+    let id = std.perf.now_ns()
+    let moving = "${ASIDE_MOVING}${id}"
+    std.sys.Fs.make_dir_all("${dir}/${moving}")?
+    // It also keeps the owner and mode of the folder itself, which get the values from the archive.
+    copy_owner(dir, "${dir}/${moving}")
+    let done = try {
+        for n in old { std.sys.Fs.rename("${dir}/${n}", "${dir}/${moving}/${n}")? }
+        std.sys.Fs.rename("${dir}/${moving}", "${dir}/${ASIDE_PREVIOUS}${id}")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !done {
+        // A folder that something is mounted on, for example, cannot be moved. The rest goes back at once.
+        move_back(dir, moving)?
+        fail std.sys.io_of(16i32, dir)
+    }
+    "${ASIDE_PREVIOUS}${id}"
+}
+
+/// Move up what a database wrote into a folder of its own.
+fn move_up(a: Aside) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } fails { std.sys.IoError } {
+    if a.name == FILE_OLD { return }
+    let from = "${a.dir}/${LOADING_DIR}"
+    if is_present(from) {
+        for n in names_in(from)? { std.sys.Fs.rename("${from}/${n}", "${a.dir}/${n}")? }
+        // Servers check who owns their data folder, and set that when they first start.
+        copy_owner(from, a.dir)
+        std.sys.Fs.remove_tree(from)?
+    }
+}
+
+/// A file or folder of the old contents that comes over to the new ones.
+@derive(std.Json)
+pub struct Kept {
+    path: str,
+    as_is: bool = false, // it takes the place of what the backup has there
+}
+
+/// Does this lead to something inside a folder, and not to the folder itself?
+fn is_plain_path(p: str) -> bool {
+    for part in p.split("/") { if part.is_empty() || part == "." { return false } }
+    ddd.posix.is_safe_rel_path(p)
+}
+
+/// The list in this folder. An application can put anything there, also a link or something that never ends.
+/// One that cannot be read is an error, because without it all in here would be deleted.
+fn read_kept(old: str) -> Vec<Kept> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${old}/${KEEP_LIST}"
+    if !is_present(path) { return [] }
+    let s = std.sys.Fs.lstat(path)?
+    if !(s.kind is std.sys.FileKind.File) { return [] }
+    if s.len > 67108864u64 { fail std.sys.io_of(27i32, path) }
+    try { std.json.decode<Vec<Kept>>(std.sys.Fs.read_text(path)?)? } catch { _ => fail std.sys.io_of(22i32, path) }
+}
+
+/// What of the old contents in `old` is to stay: it was left out of the backup, so it is nowhere else.
+pub fn kept_of(t: ddd.tar_gzip.ExtractTarget, old: str) -> Vec<Kept> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new<Kept>()
+    for s in t.stays {
+        // One inside another comes over with that.
+        let inner = false
+        for o in t.stays { inner = inner || (o != s && ddd.posix.is_within(s, o)) }
+        if !inner && is_plain_path(s) && is_present("${old}/${s}") { out.push(Kept { path: s.clone(), as_is: true }) }
+    }
+    if t.left_out.is_empty() && t.inside.is_empty() { return out }
+    // The folder itself, and folders in it that have patterns of their own
+    let rules = [("", MountSpec { source_dir: old.clone(), arc_prefix: "", kind: "", container_path: t.container_path.clone(), leave_out: t.left_out.clone(), untouched: t.untouched.clone() })].to_vec()
+    for r in t.inside { rules.push((r.at.clone(), MountSpec { source_dir: old.clone(), arc_prefix: "", kind: "", container_path: r.container_path.clone(), leave_out: r.left_out.clone(), untouched: r.untouched.clone() })) }
+    let todo = [""].to_vec()
+    while !todo.is_empty() {
+        let at = try { todo.pop()? } catch { _ => break }
+        let names = names_in(if at.is_empty() { old.clone() } else { "${old}/${at}" })?
+        if ddd.patterns.is_log_database(names) { continue }
+        for n in names {
+            let inside = if at.is_empty() { n.clone() } else { "${at}/${n}" }
+            let done = false
+            for s in t.stays { if s == inside { done = true } }
+            if done { continue }
+            let is_folder = std.sys.Fs.lstat("${old}/${inside}")?.kind is std.sys.FileKind.Dir
+            let is_out = false
+            let is_kept = false
+            for (above, m) in rules {
+                if !above.is_empty() && (inside == above || !ddd.posix.is_within(inside, above)) { continue }
+                let below: view str = inside[(if above.is_empty() { 0u64 } else { above.len() + 1u64 })..inside.len()]
+                let rel = below.to_owned()
+                if !stays_out(m, rel, is_folder) { continue }
+                is_out = true
+                is_kept = is_kept || !belongs_to_kept(m, rel, n, names)
+            }
+            if is_kept { out.push(Kept { path: inside }) } else if is_folder && !is_out { todo.push(inside) }
+        }
+    }
+    out
+}
+
+fn note_kept(t: ddd.tar_gzip.ExtractTarget, old: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The application can have put anything there.
+    if is_present("${old}/${KEEP_LIST}") { delete_path("${old}/${KEEP_LIST}")? }
+    let kept = kept_of(t, old)?
+    if kept.is_empty() { return }
+    std.sys.Fs.close_quiet(std.sys.Fs.open("${old}/${KEEP_LIST}", std.sys.OpenHow.CreateNew)?)
+    if !ddd.orchestrator.write_file("${old}/${KEEP_LIST}", std.json.encode(kept)) { fail std.sys.io_of(28i32, old) }
+}
+
+fn is_folder_at(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// A folder that is not replaced has everything in its place already, so nothing is written into what is to stay.
+pub fn around_what_stays(t: ddd.tar_gzip.ExtractTarget) -> ddd.tar_gzip.ExtractTarget needs { std.sys.Fs } {
+    let out = t.clone()
+    if t.replace_existing { return out }
+    for s in t.stays {
+        let at = "${t.dest_dir}/${s}"
+        // An empty folder is nothing to keep.
+        let is_empty = is_folder_at(at) && (try { names_in(at)?.is_empty() } catch { std.sys.IoError { .. } => false })
+        if is_present(at) && !is_empty { out.skip_inner.push(s.clone()) }
+    }
+    out
+}
+
+/// Move `from` to `to`. What the backup has there stays, unless `as_is`.
+fn merge(from: str, to: str, as_is: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_present(from) { return }
+    if !is_present(to) { std.sys.Fs.rename(from, to)?; return }
+    if as_is {
+        // An empty folder is nothing to keep.
+        if is_folder_at(from) && names_in(from)?.is_empty() { return }
+        delete_path(to)?
+        std.sys.Fs.rename(from, to)?
+        return
+    }
+    if !is_folder_at(from) || !is_folder_at(to) { return }
+    for n in names_in(from)? { merge("${from}/${n}", "${to}/${n}", false)? }
+}
+
+/// Bring over what stays. Can be done again when it was cut off. Returns what the folder with the rest is called now.
+fn bring_over(dir: str, keeping: str) -> str needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
+    let old = "${dir}/${keeping}"
+    for k in read_kept(old)? {
+        if !is_plain_path(k.path) { continue }
+        let parts = k.path.split("/")
+        let above = ""
+        let open = true
+        // No step leads through a link.
+        for i in 1u64..parts.len() {
+            above = "${above}/${parts[i - 1u64]}"
+            if !is_folder_at("${old}${above}") { open = false; break }
+            if !is_present("${dir}${above}") {
+                std.sys.Fs.make_dir_all("${dir}${above}")?
+                copy_owner("${old}${above}", "${dir}${above}")
+            }
+            if !is_folder_at("${dir}${above}") { open = false; break }
+        }
+        if open { merge("${old}/${k.path}", "${dir}/${k.path}", k.as_is)? }
+    }
+    let gone = std.text.replace(keeping, ASIDE_KEEPING, ASIDE_TRASH)
+    std.sys.Fs.rename(old, "${dir}/${gone}")?
+    gone
+}
+
+/// Everything new is in place: delete the old contents, but for what stays. Returns a warning.
+fn drop_old(a: Aside) -> str needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
+    if a.name == FILE_OLD {
+        for what in [FILE_OLD.clone(), FILE_NONE.clone()] { if is_present(beside(a.dir, what)) { std.sys.Fs.remove(beside(a.dir, what))? } }
+        return ""
+    }
+    let gone = std.text.replace(a.name, ASIDE_PREVIOUS, ASIDE_TRASH)
+    let keeping = std.text.replace(a.name, ASIDE_PREVIOUS, ASIDE_KEEPING)
+    // None of them is there when this was cut off before and is done again.
+    if is_present("${a.dir}/${a.name}") {
+        let keeps = is_present("${a.dir}/${a.name}/${KEEP_LIST}")
+        std.sys.Fs.rename("${a.dir}/${a.name}", "${a.dir}/${if keeps { keeping.clone() } else { gone.clone() }}")?
+    }
+    if is_present("${a.dir}/${keeping}") { let _ = bring_over(a.dir, keeping)? }
+    if !is_present("${a.dir}/${gone}") { return "" }
+    try { std.sys.Fs.remove_tree("${a.dir}/${gone}")?; "" } catch { std.sys.IoError { .. } => "Old files are still in ${gone} and can be deleted" }
+}
+
+fn copy_owner(from: str, to: str) needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let m = ddd.posix.stat_meta_ids(from)
+    let _ = ddd.posix.apply_metadata(to, m.uid, m.gid, m.mode, ddd.posix.now_epoch_secs(), false)
+}
+
+@derive(std.Json)
+pub struct Aside {
+    dir: str,
+    name: str,
+}
+
+@derive(std.Json)
+pub struct PathState {
+    path: str,
+    state: str, // "missing" | "empty" | "used" (a folder with contents) | "file"
+    real: str = "", // where the path leads when links on the host are followed
+    lost: bool = false, // Docker Desktop keeps it in memory only, see `lost_in`
+}
+
+/// The host's own view of a path below `/host`. Links on the way are followed there and not in this container.
+fn path_on_host(path: str) -> str needs { std.sys.Fs } {
+    let left = Vec.new<str>()
+    for seg in path.split("/") { if !seg.is_empty() { left.push(seg.clone()) } }
+    let done = Vec.new<str>()
+    let hops: u64 = 0u64
+    let i: u64 = 0u64
+    while i < left.len() {
+        let seg = left[i].clone()
+        i = i + 1u64
+        if seg == "." || seg.is_empty() { continue }
+        if seg == ".." {
+            if !done.is_empty() { done.truncate(done.len() - 1u64) }
+            continue
+        }
+        let here = "/host/${std.text.join(done, "/")}/${seg}"
+        let link = try { if std.sys.Fs.lstat(here)?.kind is std.sys.FileKind.Symlink { std.sys.Fs.read_link(here)? } else { "" } } catch { std.sys.IoError { .. } => "" }
+        if link.is_empty() || hops >= 40u64 {
+            done.push(seg)
+            continue
+        }
+        hops = hops + 1u64
+        if link.starts_with("/") { done = [] }
+        let rest = Vec.new<str>()
+        for s in link.split("/") { rest.push(s.clone()) }
+        for k in i..left.len() { rest.push(left[k].clone()) }
+        left = move rest
+        i = 0u64
+    }
+    "/host/${std.text.join(done, "/")}"
+}
+
+/// What is at these paths of the host, which is mounted read-only at `/host`.
+@derive(std.Json)
+pub struct SizeTarget {
+    key: str,
+    path: str,
+}
+
+@derive(std.Json)
+pub struct SizeResult {
+    key: str,
+    bytes: u64 = 0u64,
+    files: u64 = 0u64,
+    capped: bool = false,
+}
+
+/// Measure one mount root iteratively using bounded parallel `lstat` (never follows symlinks).
+/// Parallel `lstat` speeds up high-latency mounts (Windows 9p/NTFS bind mounts and SMB NAS shares) by ~6-8x,
+/// while `budget_ns` and `max_entries` guarantee giant shares never stall.
+pub fn measure_path(root: str, budget_ns: u64, max_entries: u64) -> SizeResult needs { std.sys.Fs, std.tasks.Tasks } {
+    measure_path_with_threads(root, budget_ns, max_entries, 0u64)
+}
+
+pub fn measure_path_with_threads(root: str, budget_ns: u64, max_entries: u64, max_threads: u64) -> SizeResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let io_threads = io_thread_cap(max_threads)
+    let st = try { std.sys.Fs.lstat(root)? } catch { std.sys.IoError { .. } => return SizeResult { key: "" } }
+    if st.kind is std.sys.FileKind.File {
+        return SizeResult { key: "", bytes: st.len, files: 1u64, capped: false }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return SizeResult { key: "" }
+    }
+    let stack = [root.clone()].to_vec()
+    let bytes: u64 = 0u64
+    let files: u64 = 0u64
+    let seen: u64 = 0u64
+    let capped = false
+    while !stack.is_empty() {
+        if seen >= max_entries || std.perf.now_ns() - t0 >= budget_ns {
+            capped = true
+            break
+        }
+        let dir = try { stack.pop()? } catch { _ => break }
+        let listing = try { std.sys.Fs.list_lossless(dir)? } catch { std.sys.IoError { .. } => continue }
+        let to_stat = Vec.new<str>()
+        for e in listing.entries {
+            seen = seen + 1u64
+            if seen >= max_entries {
+                capped = true
+                break
+            }
+            let child = "${dir}/${e.name}"
+            if e.kind is std.sys.FileKind.Dir {
+                stack.push(child)
+            } else if !(e.kind is std.sys.FileKind.Symlink) {
+                to_stat.push(child)
+            }
+        }
+        let base: u64 = 0u64
+        while base < to_stat.len() {
+            if std.perf.now_ns() - t0 >= budget_ns {
+                capped = true
+                break
+            }
+            let left = to_stat.len() - base
+            let batch_n = if left < 128u64 { left } else { 128u64 }
+            let got = std.tasks.for_n_bounded(batch_n, io_threads) { (i: u64) -> (u8, u64) =>
+                let p = to_stat[base + i]
+                try {
+                    let cst = std.sys.Fs.lstat(p)?
+                    if cst.kind is std.sys.FileKind.File { (1u8, cst.len) }
+                    else if cst.kind is std.sys.FileKind.Dir { (2u8, 0u64) }
+                    else { (0u8, 0u64) }
+                } catch { std.sys.IoError { .. } => (0u8, 0u64) }
+            }
+            for i in 0u64..batch_n {
+                if got[i].0 == 1u8 {
+                    bytes = bytes + got[i].1
+                    files = files + 1u64
+                } else if got[i].0 == 2u8 {
+                    stack.push(to_stat[base + i].clone())
+                }
+            }
+            base = base + batch_n
+        }
+        if capped { break }
+    }
+    SizeResult { key: "", bytes: bytes, files: files, capped: capped }
+}
+
+pub fn run_sizes_job(job_path: str) -> Vec<SizeResult> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let out = Vec.new<SizeResult>()
+    let raw = try { std.sys.Fs.read_text(job_path)? } catch { _ => return out }
+    let specs = try { std.json.decode<Vec<SizeTarget>>(raw)? } catch { _ => return out }
+    let wt = worker_threads_env()
+    for s in specs {
+        let r = measure_path_with_threads(s.path, 1500000000u64, 100000u64, wt)
+        r.key = s.key.clone()
+        out.push(r)
+    }
+    out
+}
+
+/// Would a file at this path of the host be gone after a restart? True on Docker Desktop for Windows for all that is not
+/// on a drive of Windows, or in a folder of a Linux on Windows (WSL) that is connected now. `mountinfo` is that of a
+/// worker, which has the host at /host.
+pub fn lost_in(mountinfo: str, path: str) -> bool {
+    let drives = "/host/run/desktop/mnt/host/"
+    let at = "/host${path}"
+    let windows = false
+    let deepest = ""
+    let kind = ""
+    for line in mountinfo.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 7u64 || !f[4u64].starts_with(drives) { continue }
+        let point = f[4u64].clone()
+        if point.len() == drives.len() + 1u64 { windows = true }
+        if !ddd.posix.is_within(at, point) || point.len() < deepest.len() { continue }
+        deepest = point
+        for i in 6u64..f.len() { if f[i] == "-" && i + 1u64 < f.len() { kind = f[i + 1u64].clone(); break } }
+    }
+    windows && (deepest.is_empty() || kind == "tmpfs")
+}
+
+pub fn run_probe_job(job_path: str) -> Vec<PathState> needs { std.sys.Fs } {
+    let out = Vec.new<PathState>()
+    let raw = try { std.sys.Fs.read_text(job_path)? } catch { _ => return out }
+    let paths = try { std.json.decode<Vec<str>>(raw)? } catch { _ => return out }
+    let mounts = try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { _ => "" }
+    for p in paths {
+        let real = path_on_host(p)
+        let state = try {
+            if std.sys.Fs.lstat(real)?.kind is std.sys.FileKind.Dir {
+                if std.sys.Fs.list_lossless(real)?.entries.is_empty() { "empty" } else { "used" }
+            } else { "file" }
+        } catch { std.sys.IoError { .. } => if is_present(real) { "used" } else { "missing" } }
+        let at: view str = real["/host".len()..real.len()]
+        let leads_to = ddd.posix.plain_path(at.to_owned())
+        out.push(PathState { path: p.clone(), state: state, real: leads_to.clone(), lost: lost_in(mounts, leads_to) })
+    }
+    out
+}
+
+pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let t_start = std.perf.now_ns()
+    let job_raw = try { std.sys.Fs.read_text(job_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return RestoreWorkerOutput { ok: false, error: ddd.mount_guard.unread(kind), checksum_mismatches: [], missing_checksums: [] }
+        }
+        _ => {
+            return RestoreWorkerOutput {
+                ok: false,
+                error: "Invalid job: ${job_path}",
+                checksum_mismatches: [],
+                missing_checksums: [],
+            }
+        }
+    }
+    let job = try { std.json.decode<RestoreJobSpec>(job_raw)? } catch {
+        _ => {
+            return RestoreWorkerOutput {
+                ok: false,
+                error: "Invalid restore job JSON: ${job_path}",
+                checksum_mismatches: [],
+                missing_checksums: [],
+            }
+        }
+    }
+
+    if job.undo {
+        let out = RestoreWorkerOutput { ok: true, checksum_mismatches: [], missing_checksums: [] }
+        // The last one first: it may lie in a folder that was set aside before it.
+        for i in 0u64..job.targets.len() {
+            let t = job.targets[job.targets.len() - 1u64 - i]
+            if !t.replace_existing && !t.mark_empty && !t.single_file { continue }
+            let back = try { if t.single_file { recover_file(t.dest_dir)? } else { recover(t.dest_dir)? } } catch {
+                std.sys.IoError { .. } => {
+                    out.ok = false
+                    false
+                }
+            }
+            if back { out.extracted_files += 1u64 }
+        }
+        return out
+    }
+
+    if !job.finish.is_empty() {
+        let out = RestoreWorkerOutput { ok: true, checksum_mismatches: [], missing_checksums: [] }
+        // All of the new first. As long as nothing old is deleted, everything can still go back.
+        for a in job.finish {
+            let _ = try { move_up(a)? } catch {
+                std.sys.IoError { .. } => {
+                    out.ok = false
+                    out.error = "The restored files could not be put in place"
+                }
+            }
+            if !out.ok { return out }
+        }
+        if job.only_move { return out }
+        for a in job.finish {
+            let left = try { drop_old(a)? } catch {
+                std.sys.IoError { .. } => {
+                    out.ok = false
+                    out.error = "'${a.name}' could not be removed"
+                    ""
+                }
+            }
+            if !left.is_empty() { out.warnings.push(left) }
+        }
+        return out
+    }
+
+    // What has to come out of the full backup is known before anything is touched.
+    let wanted = Vec.new<ddd.tar_gzip.ListedFile>()
+    let base_sha = ""
+    if !job.base_path.is_empty() {
+        let (first, listed) = ddd.tar_gzip.scan_with_base_files(job.archive_path, false)
+        if !first.ok { return RestoreWorkerOutput { ok: false, error: first.error, checksum_mismatches: [], missing_checksums: [] } }
+        base_sha = first.base_sha256
+        wanted = move listed
+    }
+
+    let targets = Vec.new<ddd.tar_gzip.ExtractTarget>()
+    for t in job.targets {
+        // Such a file is only put back where there is none.
+        if t.keep_existing && is_present(t.dest_dir) { continue }
+        targets.push(around_what_stays(t))
+    }
+    if !job.db_dump_dest.is_empty() {
+        targets.push(ddd.tar_gzip.ExtractTarget {
+            arc_prefix: "db_dumps",
+            dest_dir: job.db_dump_dest.clone(),
+        })
+    }
+
+    let warnings = Vec.new<str>()
+    let asides = Vec.new<Aside>()
+    let problem = ""
+    for t in job.targets {
+        let nothing = t.mark_empty && !t.replace_existing && (try { names_in(t.dest_dir)?.is_empty() } catch { std.sys.IoError { .. } => false })
+        if t.single_file {
+            let done = try { set_aside_file(t.dest_dir)?; true } catch { std.sys.IoError { .. } => false }
+            if !done {
+                problem = "The old file for ${t.arc_prefix} could not be set aside"
+                break
+            }
+            asides.push(Aside { dir: t.dest_dir.clone(), name: FILE_OLD.clone() })
+        } else if t.replace_existing || nothing {
+            let name = try { set_aside(t.dest_dir, t.mark_empty)? } catch {
+                std.sys.IoError { .. } => {
+                    problem = "The old contents of ${t.arc_prefix} could not be set aside"
+                    break
+                }
+            }
+            if !name.is_empty() {
+                asides.push(Aside { dir: t.dest_dir.clone(), name: name.clone() })
+                let noted = try { note_kept(t, "${t.dest_dir}/${name}")?; true } catch { std.sys.IoError { .. } => false }
+                if !noted {
+                    problem = "What the backup left out of ${t.arc_prefix} could not be kept"
+                    break
+                }
+            }
+        } else if t.arc_prefix.starts_with("data/") {
+            let old = try { names_in(t.dest_dir)? } catch { std.sys.IoError { .. } => [] }
+            if !old.is_empty() { warnings.push("The folder for ${t.arc_prefix} already held files. They were kept, except where the backup has a file of the same name") }
+        }
+    }
+
+    for t in job.targets {
+        if !problem.is_empty() || t.make.is_empty() { continue }
+        let made = is_plain_path(t.make) && (try { std.sys.Fs.make_dir_all("${t.dest_dir}/${t.make}")?; true } catch { std.sys.IoError { .. } => false })
+        if !made { problem = "The folder ${t.make} for ${t.arc_prefix} could not be made" }
+    }
+
+    // The unchanged files first: the newer archive then sets owner, mode and time of every folder.
+    let from_base: u64 = 0u64
+    let from_base_bytes: u64 = 0u64
+    let from_base_verified: u64 = 0u64
+    if problem.is_empty() && !wanted.is_empty() {
+        let b = ddd.tar_gzip.read_base(job.base_path, base_sha, wanted, targets.clone(), job.apply_permissions)
+        if !b.ok { problem = "The full backup could not be used: ${b.error}" }
+        from_base = b.extracted_files
+        from_base_bytes = b.extracted_bytes
+        from_base_verified = wanted.len()
+        for w in b.warnings { warnings.push(w.clone()) }
+    }
+    let scan = if problem.is_empty() { ddd.tar_gzip.scan_or_extract_archive(job.archive_path, move targets, false, job.apply_permissions) } else { ddd.tar_gzip.scan_failure(problem) }
+    if job.base_path.is_empty() && scan.base_files > 0u64 && problem.is_empty() { problem = "The archive needs the full backup ${scan.base_archive}" }
+    if !problem.is_empty() {
+        scan.ok = false
+        scan.error = problem
+    }
+    let final_ok = scan.ok
+    let held = Vec.new<Aside>()
+    let loading = false
+    for a in asides {
+        if !final_ok || a.dir != job.loading || !job.hold.contains(a.dir) { continue }
+        loading = try { std.sys.Fs.make_dir_all("${a.dir}/${LOADING_DIR}")?; true } catch { std.sys.IoError { .. } => false }
+        if loading { copy_owner(a.dir, "${a.dir}/${LOADING_DIR}") } else {
+            // Beside the old files, the database would not start.
+            final_ok = false
+            scan.error = "The folder for the database could not be made"
+        }
+    }
+    if !final_ok { asides.reverse() }
+    let stuck = false
+    for a in asides {
+        if final_ok && job.hold.contains(a.dir) {
+            held.push(a.clone())
+        } else if final_ok {
+            let left = try { drop_old(a)? } catch { std.sys.IoError { .. } => "Old files are still in ${a.name} and can be deleted" }
+            if !left.is_empty() { warnings.push(left) }
+        } else {
+            let _ = try { if a.name == FILE_OLD { let _ = recover_file(a.dir)? } else { put_back(a.dir, a.name)? } } catch {
+                std.sys.IoError { .. } => { stuck = true; scan.error = "${scan.error}. The old files could not be put back; they are in ${a.name}${if a.name == FILE_OLD { "* beside the file" } else { " inside the volume" }}" }
+            }
+        }
+    }
+    for w in scan.warnings { warnings.push(w.clone()) }
+
+    RestoreWorkerOutput {
+        ok: final_ok,
+        error: scan.error,
+        archive_sha256: scan.archive_sha256,
+        files_verified: scan.files_verified + from_base_verified,
+        checksums_expected: scan.checksums_expected + from_base_verified,
+        checksum_mismatches: move scan.checksum_mismatches,
+        missing_checksums: move scan.missing_checksums,
+        extracted_files: scan.extracted_files + from_base,
+        extracted_bytes: scan.extracted_bytes + from_base_bytes,
+        total_ms: (std.perf.now_ns() - t_start) / 1000000u64,
+        peak_rss_kb: ddd.posix.read_peak_rss_kb(),
+        warnings: move warnings,
+        held: move held,
+        loading: loading,
+        stuck: stuck,
+    }
+}

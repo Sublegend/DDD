@@ -1,0 +1,1279 @@
+namespace ddd.state;
+
+@derive(std.Json)
+pub struct ScheduleItem {
+    id: str,
+    target_kind: str,    // "container" | "stack" (one, named by target_name) | "list" (see targets) | "all" (see skip)
+    target_name: str = "",
+    schedule: str,       // interval ("30m", "6h", "24h", "hourly", "daily") OR 5-field cron ("0 3 * * *")
+    keep_last: u64 = 7u64,
+    // Kept as well: the newest backup of each of so many days, weeks, months and years
+    keep_daily: u64 = 0u64,
+    keep_weekly: u64 = 0u64,
+    keep_monthly: u64 = 0u64,
+    keep_yearly: u64 = 0u64,
+    quiesce_mode: str = "", // "" DDD decides | "live" | "pause" | "stop"
+    include_image: str = "", // "" when no registry offers it | "always" | "never"
+    enabled: bool = true,
+    last_run_epoch: u64 = 0u64,
+    last_status: str = "",      // "queued" | "complete" | "partial" | "failed" | "cancelled" | "retrying"
+    last_error: str = "",
+    last_success_epoch: u64 = 0u64,
+    exclude: Vec<str> = [],     // mounts to leave out: "/path" or "container:/path"
+    leave_out: Vec<str> = [],   // files and folders inside them, see `ddd.patterns`
+    name: str = "",             // what the user calls this job
+    targets: Vec<str> = [],     // "stack:<name>" | "container:<name>"
+    skip: Vec<str> = [],        // the same, for a job that covers everything else
+    style: str = "",            // "" or "full" | "changes": only what changed since the last full backup
+    retries: u64 = 2u64,        // how often a run that failed is tried again before it counts as failed
+    // Between the first try and the last one:
+    tries_left: u64 = 0u64,
+    retry_at: u64 = 0u64,   // when the next try starts, 0 when none is planned
+    retry_targets: Vec<str> = [], // what failed and is tried again, "stack:<name>" | "container:<name>"; empty for all of it
+    retry_error: str = "",  // why
+    some_saved: bool = false, // an earlier try did save a part
+    ping_url: str = "",     // a monitor that hears how each run went, such as Healthchecks.io or Uptime Kuma
+    offsite: bool = true,   // copy its backups offsite, once a place for that is set
+    unsettled: str = "",    // what an earlier try left incomplete in a way that another one would not mend
+}
+
+/// How one container or stack wants to be backed up. Every backup follows it unless that backup says otherwise.
+@derive(std.Json)
+pub struct ContainerSettings {
+    target: str,             // "container:<name>" | "stack:<name>"
+    quiesce_mode: str = "",  // "" no wish | "auto" | "live" | "pause" | "stop"
+    include_image: str = "", // "" no wish | "auto" | "always" | "never"
+    exclude: Vec<str> = [],  // mounts to leave out: "/path", or "container:/path" for a stack
+    leave_out: Vec<str> = [], // files and folders inside them, see `ddd.patterns`
+    pre_exec: str = "",       // commands inside the container, only for a single one, see `ddd.hooks`
+    post_exec: str = "",
+    exec_timeout_s: u64 = 0u64, // how long each may take, 0 for the usual time
+    media_ok: bool = false,   // somebody wants its media folders in the backup, so the page asks no more
+}
+
+/// The settings as somebody may see them who may only look. A command can hold a password.
+pub fn containers_without_secrets(all: Vec<ContainerSettings>) -> Vec<ContainerSettings> {
+    let out = all.clone()
+    for s in mut out {
+        if !s.pre_exec.is_empty() { s.pre_exec = ddd.notify.KEPT }
+        if !s.post_exec.is_empty() { s.post_exec = ddd.notify.KEPT }
+    }
+    out
+}
+
+/// Put the commands from `old` where only their mark is.
+pub fn with_kept_commands(s: ContainerSettings, old: Vec<ContainerSettings>) -> ContainerSettings {
+    let out = s.clone()
+    let (before, after) = ("", "")
+    for o in old { if o.target == s.target { before = o.pre_exec.clone(); after = o.post_exec.clone() } }
+    if out.pre_exec == ddd.notify.KEPT { out.pre_exec = before }
+    if out.post_exec == ddd.notify.KEPT { out.post_exec = after }
+    out
+}
+
+@derive(std.Json)
+pub struct HistoryEntry {
+    id: str,
+    kind: str,        // "backup" | "stack_backup" | "restore" | "verify"
+    target: str,
+    ok: bool,
+    archive_name: str = "",
+    size_bytes: u64 = 0u64,
+    files_count: u64 = 0u64,
+    duration_ms: u64 = 0u64,
+    timestamp_epoch: u64 = 0u64,
+    timestamp_iso: str = "",
+    message: str = "",
+}
+
+@derive(std.Json)
+pub struct AuditEntry {
+    timestamp_epoch: u64 = 0u64,
+    timestamp_iso: str = "",
+    action: str = "",     // "backup" | "stack_backup" | "restore" | "stack_restore" | "upload" | "delete" | "login_failed" | "login_locked"
+    actor_ip: str = "",
+    target: str = "",
+    ok: bool = true,
+    detail: str = "",
+}
+
+@derive(std.Json)
+pub struct ScopeRecord {
+    filename: str,
+    scope: str,
+}
+
+@derive(std.Json)
+pub struct AppSettings {
+    default_compression_level: u8 = 6u8,
+    default_keep_last: u64 = 7u64,
+    backup_load: str = "auto",      // "auto" | "gentle" | "fast"
+    notify_url: str = "",           // an address that gets a message
+    notify_auth: str = "",          // "Bearer <token>", a token alone, or "user:password"
+    notify_on: str = "problems",    // "problems" | "all"
+    offsite_delete: str = "never",  // "never" | "follow": when the rules of a job delete a backup, delete its copy too
+    verify_every_days: u64 = 30u64, // read every archive again after so many days, 0 for never
+    drill_every_days: u64 = 0u64,   // restore the newest backup of everything for a test after so many days, 0 for never
+    drill_skip: Vec<str> = [],      // containers and stacks that are left out of that
+    drill_internet: bool = false,   // the copies may reach the internet
+    offsite_config: bool = true,    // keep a copy of the jobs and settings next to the offsite archives
+}
+
+/// How the last restore drill of a container or stack went.
+@derive(std.Json)
+pub struct DrillRecord {
+    kind: str, // "container" | "stack"
+    target: str,
+    archive_name: str,
+    ok: bool,
+    message: str,
+    at_epoch: u64,
+    duration_s: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct JobRecord {
+    id: str,
+    kind: str,        // "backup" | "stack_backup" | "restore" | "verify"
+    target: str,
+    status: str,      // "queued" | "running" | "done" | "failed"
+    progress_pct: u64 = 0u64,
+    stage: str = "",
+    started_epoch: u64 = 0u64,
+    finished_epoch: u64 = 0u64,
+    archive_name: str = "",
+    error: str = "",
+    result_json: str = "",
+}
+
+@derive(std.Json)
+pub struct SseEvent {
+    seq: u64,
+    event_type: str,  // "job_update" | "log" | "backup_done" | "restore_done"
+    job_id: str,
+    message: str,
+    payload_json: str = "{}",
+    timestamp_epoch: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct DiskSummary {
+    backup_dir: str,
+    archive_count: u64,
+    total_bytes: u64,
+    schedules_count: u64,
+    history_count: u64,
+    rss_kb: u64,
+    peak_rss_kb: u64,
+}
+
+/// Backups since DDD started, by how they ended.
+pub struct Tally {
+    ok: u64 = 0u64,
+    failed: u64 = 0u64,
+    cancelled: u64 = 0u64,
+}
+
+pub fn Tally.count(mut t: Tally, e: HistoryEntry) {
+    if e.kind != "backup" && e.kind != "stack_backup" { return }
+    if e.ok { t.ok = t.ok + 1u64 } else if e.message == ddd.orchestrator.CANCELLED { t.cancelled = t.cancelled + 1u64 } else { t.failed = t.failed + 1u64 }
+}
+
+pub struct AppState {
+    next_job_seq: u64,
+    next_event_seq: u64,
+    jobs: Vec<JobRecord>,
+    events: Vec<SseEvent>,
+    schedules: Vec<ScheduleItem>,
+    history: Vec<HistoryEntry>,
+    audit: Vec<AuditEntry>,
+    settings: AppSettings,
+    verified: Map<str, str>, // the last check of each archive, see `check_note`
+    scope_cache: Map<str, str>,
+    drills: Vec<DrillRecord>, // the last one of each container and stack
+    made_by: Map<str, str>, // which schedule made an archive
+    job_titles: Map<str, str>, // what that schedule was called then
+    rate_limiter: ddd.auth.LoginRateLimiter,
+    token_limiter: ddd.auth.LoginRateLimiter,
+    signed_out: Vec<str>, // sessions that were ended before they ran out
+    outbox: Vec<ddd.notify.Outgoing>, // messages and heartbeats on their way
+    offsite: ddd.offsite.Memory, // what is in the offsite storage, and what is on its way
+    offsite_wake: bool,   // there is something new to copy
+    offsite_sent: u64,    // how much of a file has gone out that is sent as a whole
+    made: Tally,
+    transfers: u64,       // uploads and downloads in progress
+    not_loaded: bool,     // the backup folder was not mounted when DDD started, so nothing here comes from it
+    expect_marker: bool,  // the backup folder must hold the marker file, see `mount_guard`
+    put_off: Option<Vec<str>>, // someone was at work in the backup folder when DDD started: what may be left over, for later
+    owed: Vec<ddd.hooks.Owed>, // commands that backups still owe which were cut off
+    stopping: bool, // DDD was told to stop, so nothing new begins
+    looking: u64, // requests that have a container look at something right now, see `take_turn` in `server.blood`
+    mount_sizes: Map<str, str>, // short-lived cache: target -> "<epoch>\n<json>"
+}
+
+pub fn AppState.empty() -> AppState {
+    AppState {
+        next_job_seq: 1u64,
+        next_event_seq: 1u64,
+        jobs: Vec.new<JobRecord>(),
+        events: Vec.new<SseEvent>(),
+        schedules: Vec.new<ScheduleItem>(),
+        history: Vec.new<HistoryEntry>(),
+        audit: Vec.new<AuditEntry>(),
+        settings: AppSettings {},
+        verified: Map.new<str, str>(),
+        scope_cache: Map.new<str, str>(),
+        drills: [],
+        made_by: Map.new<str, str>(),
+        job_titles: Map.new<str, str>(),
+        rate_limiter: ddd.auth.LoginRateLimiter.new(),
+        token_limiter: ddd.auth.LoginRateLimiter.for_tokens(),
+        signed_out: [],
+        outbox: [],
+        offsite: ddd.offsite.Memory {},
+        offsite_wake: false,
+        offsite_sent: 0u64,
+        made: Tally {},
+        transfers: 0u64,
+        not_loaded: false,
+        expect_marker: false,
+        put_off: .None,
+        owed: [],
+        stopping: false,
+        looking: 0u64,
+        mount_sizes: Map.new<str, str>(),
+    }
+}
+
+/// Without its drive the backup folder is one on the computer's own disk. Then everything stays in memory, and is
+/// saved with the next change after the drive is back.
+pub fn AppState.can_save(st: AppState, backup_dir: str) -> bool needs { std.sys.Fs } {
+    ddd.mount_guard.problem(ddd.docker_api.SelfMountConfig { backup_dir: backup_dir.clone(), expect_marker: st.expect_marker }).is_empty()
+}
+
+/// Read everything that is kept in the backup folder.
+pub fn load_saved(mut st: AppState, backup_dir: str) needs { std.sys.Fs } {
+    st.schedules = load_schedules(backup_dir)
+    st.history = load_history(backup_dir)
+    st.audit = load_audit(backup_dir)
+    st.scope_cache = load_scopes(backup_dir)
+    st.verified = load_checks(backup_dir)
+    st.drills = load_drills(backup_dir)
+    st.made_by = load_made_by(backup_dir)
+    st.job_titles = load_job_titles(backup_dir)
+    if fail_interrupted_runs(mut st.schedules) { let _ = save_schedules(backup_dir, st.schedules) }
+    st.settings = load_settings(backup_dir)
+}
+
+pub fn save_offsite(backup_dir: str, m: ddd.offsite.Memory) -> bool needs { std.sys.Fs } {
+    let dir = ensure_meta_dir(backup_dir)
+    atomic_write_text("${dir}/offsite.json", std.json.encode(m))
+}
+
+/// The archives of jobs whose backups stay in the backup folder.
+pub fn left_at_home(st: AppState) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in st.schedules {
+        if s.offsite { continue }
+        st.made_by.for_each { (file: str, id: str) -> () => if id == s.id { out.push(file.clone()) } }
+    }
+    out
+}
+
+pub fn push_event(
+    mut st: AppState,
+    event_type: str,
+    job_id: str,
+    message: str,
+    payload_json: str,
+    now_epoch: u64,
+) -> u64 {
+    let seq = st.next_event_seq
+    st.next_event_seq = st.next_event_seq + 1u64
+    st.events.push(SseEvent {
+        seq: seq,
+        event_type: event_type.clone(),
+        job_id: job_id.clone(),
+        message: message.clone(),
+        payload_json: payload_json.clone(),
+        timestamp_epoch: now_epoch,
+    })
+    // Ring-cap at 250 recent events to bound memory
+    if st.events.len() > 250u64 {
+        let trimmed = Vec.with_capacity<SseEvent>(200u64)
+        let start = st.events.len() - 200u64
+        let i = start
+        while i < st.events.len() {
+            trimmed.push(st.events[i].clone())
+            i = i + 1u64
+        }
+        st.events = move trimmed
+    }
+    seq
+}
+
+pub fn upsert_job(mut st: AppState, move job: JobRecord) {
+    let i: u64 = 0u64
+    while i < st.jobs.len() {
+        if st.jobs[i].id == job.id {
+            st.jobs[i] = move job
+            return
+        }
+        i = i + 1u64
+    }
+    st.jobs.push(move job)
+    if st.jobs.len() > 100u64 {
+        let trimmed = Vec.with_capacity<JobRecord>(80u64)
+        let start = st.jobs.len() - 80u64
+        let k = start
+        while k < st.jobs.len() {
+            trimmed.push(st.jobs[k].clone())
+            k = k + 1u64
+        }
+        st.jobs = move trimmed
+    }
+}
+
+// ============================================================================
+// Atomic JSON/JSONL Persistence in `<backup_dir>/.ddd/`
+// ============================================================================
+
+/// Every write has a file of its own until it is complete, so two at once never mix. Whoever saves something that
+/// others change too must hold their lock from reading it to the end of this, or an older state can win.
+pub fn atomic_write_text(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let tmp = "${path}.${std.perf.now_ns()}.tmp"
+    let made = false
+    let wrote = try {
+        let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?
+        made = true
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        _ => false
+    }
+    if wrote && (try { std.sys.Fs.rename(tmp, path)?; true } catch { _ => false }) { return true }
+    // Without `made` the file belongs to another writer.
+    if made { let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () } }
+    false
+}
+
+pub fn ensure_meta_dir(backup_dir: str) -> str needs { std.sys.Fs } {
+    let dir = "${backup_dir}/.ddd"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    dir
+}
+
+pub fn load_schedules(backup_dir: str) -> Vec<ScheduleItem> needs { std.sys.Fs } {
+    let path = "${backup_dir}/.ddd/schedules.json"
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return Vec.new<ScheduleItem>() }
+    try { std.json.decode<Vec<ScheduleItem>>(raw)? } catch {
+        _ => {
+            // Saving would overwrite the damaged file with an empty list, so keep it under another name.
+            let _ = try { std.sys.Fs.rename(path, "${path}.damaged")? } catch { _ => () }
+            Vec.new<ScheduleItem>()
+        }
+    }
+}
+
+pub fn save_schedules(backup_dir: str, items: Vec<ScheduleItem>) -> bool needs { std.sys.Fs } {
+    let dir = ensure_meta_dir(backup_dir)
+    atomic_write_text("${dir}/schedules.json", std.json.encode(items))
+}
+
+pub fn load_container_settings(backup_dir: str) -> Vec<ContainerSettings> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text("${backup_dir}/.ddd/container_settings.json")? } catch { _ => return [] }
+    try { std.json.decode<Vec<ContainerSettings>>(raw)? } catch { _ => [] }
+}
+
+/// "container:web" -> ("container", "web"). The kind is empty when it is neither a container nor a stack.
+pub fn split_target(target: str) -> (str, str) {
+    let p = try { target.split_once(":")? } catch { _ => return ("", target.clone()) }
+    if (p.before != "container" && p.before != "stack") || p.after.trim().is_empty() { return ("", target.clone()) }
+    (p.before, p.after)
+}
+
+/// Why these cannot be saved; empty when they can.
+pub fn container_settings_error(item: ContainerSettings) -> str {
+    let (kind, _) = split_target(item.target)
+    if kind.is_empty() { return "target must be container:<name> or stack:<name>" }
+    let bad = ddd.orchestrator.options_error(item.quiesce_mode, item.include_image)
+    if bad.is_empty() { bad = ddd.patterns.error_in(item.leave_out) }
+    if bad.is_empty() { ddd.hooks.error_in(item.target, item.pre_exec, item.post_exec, item.exec_timeout_s) } else { bad }
+}
+
+pub fn save_all_container_settings(backup_dir: str, all: Vec<ContainerSettings>) -> bool needs { std.sys.Fs } {
+    let dir = ensure_meta_dir(backup_dir)
+    atomic_write_text("${dir}/container_settings.json", std.json.encode(all))
+}
+
+/// Save the settings of one container or stack. Without any wish, its entry goes away. Returns an error text.
+pub fn save_container_settings(backup_dir: str, asked: ContainerSettings) -> str needs { std.sys.Fs } {
+    let item = with_kept_commands(asked, load_container_settings(backup_dir))
+    let bad = container_settings_error(item)
+    if !bad.is_empty() { return bad }
+    let all = Vec.new<ContainerSettings>()
+    for s in load_container_settings(backup_dir) { if s.target != item.target { all.push(s.clone()) } }
+    if !item.quiesce_mode.is_empty() || !item.include_image.is_empty() || !item.exclude.is_empty() || !item.leave_out.is_empty() || !item.pre_exec.trim().is_empty() || !item.post_exec.trim().is_empty() || item.media_ok { all.push(item.clone()) }
+    if save_all_container_settings(backup_dir, all) { "" } else { "The backup folder is not writable" }
+}
+
+pub fn load_settings(backup_dir: str) -> AppSettings needs { std.sys.Fs } {
+    let path = "${backup_dir}/.ddd/settings.json"
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return AppSettings {} }
+    try { std.json.decode<AppSettings>(raw)? } catch { _ => AppSettings {} }
+}
+
+/// Why these settings cannot be saved; empty when they can.
+pub fn settings_error(s: AppSettings) -> str {
+    if s.notify_on != "problems" && s.notify_on != "all" { return "notify_on must be problems or all" }
+    if !["auto", "gentle", "fast"].to_vec().contains(s.backup_load) { return "backup_load must be auto, gentle or fast" }
+    if s.offsite_delete != "never" && s.offsite_delete != "follow" { return "offsite_delete must be never or follow" }
+    if s.default_compression_level < 1u8 || s.default_compression_level > 9u8 { return "default_compression_level must be between 1 and 9" }
+    if s.default_keep_last > 100000u64 { return "default_keep_last must not be more than 100000" }
+    if s.verify_every_days > 3650u64 { return "verify_every_days must be between 0 (never) and 3650" }
+    if s.drill_every_days > 3650u64 { return "drill_every_days must be between 0 (never) and 3650" }
+    let bad = ddd.notify.auth_error(s.notify_auth)
+    if bad.is_empty() { ddd.notify.url_error(s.notify_url) } else { bad }
+}
+
+/// What a client or a file does not mention stays as it is. A saved login is only kept for its own server, which `KEPT`
+/// stands for.
+pub fn keep_unmentioned(mut s: AppSettings, sent: view std.json.Value, old: AppSettings) {
+    if sent.get_view("default_compression_level") is .None { s.default_compression_level = old.default_compression_level }
+    if sent.get_view("default_keep_last") is .None { s.default_keep_last = old.default_keep_last }
+    if sent.get_view("notify_url") is .None { s.notify_url = old.notify_url.clone() }
+    if sent.get_view("notify_auth") is .None { s.notify_auth = if old.notify_auth.is_empty() { "" } else { ddd.notify.KEPT } }
+    if sent.get_view("notify_on") is .None { s.notify_on = old.notify_on.clone() }
+    if sent.get_view("offsite_delete") is .None { s.offsite_delete = old.offsite_delete.clone() }
+    if sent.get_view("verify_every_days") is .None { s.verify_every_days = old.verify_every_days }
+    if sent.get_view("drill_every_days") is .None { s.drill_every_days = old.drill_every_days }
+    if sent.get_view("drill_skip") is .None { s.drill_skip = old.drill_skip.clone() }
+    if sent.get_view("drill_internet") is .None { s.drill_internet = old.drill_internet }
+    if sent.get_view("offsite_config") is .None { s.offsite_config = old.offsite_config }
+    if sent.get_view("backup_load") is .None { s.backup_load = old.backup_load.clone() }
+}
+
+pub fn save_settings(backup_dir: str, s: AppSettings) -> bool needs { std.sys.Fs } {
+    let dir = ensure_meta_dir(backup_dir)
+    atomic_write_text("${dir}/settings.json", std.json.encode(s))
+}
+
+/// The newest entries, the oldest of them first.
+pub fn load_history(backup_dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    let out = Vec.new<HistoryEntry>()
+    let lines = newest_lines("${backup_dir}/.ddd/history", MAX_HISTORY)
+    for line in lines {
+        let entry: Option<HistoryEntry> = try { .Some(std.json.decode<HistoryEntry>(line)?) } catch { _ => .None }
+        if entry is .Some(e) { out.push(move e) }
+    }
+    out
+}
+
+pub fn append_history(backup_dir: str, entry: HistoryEntry) -> bool needs { std.sys.Fs } {
+    append_line("${ensure_meta_dir(backup_dir)}/history", std.json.encode(entry))
+}
+
+/// How many entries of the history stay in memory
+pub const MAX_HISTORY: u64 = 1000u64
+
+/// A log is `<path>.jsonl`. Once it is full it becomes `<path>.old.jsonl`, in place of the one before.
+const MAX_LOG_BYTES: u64 = 8388608u64
+
+fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let size = try { std.sys.Fs.stat("${path}.jsonl")?.len } catch { _ => 0u64 }
+    if size > MAX_LOG_BYTES { let _ = try { std.sys.Fs.rename("${path}.jsonl", "${path}.old.jsonl")? } catch { _ => () } }
+    try {
+        let fd = std.sys.Fs.open("${path}.jsonl", std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${line}\n").view_of())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// The last lines of a log. Right after it was started anew, most of them are in the old one.
+fn newest_lines(path: str, max: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let now = last_lines("${path}.jsonl", max)
+    if now.len() < max { for l in last_lines("${path}.old.jsonl", max - now.len()) { out.push(l.clone()) } }
+    for l in now { out.push(l.clone()) }
+    out
+}
+
+fn last_lines(path: str, max: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return out }
+    let all = raw.lines()
+    for i in (if all.len() > max { all.len() - max } else { 0u64 })..all.len() {
+        let l = all[i].trim()
+        if !l.is_empty() { out.push(l) }
+    }
+    out
+}
+
+/// How the id of a history entry begins that came in over MCP.
+pub const MCP_HISTORY: str = "mcp_"
+
+/// `/ddd mcp` runs beside the server and writes the same file. Add what it did since the server last looked.
+pub fn adopt_mcp_history(mut history: Vec<HistoryEntry>, mut made: Tally, on_disk: Vec<HistoryEntry>) {
+    let oldest = if history.is_empty() { 0u64 } else { history[0u64].timestamp_epoch }
+    let added = false
+    for e in on_disk {
+        if !e.id.starts_with(MCP_HISTORY) || e.timestamp_epoch < oldest { continue }
+        let known = false
+        for h in history { if h.id == e.id { known = true; break } }
+        if known { continue }
+        history.push(e.clone())
+        made.count(e)
+        added = true
+    }
+    if added { history.sort_by { (a: HistoryEntry, b: HistoryEntry) -> std.Ordering => a.timestamp_epoch.cmp(b.timestamp_epoch) } }
+    while history.len() > MAX_HISTORY { let _ = try { history.remove(0u64)?; true } catch { _ => break } }
+}
+
+/// Take over what another writer changed on disk between two looks. What only changed in memory stays as it is.
+pub fn adopt_changes(mut notes: Map<str, str>, before: Map<str, str>, after: Map<str, str>) {
+    after.for_each { (k: str, v: str) -> () =>
+        if (before.get_str(k) ?? "") != v { notes.insert(k.clone(), v.clone()) }
+    }
+}
+
+/// Take over notes about archives that nothing is known about yet.
+pub fn adopt_notes(mut notes: Map<str, str>, on_disk: Map<str, str>) {
+    on_disk.for_each { (k: str, v: str) -> () =>
+        if !notes.contains_str(k) { notes.insert(k.clone(), v.clone()) }
+    }
+}
+
+pub fn load_audit(backup_dir: str) -> Vec<AuditEntry> needs { std.sys.Fs } {
+    let out = Vec.new<AuditEntry>()
+    let lines = newest_lines("${backup_dir}/.ddd/audit", 1000u64)
+    for line in lines {
+        let entry: Option<AuditEntry> = try { .Some(std.json.decode<AuditEntry>(line)?) } catch { _ => .None }
+        if entry is .Some(e) { out.push(move e) }
+    }
+    out
+}
+
+/// Requests without a login are logged too, so the file must not grow without end.
+pub fn append_audit(backup_dir: str, entry: AuditEntry) -> bool needs { std.sys.Fs } {
+    append_line("${ensure_meta_dir(backup_dir)}/audit", std.json.encode(entry))
+}
+
+pub fn load_scopes(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "scopes.json") }
+
+pub fn save_scopes(backup_dir: str, scopes: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, "scopes.json", scopes) }
+
+/// Which schedule made which archive. Only those are ever cleaned up by it.
+pub fn load_made_by(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "made_by.json") }
+
+pub fn save_made_by(backup_dir: str, made_by: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, "made_by.json", made_by) }
+
+fn file_stamp(path: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return "" }
+    "${st.len} ${st.modified.ns}"
+}
+
+/// What tells whether an archive is still the one that was checked: its size and time, and those of the full backup it
+/// builds on, because a check reads both. Empty when the archive is not there.
+pub fn check_stamp(backup_dir: str, filename: str) -> str needs { std.sys.Fs } {
+    let own = file_stamp("${backup_dir}/${filename}")
+    let base = ddd.changes.base_in_name(filename)
+    if own.is_empty() || base.is_empty() { own } else { "${own} on ${file_stamp("${backup_dir}/${base}")}" }
+}
+
+pub fn check_note(ok: bool, stamp: str) -> str { "${if ok { "ok" } else { "bad" }} ${stamp}" }
+
+/// The result of an earlier check, or nothing if the file has changed since.
+pub fn check_result(noted: str, stamp: str) -> Option<bool> {
+    if stamp.is_empty() { return .None }
+    if noted == check_note(true, stamp) { return .Some(true) }
+    if noted == check_note(false, stamp) { return .Some(false) }
+    .None
+}
+
+pub fn load_checks(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "checks.json") }
+
+pub fn save_checks(backup_dir: str, checks: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, "checks.json", checks) }
+
+/// When each archive was last read from start to end, in seconds since 1970.
+pub fn load_read_at(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "checked_at.json") }
+
+pub fn note_read_at(backup_dir: str, filename: str, now_s: u64) needs { std.sys.Fs } {
+    let all = load_read_at(backup_dir)
+    all.insert(filename.clone(), "${now_s}")
+    let _ = save_archive_notes(backup_dir, "checked_at.json", all)
+}
+
+pub fn load_drills(backup_dir: str) -> Vec<DrillRecord> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text("${backup_dir}/.ddd/drills.json")? } catch { _ => return [] }
+    try { std.json.decode<Vec<DrillRecord>>(raw)? } catch { _ => [] }
+}
+
+pub fn save_drills(backup_dir: str, all: Vec<DrillRecord>) -> bool needs { std.sys.Fs } {
+    let dir = ensure_meta_dir(backup_dir)
+    atomic_write_text("${dir}/drills.json", std.json.encode(all))
+}
+
+/// What the job that made an archive was called. The name outlives the job.
+pub fn load_job_titles(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "job_titles.json") }
+
+pub fn save_job_titles(backup_dir: str, titles: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, "job_titles.json", titles) }
+
+/// Archives that somebody brought back from the offsite storage. No job deletes them.
+pub fn load_brought_back(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "brought_back.json") }
+
+pub fn save_brought_back(backup_dir: str, names: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, "brought_back.json", names) }
+
+fn load_archive_notes(backup_dir: str, file: str) -> Map<str, str> needs { std.sys.Fs } {
+    let m = Map.new<str, str>()
+    let path = "${backup_dir}/.ddd/${file}"
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return m }
+    let items = try { std.json.decode<Vec<ScopeRecord>>(raw)? } catch { _ => return m }
+    for r in items {
+        m.insert(r.filename.clone(), r.scope.clone())
+    }
+    m
+}
+
+fn save_archive_notes(backup_dir: str, file: str, scopes: Map<str, str>) -> bool needs { std.sys.Fs } {
+    let dir = ensure_meta_dir(backup_dir)
+    let items = Vec.new<ScopeRecord>()
+    let present = Set.new<str>()
+    let listed = try {
+        for e in std.sys.Fs.list(backup_dir)? { present.insert(e.name.clone()) }
+        true
+    } catch {
+        _ => false
+    }
+    scopes.for_each { (k: str, v: str) -> () =>
+        if !listed || present.contains(k) { items.push(ScopeRecord { filename: k.clone(), scope: v.clone() }) }
+    }
+    atomic_write_text("${dir}/${file}", std.json.encode(items))
+}
+
+// ============================================================================
+// Schedule Evaluator (Intervals + 5-field Cron) & Retention Engine
+// ============================================================================
+
+/// Parse an interval spec like "30m", "6h", "24h", "7d", "hourly", "daily", "weekly" into seconds.
+pub fn parse_interval_secs(spec: str) -> Option<u64> {
+    let s = ddd.golden_record.ascii_lower(spec.trim())
+    if s == "hourly" || s == "@hourly" { return .Some(3600u64) }
+    if s == "daily" || s == "@daily" { return .Some(86400u64) }
+    if s == "weekly" || s == "@weekly" { return .Some(604800u64) }
+    if s.len() >= 2u64 && std.text.is_char_boundary(s, s.len() - 1u64) {
+        let num_v: view str = s[0..(s.len() - 1u64)]
+        let unit = s.byte(s.len() - 1u64)
+        let n_opt: Option<u64> = try { .Some(std.num.parse_u64(num_v.to_owned())?) } catch { _ => .None }
+        if n_opt is .Some(n) {
+            // A hundred years is enough, and keeps the sums below from overflowing.
+            if n == 0u64 || n > 3153600000u64 { return .None }
+            if unit == 115u8 { return .Some(n) }             // 's'
+            if unit == 109u8 { return if n * 60u64 > 3153600000u64 { .None } else { .Some(n * 60u64) } }     // 'm'
+            if unit == 104u8 { return if n * 3600u64 > 3153600000u64 { .None } else { .Some(n * 3600u64) } }   // 'h'
+            if unit == 100u8 { return if n * 86400u64 > 3153600000u64 { .None } else { .Some(n * 86400u64) } }  // 'd'
+        }
+    }
+    .None
+}
+
+/// "jan" -> 1, "sun" -> 0, "7" -> 7.
+fn cron_value(raw: str, names: Vec<str>, first: u64) -> Option<u64> {
+    let v = ddd.golden_record.ascii_lower(raw.trim())
+    for i in 0u64..names.len() {
+        if names[i] == v { return .Some(first + i) }
+    }
+    try { .Some(std.num.parse_u64(v)?) } catch { _ => .None }
+}
+
+/// The values a cron field stands for: lists, ranges and steps in any combination. None if it is not valid.
+fn cron_field_values(field: str, lo: u64, hi: u64, names: Vec<str>, first: u64) -> Option<Vec<u64>> {
+    let out = Vec.new<u64>()
+    for part in field.split(",") {
+        let range = part.clone()
+        let step: u64 = 1u64
+        let stepped = part.contains("/")
+        if stepped {
+            let pair = try { part.split_once("/")? } catch { _ => return .None }
+            range = pair.before
+            step = try { std.num.parse_u64(pair.after)? } catch { _ => return .None }
+            if step == 0u64 || step > 1000u64 { return .None }
+        }
+        let from = lo
+        let to = hi
+        if range.contains("-") {
+            let pair = try { range.split_once("-")? } catch { _ => return .None }
+            from = match cron_value(pair.before, names, first) { .Some(v) => v, .None => return .None }
+            to = match cron_value(pair.after, names, first) { .Some(v) => v, .None => return .None }
+        } else if range != "*" {
+            from = match cron_value(range, names, first) { .Some(v) => v, .None => return .None }
+            if !stepped { to = from }
+        }
+        if from < lo || to > hi || from > to { return .None }
+        let v = from
+        while v <= to {
+            out.push(v)
+            v = v + step
+        }
+    }
+    .Some(move out)
+}
+
+struct CronSpec {
+    minutes: Vec<u64>,
+    hours: Vec<u64>,
+    days: Vec<u64>,
+    months: Vec<u64>,
+    weekdays: Vec<u64>,
+    any_hour: bool,
+    any_day: bool,
+    any_weekday: bool,
+}
+
+fn parse_cron(spec: str) -> Option<CronSpec> {
+    let lower = ddd.golden_record.ascii_lower(spec.trim())
+    let text = if lower == "@monthly" { "0 0 1 * *" } else if lower == "@yearly" || lower == "@annually" { "0 0 1 1 *" } else { lower }
+    let fields = Vec.new<str>()
+    for p in text.split(" ") {
+        if !p.trim().is_empty() { fields.push(p.trim()) }
+    }
+    if fields.len() != 5u64 { return .None }
+    let none = Vec.new<str>()
+    let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].to_vec()
+    let days = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"].to_vec()
+    let spec = CronSpec {
+        minutes: match cron_field_values(fields[0], 0u64, 59u64, none, 0u64) { .Some(v) => move v, .None => return .None },
+        hours: match cron_field_values(fields[1], 0u64, 23u64, none, 0u64) { .Some(v) => move v, .None => return .None },
+        days: match cron_field_values(fields[2], 1u64, 31u64, none, 0u64) { .Some(v) => move v, .None => return .None },
+        months: match cron_field_values(fields[3], 1u64, 12u64, months, 1u64) { .Some(v) => move v, .None => return .None },
+        weekdays: match cron_field_values(fields[4], 0u64, 7u64, days, 0u64) { .Some(v) => move v, .None => return .None },
+        // "*/2" names hours, and the clock change can skip or repeat one of them.
+        any_hour: fields[1] == "*" || fields[1] == "*/1",
+        any_day: fields[2].starts_with("*"),
+        any_weekday: fields[4].starts_with("*"),
+    }
+    // The 31st of February never comes.
+    if spec.any_weekday {
+        let comes = false
+        for m in spec.months {
+            let last = if m == 2u64 { 29u64 } else if [4u64, 6u64, 9u64, 11u64].to_vec().contains(m) { 30u64 } else { 31u64 }
+            for d in spec.days { if d <= last { comes = true } }
+        }
+        if !comes { return .None }
+    }
+    .Some(move spec)
+}
+
+/// Can this day be one, whatever the time? `epoch` is the local time, counted as if it were UTC.
+fn day_fits(c: CronSpec, epoch: u64) -> bool {
+    let date = std.time.utc(std.time.Timestamp { ns: epoch.to_i64() * 1000000000i64 }).date
+    // Day-of-week (0=Sun..6=Sat, 7=Sun again): 1970-01-01 was Thursday (4)
+    let dow = (epoch / 86400u64 + 4u64) % 7u64
+    let day_ok = c.days.contains(date.day.to_u64())
+    let dow_ok = c.weekdays.contains(dow) || (dow == 0u64 && c.weekdays.contains(7u64))
+    // As in every cron: when both day fields are restricted, either one is enough.
+    c.months.contains(date.month.to_u64()) && if c.any_day || c.any_weekday { day_ok && dow_ok } else { day_ok || dow_ok }
+}
+
+/// Is it time at `epoch`, by the clocks of this zone? What falls into the hour that is skipped in spring runs right after
+/// it, and what falls into the one that comes twice in autumn runs once. Jobs for every hour just follow the clock.
+fn cron_matches(c: CronSpec, epoch: u64, zone: ddd.zones.Zone) -> bool {
+    let t = epoch.to_i64()
+    let offset = zone.offset_at(t)
+    let now = clock_matches(c, (t + offset).to_u64())
+    if !zone.changes || c.any_hour || epoch < 86400u64 { return now }
+    if now {
+        for back in [1800i64, 3600i64, 7200i64] { if zone.offset_at(t - back) - offset == back { return false } }
+        return true
+    }
+    // Clocks are only ever changed on a quarter of an hour.
+    // The scheduler looks at any second of the minute.
+    let minute = t - t % 60i64
+    if minute % 900i64 != 0i64 { return false }
+    let skipped = minute + zone.offset_at(minute - 60i64)
+    while skipped < minute + offset {
+        if clock_matches(c, skipped.to_u64()) { return true }
+        skipped = skipped + 60i64
+    }
+    false
+}
+
+/// Does this reading of the clock fit? `epoch` is the local time, counted as if it were UTC.
+fn clock_matches(c: CronSpec, epoch: u64) -> bool {
+    let dt = std.time.utc(std.time.Timestamp { ns: epoch.to_i64() * 1000000000i64 })
+    c.minutes.contains(dt.time.minute.to_u64()) && c.hours.contains(dt.time.hour.to_u64()) && day_fits(c, epoch)
+}
+
+/// What a job is called in lists and messages.
+pub fn job_title(item: ScheduleItem) -> str {
+    if !item.name.trim().is_empty() { return item.name.trim() }
+    if item.target_kind == "all" { return "Everything" }
+    if item.target_kind != "list" { return item.target_name.clone() }
+    let names = Vec.new<str>()
+    for t in item.targets { names.push(split_target(t).1.clone()) }
+    if names.len() <= 3u64 { return std.text.join(names, ", ") }
+    "${names[0u64]}, ${names[1u64]} and ${names.len() - 2u64} more"
+}
+
+/// How a job went is DDD's own knowledge, and nothing that comes from outside may say it.
+pub fn forget_runs(mut item: ScheduleItem) {
+    item.last_run_epoch = 0u64
+    item.last_success_epoch = 0u64
+    item.last_status = ""
+    item.last_error = ""
+    forget_retry(mut item)
+}
+
+/// A changed job goes on with what is known about the one it replaces. Another target has no history yet.
+pub fn carry_runs(mut item: ScheduleItem, old: ScheduleItem) {
+    item.last_run_epoch = old.last_run_epoch
+    if old.target_name != item.target_name || old.target_kind != item.target_kind || old.targets != item.targets { return }
+    item.last_success_epoch = old.last_success_epoch
+    item.last_status = old.last_status.clone()
+    item.last_error = old.last_error.clone()
+    item.tries_left = if old.tries_left > item.retries { item.retries } else { old.tries_left }
+    item.retry_at = old.retry_at
+    item.retry_targets = old.retry_targets.clone()
+    item.retry_error = old.retry_error.clone()
+    item.some_saved = old.some_saved
+    item.unsettled = old.unsettled.clone()
+}
+
+/// The jobs as someone may see them who may not change anything: whoever knows a heartbeat address can use it.
+pub fn schedules_without_secrets(items: Vec<ScheduleItem>) -> Vec<ScheduleItem> {
+    let out = items.clone()
+    for s in mut out { s.ping_url = "" }
+    out
+}
+
+/// Why a schedule cannot be saved; empty when it is fine.
+pub fn schedule_error(item: ScheduleItem) -> str {
+    if !["container", "stack", "list", "all"].to_vec().contains(item.target_kind) { return "target_kind must be container, stack, list or all" }
+    if (item.target_kind == "container" || item.target_kind == "stack") && item.target_name.trim().is_empty() { return "A schedule needs a target" }
+    if item.target_kind == "list" && item.targets.is_empty() { return "A schedule needs at least one target" }
+    for list in [item.targets.clone(), item.skip.clone()] {
+        for t in list { if split_target(t).0.is_empty() { return "'${t}' is not a target such as stack:blog or container:web" } }
+    }
+    let bad = ddd.orchestrator.options_error(item.quiesce_mode, item.include_image)
+    if bad.is_empty() { bad = ddd.patterns.error_in(item.leave_out) }
+    if !bad.is_empty() { return bad }
+    if !["", "full", "changes"].to_vec().contains(item.style) { return "style must be full or changes" }
+    let bad_ping = ddd.notify.url_error(item.ping_url)
+    if !bad_ping.is_empty() { return "The heartbeat address: ${bad_ping}" }
+    for n in [item.keep_last, item.keep_daily, item.keep_weekly, item.keep_monthly, item.keep_yearly] { if n > 100000u64 { return "The number of backups to keep is too large" } }
+    if item.retries > MAX_RETRIES { return "retries must be ${MAX_RETRIES} or less" }
+    if parse_interval_secs(item.schedule) is .None && parse_cron(item.schedule) is .None {
+        return "'${item.schedule}' is not an interval such as 6h or a cron expression such as 0 3 * * *"
+    }
+    ""
+}
+
+/// Was a cron run missed while DDD was not running? Looks back over the last 8 days at most.
+pub fn missed_run(item: ScheduleItem, now_epoch: u64, zone: ddd.zones.Zone) -> bool {
+    if !item.enabled || item.last_run_epoch == 0u64 || item.last_run_epoch >= now_epoch || parse_interval_secs(item.schedule) is .Some(_) { return false }
+    let spec = match parse_cron(item.schedule) { .Some(c) => move c, .None => return false }
+    let oldest = if now_epoch > 691200u64 { now_epoch - 691200u64 } else { 0u64 }
+    let from = if item.last_run_epoch > oldest { item.last_run_epoch } else { oldest }
+    let t = (from / 60u64 + 1u64) * 60u64
+    while t < now_epoch {
+        if cron_matches(spec, t, zone) { return true }
+        t = t + 60u64
+    }
+    false
+}
+
+/// When a schedule runs next, 0 when it never will.
+pub fn next_run(item: ScheduleItem, now_epoch: u64, zone: ddd.zones.Zone) -> u64 {
+    if !item.enabled { return 0u64 }
+    if item.retry_at > 0u64 { return if item.retry_at > now_epoch { item.retry_at } else { now_epoch } }
+    if is_schedule_due(item, now_epoch, zone) { return now_epoch }
+    if parse_interval_secs(item.schedule) is .Some(every) { return item.last_run_epoch + every }
+    let spec = match parse_cron(item.schedule) { .Some(c) => move c, .None => return 0u64 }
+    let t = (now_epoch / 60u64 + 1u64) * 60u64
+    // The 29th of February can be eight years away.
+    let last = t + 252460800u64
+    while t < last {
+        if cron_matches(spec, t, zone) { return t }
+        let local = (t.to_i64() + zone.offset_at(t.to_i64())).to_u64()
+        if day_fits(spec, local) {
+            t = t + 60u64
+            continue
+        }
+        // Go to two hours before midnight, and from there in quarters: the clock may change on the way.
+        let left = 86400u64 - local % 86400u64
+        t = t + if left > 7200u64 { left - 7200u64 } else if left % 900u64 == 0u64 { 900u64 } else { left % 900u64 }
+    }
+    0u64
+}
+
+/// What is wrong with the scheduled backups, one sentence each. Empty means they all work.
+pub fn schedule_problems(items: Vec<ScheduleItem>, now_epoch: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in items {
+        if !s.enabled { continue }
+        if s.last_status == "queued" && s.last_run_epoch > 0u64 && s.last_run_epoch + 86400u64 < now_epoch {
+            out.push("The backup job '${job_title(s)}' has been running for more than a day")
+            continue
+        }
+        // While a new run is under way, the last result still counts.
+        if s.last_status == "partial" {
+            out.push("The last run of the backup job '${job_title(s)}' is incomplete${if s.last_error.is_empty() { "" } else { ": ${s.last_error}" }}")
+        } else if !s.last_error.is_empty() {
+            out.push("The last run of the backup job '${job_title(s)}' failed: ${s.last_error}")
+        }
+    }
+    out
+}
+
+/// Runs that were under way when DDD stopped will never report back. Returns whether there were any.
+pub fn fail_interrupted_runs(mut items: Vec<ScheduleItem>) -> bool {
+    let any = false
+    for s in mut items {
+        if s.last_status != "queued" { continue }
+        s.last_status = "failed"
+        s.last_error = "DDD was stopped while this backup ran"
+        forget_retry(mut s)
+        any = true
+    }
+    any
+}
+
+const MAX_RETRIES: u64 = 5u64
+
+/// How long to wait before try number `n` (the first retry is 1). A restart or an update of a container takes minutes.
+pub fn retry_delay(n: u64) -> u64 { if n <= 1u64 { 300u64 } else if n == 2u64 { 900u64 } else { 2700u64 } }
+
+fn forget_retry(mut s: ScheduleItem) {
+    s.tries_left = 0u64
+    s.retry_at = 0u64
+    s.retry_targets = []
+    s.retry_error = ""
+    s.some_saved = false
+    s.unsettled = ""
+}
+
+/// After a run in which `failed` went wrong: plan another try, unless there have been enough or the job runs again
+/// before that anyway. Returns when it starts, 0 when this was the last one. Until then the result before this run counts.
+pub fn plan_retry(mut items: Vec<ScheduleItem>, id: str, failed: Vec<str>, status: str, error: str, unsettled: str, now_epoch: u64, zone: ddd.zones.Zone) -> u64 {
+    for s in mut items {
+        if s.id != id { continue }
+        if !unsettled.is_empty() { s.unsettled = if s.unsettled.is_empty() { unsettled.clone() } else { "${s.unsettled}; ${unsettled}" } }
+        if s.tries_left == 0u64 || !s.enabled { return 0u64 }
+        let done = if s.retries > s.tries_left { s.retries - s.tries_left } else { 0u64 }
+        let at = now_epoch + retry_delay(done + 1u64)
+        let regular = next_run(s, now_epoch, zone)
+        if regular > 0u64 && regular <= at { return 0u64 }
+        s.tries_left = s.tries_left - 1u64
+        s.retry_at = at
+        s.retry_targets = failed.clone()
+        s.retry_error = error.clone()
+        if status == "partial" { s.some_saved = true }
+        s.last_status = "retrying"
+        return at
+    }
+    0u64
+}
+
+/// What to say about a job after its last try: earlier tries may have left something incomplete.
+pub fn final_result(items: Vec<ScheduleItem>, id: str, status: str, error: str) -> (str, str) {
+    for s in items {
+        if s.id != id || status == "cancelled" { continue }
+        if status == "complete" { return if s.unsettled.is_empty() { ("complete", "") } else { ("partial", s.unsettled.clone()) } }
+        // `retry_error` is only there when this was not the first try.
+        if s.retry_error.is_empty() { break }
+        let tries = if s.retries > s.tries_left { s.retries - s.tries_left + 1u64 } else { 2u64 }
+        let more = if s.unsettled.is_empty() || error.contains(s.unsettled) { "" } else { "; ${s.unsettled}" }
+        return (if s.some_saved { "partial" } else { status.clone() }, "${error}${more} (tried ${tries} times)")
+    }
+    (status.clone(), error.clone())
+}
+
+/// Mark what is to run now as queued and return it: jobs that are due, and further tries. `after_start` also looks for
+/// runs that were missed while DDD was off.
+pub fn take_due(mut items: Vec<ScheduleItem>, now_epoch: u64, zone: ddd.zones.Zone, after_start: bool) -> Vec<ScheduleItem> {
+    let due = Vec.new<ScheduleItem>()
+    for s in mut items {
+        // One that is still waiting or running does not line up a second time.
+        if s.last_status == "queued" { continue }
+        if is_schedule_due(s, now_epoch, zone) || (after_start && missed_run(s, now_epoch, zone)) {
+            forget_retry(mut s)
+            s.tries_left = s.retries
+            s.last_run_epoch = now_epoch
+        } else if s.enabled && s.retry_at > 0u64 && s.retry_at <= now_epoch {
+            s.retry_at = 0u64
+        } else {
+            continue
+        }
+        s.last_status = "queued"
+        due.push(s.clone())
+    }
+    due
+}
+
+/// Note how a scheduled backup ended.
+pub fn finish_schedule(mut items: Vec<ScheduleItem>, id: str, status: str, error: str, now_epoch: u64) {
+    for s in mut items {
+        if s.id != id { continue }
+        // Whoever cancels another try does not undo that the one before it failed.
+        if status == "cancelled" && !s.retry_error.is_empty() { s.last_error = s.retry_error.clone() }
+        forget_retry(mut s)
+        s.last_status = status.clone()
+        if status == "cancelled" { continue }
+        s.last_error = error.clone()
+        if status == "complete" { s.last_success_epoch = now_epoch }
+    }
+}
+
+/// A job to add, or the id of one to delete.
+@derive(std.Json)
+pub struct JobChange {
+    add: Vec<ScheduleItem> = [],
+    delete: str = "",
+}
+
+/// Returns whether anything changed.
+pub fn apply_change(mut items: Vec<ScheduleItem>, c: JobChange) -> bool {
+    let kept = Vec.new<ScheduleItem>()
+    for s in items { if c.delete.is_empty() || s.id != c.delete { kept.push(s.clone()) } }
+    let changed = kept.len() != items.len() || !c.add.is_empty()
+    for s in c.add { kept.push(s.clone()) }
+    items = move kept
+    changed
+}
+
+/// The same for a process beside the server, which has no jobs in memory. Returns whether anything changed and whether
+/// that is saved.
+pub fn change_jobs_on_disk(backup_dir: str, c: JobChange) -> (bool, bool) needs { std.sys.Fs } {
+    let items = load_schedules(backup_dir)
+    if !apply_change(mut items, c) { return (false, true) }
+    (true, save_schedules(backup_dir, items))
+}
+
+fn asks_dir(backup_dir: str) -> str { "${backup_dir}/.ddd/asks" }
+
+/// Ask the server for a change, for it would overwrite one made below its feet. When none answers for `patience`
+/// tenths of a second, nobody holds the jobs and they change on disk.
+pub fn ask_for_change(backup_dir: str, c: JobChange, patience: u64) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = ensure_meta_dir(backup_dir)
+    let dir = asks_dir(backup_dir)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let ask = "${dir}/${std.perf.now_ns()}.json"
+    if !atomic_write_text(ask, std.json.encode(c)) { return (true, false) }
+    let answer = "${ask}.done"
+    for _ in 0u64..patience {
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        let said = try { std.sys.Fs.read_text(answer)? } catch { _ => continue }
+        let _ = try { std.sys.Fs.remove(answer)? } catch { _ => () }
+        return (said != "nothing", said != "failed")
+    }
+    // Whoever removes the question deals with it.
+    let nobody = try { std.sys.Fs.remove(ask)?; true } catch { _ => false }
+    if nobody { change_jobs_on_disk(backup_dir, c) } else { (true, false) }
+}
+
+/// The other end: apply what was asked for.
+pub fn take_asked(backup_dir: str, change: |JobChange| -> (bool, bool)) needs { std.sys.Fs } {
+    let dir = asks_dir(backup_dir)
+    for e in try { std.sys.Fs.list(dir)? } catch { _ => return } {
+        if !e.name.ends_with(".json") { continue }
+        let path = "${dir}/${e.name}"
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => continue }
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => continue }
+        let asked: Option<JobChange> = try { .Some(std.json.decode<JobChange>(text)?) } catch { _ => .None }
+        let (found, saved) = match asked { .Some(c) => change(c), .None => (true, false) }
+        let _ = atomic_write_text("${path}.done", if !saved { "failed" } else if found { "changed" } else { "nothing" })
+    }
+}
+
+/// Stamp a schedule as run at `now_epoch` and return it, so "Run now" counts as its last run. Whoever starts it by hand
+/// hears at once how it went, so it is not tried again.
+pub fn mark_schedule_run(mut items: Vec<ScheduleItem>, id: str, now_epoch: u64) -> Option<ScheduleItem> {
+    for i in 0u64..items.len() {
+        if items[i].id == id {
+            forget_retry(mut items[i])
+            items[i].last_run_epoch = now_epoch
+            items[i].last_status = "queued"
+            return .Some(items[i].clone())
+        }
+    }
+    .None
+}
+
+/// Evaluate whether a schedule (interval OR 5-field cron `min hour dom mon dow`) is due at `now_epoch`.
+pub fn is_schedule_due(item: ScheduleItem, now_epoch: u64, zone: ddd.zones.Zone) -> bool {
+    if !item.enabled {
+        return false
+    }
+    // 1. Check interval format first
+    if parse_interval_secs(item.schedule) is .Some(interval_s) {
+        if item.last_run_epoch == 0u64 {
+            return true
+        }
+        // A last run in the future is a clock that was wrong at the time.
+        return item.last_run_epoch > now_epoch || now_epoch - item.last_run_epoch >= interval_s
+    }
+
+    // 2. 5-field cron: "min hour dom mon dow" (at most once per minute)
+    if item.last_run_epoch > 0u64 && (now_epoch / 60u64) == (item.last_run_epoch / 60u64) {
+        return false
+    }
+    match parse_cron(item.schedule) {
+        .Some(c) => cron_matches(c, now_epoch, zone),
+        .None => false,
+    }
+}
+
+/// How the catalog labels a new archive: its scope, or "partial" when something is missing from it.
+pub fn catalog_scope(status: str, scope: str) -> str {
+    if status == "partial" { "partial" } else { scope.clone() }
+}
+
+/// Which backups a job keeps. All of them, when everything is 0.
+pub struct Keep {
+    last: u64,
+    daily: u64,
+    weekly: u64,
+    monthly: u64,
+    yearly: u64,
+}
+
+pub fn Keep.newest(n: u64) -> Keep { Keep { last: n, daily: 0u64, weekly: 0u64, monthly: 0u64, yearly: 0u64 } }
+
+pub fn Keep.of(s: ScheduleItem) -> Keep { Keep { last: s.keep_last, daily: s.keep_daily, weekly: s.keep_weekly, monthly: s.keep_monthly, yearly: s.keep_yearly } }
+
+pub fn Keep.is_all(k: Keep) -> bool { k.last + k.daily + k.weekly + k.monthly + k.yearly == 0u64 }
+
+/// The day, week, month and year that the clocks of the zone showed, each counted from a fixed one. Weeks begin on Monday.
+fn periods(epoch: u64, zone: ddd.zones.Zone) -> [i64; 4] {
+    let local = epoch.to_i64() + zone.offset_at(epoch.to_i64())
+    let day = local / 86400i64
+    let date = std.time.utc(std.time.Timestamp { ns: local * 1000000000i64 }).date
+    let year = date.year.to_i64()
+    [day, (day + 3i64) / 7i64, year * 12i64 + date.month.to_i64(), year]
+}
+
+/// Which of these backups stay, given as their time and whether they are complete, the newest first. A backup stays when
+/// it is one of the newest `last`, or the newest of one of the last so many days, weeks, months or years that have one.
+/// An incomplete one never counts and stays only until there are enough complete ones that are newer.
+pub fn keeps(backups: Vec<(u64, bool)>, k: Keep, zone: ddd.zones.Zone) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(backups.len())
+    let limits = [k.daily, k.weekly, k.monthly, k.yearly]
+    let seen = Vec.new<Vec<i64>>()
+    for _ in 0u64..4u64 { seen.push(Vec.new<i64>()) }
+    let enough = if k.last == 0u64 { 1u64 } else { k.last }
+    let full: u64 = 0u64
+    let partial: u64 = 0u64
+    for (epoch, complete) in backups {
+        if k.is_all() { out.push(true); continue }
+        if !complete {
+            partial = partial + 1u64
+            out.push(partial <= enough && full < enough)
+            continue
+        }
+        full = full + 1u64
+        let stays = full <= k.last
+        let mine = periods(epoch, zone)
+        for i in 0u64..4u64 {
+            if seen[i].len() >= limits[i] || seen[i].contains(mine[i]) { continue }
+            seen[i].push(mine[i])
+            stays = true
+        }
+        out.push(stays)
+    }
+    out
+}
+
+/// What was noted about archives that are gone now. A new one could get the same name.
+pub fn AppState.forget(mut st: AppState, gone: Vec<str>) {
+    for f in gone {
+        let _ = st.scope_cache.remove(f)
+        let _ = st.verified.remove(f)
+        let _ = st.made_by.remove(f)
+        let _ = st.job_titles.remove(f)
+    }
+}
+
+/// The index of a full backup is of no use without it.
+fn drop_index(backup_dir: str, filename: str) needs { std.sys.Fs } {
+    if !ddd.posix.is_archive_name(filename) { return }
+    let _ = try { std.sys.Fs.remove_tree("${backup_dir}/.ddd/index/${filename}")? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Delete what a job no longer keeps of one container or stack. Backups made by hand or by another job are never
+/// deleted, and neither is a full one while a small one builds on it: it goes in a later round.
+pub fn apply_retention(
+    backup_dir: str,
+    target_kind: str,
+    target_name: str,
+    keep: Keep,
+    zone: ddd.zones.Zone,
+    schedule_id: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let deleted = Vec.new<str>()
+    if keep.is_all() { return deleted }
+    let scopes = load_scopes(backup_dir)
+    let made_by = load_made_by(backup_dir)
+    let brought_back = load_brought_back(backup_dir)
+    let mine = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+    let backups = Vec.new<(u64, bool)>()
+    // Newest first
+    for item in ddd.orchestrator.list_backup_archives(backup_dir) {
+        if item.kind != target_kind || (item.target_name != target_name && item.target_name != ddd.golden_record.sanitize_docker_name(target_name)) { continue }
+        if (try { made_by.get_str(item.filename)? } catch { _ => "" }) != schedule_id { continue }
+        if brought_back.contains_str(item.filename) { continue }
+        let scope = try { scopes.get_str(item.filename)? } catch { _ => "" }
+        // Nothing is known about it, so it is left alone.
+        if scope.is_empty() { continue }
+        backups.push((item.modified_epoch, scope != "partial"))
+        mine.push(item.clone())
+    }
+    let stays = keeps(backups, keep, zone)
+    for i in 0u64..mine.len() {
+        if stays[i] { continue }
+        // A small backup is newer than its full one, so it has already had its turn.
+        let needed = false
+        for n in mine[i].needed_by { if !deleted.contains(n) { needed = true } }
+        if needed { continue }
+        let ok = try { std.sys.Fs.remove(mine[i].path)?; true } catch { _ => false }
+        if ok {
+            drop_index(backup_dir, mine[i].filename)
+            deleted.push(mine[i].filename.clone())
+        }
+    }
+    deleted
+}
+
+pub struct Deletion {
+    ok: bool,
+    deleted: Vec<str>,
+    needed_by: Vec<str>, // why nothing was deleted
+    error: str,
+}
+
+/// Delete an archive. One that small backups build on is only deleted together with them, and only when asked to.
+pub fn delete_backup(backup_dir: str, filename: str, with_dependents: bool) -> Deletion needs { std.sys.Fs } {
+    let d = Deletion { ok: false, deleted: [], needed_by: [], error: "" }
+    for item in ddd.orchestrator.list_backup_archives(backup_dir) { if item.filename == filename { d.needed_by = item.needed_by.clone() } }
+    if !d.needed_by.is_empty() && !with_dependents {
+        d.error = "${d.needed_by.len()} later backup(s) hold only what changed since this one and cannot be restored without it"
+        return d
+    }
+    // The full one last: if something goes wrong halfway, what is left can still be restored.
+    let all = std.mem.take(mut d.needed_by)
+    all.push(filename.clone())
+    for f in all {
+        let gone = try { std.sys.Fs.remove("${backup_dir}/${f}")?; true } catch { std.sys.IoError { .. } => false }
+        if !gone {
+            d.error = if f == filename { "Not found" } else { "${f} could not be deleted" }
+            return d
+        }
+        drop_index(backup_dir, f)
+        d.deleted.push(f.clone())
+    }
+    d.ok = true
+    d
+}

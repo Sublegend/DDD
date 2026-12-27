@@ -1,0 +1,84 @@
+[← Back to README](../README.md) · [All Docs](README.md)
+
+# Monitoring, Checks & Metrics
+
+## Notifications & Heartbeats
+
+Configure notifications under **Settings** so failed, incomplete, or damaged backups speak up immediately:
+
+- **Notification targets:** ntfy, Gotify, Apprise, Home Assistant, Discord, Slack, Mattermost, and Telegram (`http://` or `https://`, with optional credentials).
+- **Heartbeats:** Each job can ping **Healthchecks.io** or an **Uptime Kuma** push monitor, alerting you when a backup fails to arrive — even if the entire host is offline.
+- **Retry outbox:** Notifications and heartbeats that fail to send are retried for ~40 minutes (queued retries in memory are lost if DDD restarts).
+- **Health endpoint:** `GET /api/health` returns `"backups_ok": false` whenever a scheduled backup failed/incomplete, a damaged archive is detected, a restore drill failed, offsite copying has been failing, or the backup mount marker is missing.
+
+---
+
+## Regular Integrity Checks & Automated Restore Drills
+
+### Monthly Archive Verification
+
+Storage media can silently corrupt data over time. By default, DDD re-reads every archive once a month and checks every file against its recorded SHA-256 checksum (one archive at a time, only while no backup job is running):
+
+- If an archive is damaged, DDD alerts you, displays a banner at the top of the Web UI, sets `"backups_ok": false`, and notes whether an offsite copy exists.
+- Adjust the frequency or turn checks off under **Settings → Regular checks**.
+- Verifying a stack bundle temporarily needs free space roughly equal to the stack archive's size; if space is tight, the check is skipped and logged in the audit log.
+
+### Automated Restore Drills
+
+Restore drills go beyond checksum verification (disabled by default; enable a schedule or click **Test now** under **Settings → Regular checks**):
+
+- DDD restores the newest backup of each container and stack as an isolated copy, loads any database dump, waits until every container becomes healthy or stays running, and then deletes all drill containers, volumes, networks, and temporary images (labeled `ddd.drill=true`, also cleaned up on startup).
+- **Network & host isolation:** Drill containers have no published ports, no host bind mounts, no Docker socket access, and no outbound internet access by default (preventing a test clone from sending duplicate emails or polling queues). Apps that refuse to boot without internet access can opt into **Let the copies reach the internet** or be excluded from drills.
+- Drills run sequentially and never overlap with scheduled backups (a due backup waits for the current drill to finish).
+- A passing drill proves the container starts and stays healthy; it cannot validate application-level business logic.
+
+---
+
+## Prometheus Metrics (`GET /metrics`)
+
+`GET /metrics` exposes Prometheus text format (compatible with Prometheus, VictoriaMetrics, Grafana Alloy, Telegraf, etc.).
+
+When `DDD_PASSWORD` or tokens are configured, `/metrics` requires a Bearer token — `DDD_READONLY_TOKEN` is built for this:
+
+```yaml
+scrape_configs:
+  - job_name: ddd
+    scrape_interval: 60s
+    authorization:
+      credentials: "<DDD_READONLY_TOKEN>"
+    static_configs:
+      - targets: ["nas.local:8080"]
+```
+
+*(There is no localhost bypass because reverse proxies make all traffic appear local. Only numeric gauges/counters and target names are exported — never messages, URLs, host paths, or hook commands.)*
+
+### Exported Metrics
+
+| Metric | Meaning |
+|---|---|
+| `ddd_backups_ok`, `ddd_problems` | `0` whenever anything needs attention, plus total problem count |
+| `ddd_backups_total{result}` | Backups since DDD started (`ok`, `failed`, `cancelled`) |
+| `ddd_last_backup_timestamp_seconds`, `ddd_last_backup_size_bytes`, `ddd_last_backup_success` | Per container and stack (`kind`, `target`) |
+| `ddd_job_ok`, `ddd_job_enabled`, `ddd_job_last_run_timestamp_seconds`, `ddd_job_last_success_timestamp_seconds`, `ddd_job_next_run_timestamp_seconds` | Per scheduled job (`id`, `job`) |
+| `ddd_archives`, `ddd_archives_bytes`, `ddd_backup_folder_free_bytes`, `ddd_backup_folder_mounted` | Backup folder inventory and mount status |
+| `ddd_archive_checks{result}`, `ddd_oldest_check_timestamp_seconds` | Regular SHA-256 check counts (`good`, `damaged`, `unknown`) |
+| `ddd_drill_ok`, `ddd_drill_timestamp_seconds` | Last restore drill result per container and stack |
+| `ddd_offsite_enabled`, `ddd_offsite_ok`, `ddd_offsite_copied_archives`, `ddd_offsite_waiting_archives`, `ddd_offsite_waiting_bytes` | Offsite replication status |
+| `ddd_work{state}`, `ddd_encryption_enabled`, `ddd_info`, `process_resident_memory_bytes`, `ddd_memory_peak_bytes` | DDD runtime status and memory |
+
+### Example Alerting Rules
+
+```yaml
+groups:
+  - name: ddd
+    rules:
+      - alert: BackupsNeedAttention
+        expr: ddd_backups_ok == 0 or absent(ddd_backups_ok)
+        for: 15m
+      - alert: NoBackupForTwoDays
+        expr: time() - ddd_last_backup_timestamp_seconds > 2 * 86400
+```
+
+---
+
+[← Previous: CLI, REST API & MCP Integration](cli-and-mcp.md) · [All Docs](README.md) · [Next: Known Limits & Caveats →](known-limits.md)

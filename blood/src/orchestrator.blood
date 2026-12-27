@@ -1,0 +1,1904 @@
+namespace ddd.orchestrator;
+
+@derive(std.Json)
+pub struct DiscoveredContainer {
+    id: str,
+    short_id: str,
+    name: str,
+    image: str,
+    state: str,
+    status: str,
+    stack_name: str,
+    service_name: str,
+    db_type: str,
+    mounts_count: u64,
+    volumes: Vec<str>,
+    binds: Vec<str>,
+    mount_details: Vec<ddd.golden_record.MountInfo>,
+    ports: Vec<str>,
+    is_self: bool = false,
+    sandbox_id: str = "",
+}
+
+@derive(std.Json)
+pub struct BackupOptions {
+    scope: str = "full", // "full" | "data_only" | "config_only" | "custom"
+    include_db_dump: bool = true,
+    include_volumes: bool = true,
+    include_binds: bool = true,
+    include_config: bool = true,
+    include_secrets: bool = true,
+    selected_volumes: Vec<str> = [],
+    selected_binds: Vec<str> = [],
+    quiesce_mode: str = "", // "" DDD decides per container | "live" | "pause" | "stop"
+    compression_level: u8 = 6u8,
+    exclude: Vec<str> = [], // mounts to leave out: "/path" or "container:/path"; anything new is still included
+    leave_out: Vec<str> = [], // files and folders inside the mounts, see `ddd.patterns`
+    include_image: str = "", // "" or "auto": when no registry offers it | "always" | "never"
+    claim_dir: str = "",    // set for the members of a stack, which carry a shared image only once
+    job_id: str = "",       // set for jobs that can be cancelled
+    style: str = "",        // "" or "full" | "changes": only what changed since the last full backup
+    base: str = "",         // set for the members of a stack: the full backup to build on
+    base_dir: str = "",     // and its index
+    load: str = "",         // how much of the computer it may use: "auto" | "gentle" | "fast"; "" as in the settings
+}
+
+/// How many services of a stack are backed up at the same time. More would put a dump, a worker and its memory limit
+/// per service on the machine at once.
+pub fn side_by_side(load: str) -> u64 {
+    if load == "gentle" { 1u64 } else if load == "fast" { 3u64 } else { 2u64 }
+}
+
+pub fn side_by_side_with(load: str, override_workers: u64) -> u64 {
+    if override_workers > 0u64 {
+        if override_workers > 8u64 { 8u64 } else { override_workers }
+    } else {
+        side_by_side(load)
+    }
+}
+
+/// Docker's limits for a backup worker. A low share costs nothing while the processor is idle, and gives way as soon as
+/// another container needs it. "gentle" also never uses more than one core.
+pub fn worker_limits_json(load: str) -> str {
+    if load == "gentle" { ",\"CpuShares\":64,\"NanoCpus\":1000000000" } else if load == "auto" { ",\"CpuShares\":128" } else { "" }
+}
+
+fn load_of(opts: BackupOptions, backup_dir: str) -> str needs { std.sys.Fs } {
+    if opts.load.is_empty() { ddd.state.load_settings(backup_dir).backup_load } else { opts.load.clone() }
+}
+
+/// Why these options cannot be used; empty when they can.
+pub fn options_error(quiesce_mode: str, include_image: str) -> str {
+    if !["", "auto", "live", "pause", "stop"].to_vec().contains(quiesce_mode) { return "quiesce_mode must be auto, live, pause or stop" }
+    if !["", "auto", "always", "never"].to_vec().contains(include_image) { return "include_image must be auto, always or never" }
+    ""
+}
+
+pub fn BackupOptions.full(level: u8, quiesce: str) -> BackupOptions {
+    BackupOptions {
+        scope: "full",
+        include_db_dump: true,
+        include_volumes: true,
+        include_binds: true,
+        include_config: true,
+        include_secrets: true,
+        selected_volumes: [],
+        selected_binds: [],
+        quiesce_mode: quiesce.clone(),
+        compression_level: level,
+    }
+}
+
+/// Per-container overrides for a stack backup. Selections match a mount's destination or source;
+/// an empty selection with `include_*` on means "all of them", as in `BackupOptions`.
+pub struct ServiceBackupOptions {
+    container: str,
+    include_db_dump: bool = true,
+    include_volumes: bool = true,
+    include_binds: bool = true,
+    selected_volumes: Vec<str> = [],
+    selected_binds: Vec<str> = [],
+}
+
+/// Pure helper: effective options for one stack member. Containers without an entry use the stack-wide options.
+pub fn resolve_service_options(container: str, opts: BackupOptions, service_options: Vec<ServiceBackupOptions>) -> BackupOptions {
+    for so in service_options {
+        if so.container == container {
+            let o = opts.clone()
+            o.include_db_dump = so.include_db_dump
+            o.include_volumes = so.include_volumes
+            o.include_binds = so.include_binds
+            o.selected_volumes = so.selected_volumes.clone()
+            o.selected_binds = so.selected_binds.clone()
+            return o
+        }
+    }
+    opts.clone()
+}
+
+/// A backup that leaves something out is not a full one, and the catalog must not call it that.
+pub fn with_exclude(opts: BackupOptions, exclude: Vec<str>) -> BackupOptions {
+    let o = opts.clone()
+    if !exclude.is_empty() && o.scope == "full" { o.scope = "custom" }
+    o.exclude = exclude.clone()
+    o
+}
+
+/// Fill in what a backup leaves open from the saved settings, those of the container before those of its stack. Folders
+/// they leave out stay out, unless this backup selects them by name.
+pub fn with_own_settings(opts: BackupOptions, all: Vec<ddd.state.ContainerSettings>, container: str, stack: str) -> BackupOptions {
+    let o = opts.clone()
+    for target in ["container:${container}", "stack:${stack}"] {
+        for s in all {
+            if s.target != target { continue }
+            if o.quiesce_mode.is_empty() { o.quiesce_mode = s.quiesce_mode.clone() }
+            if o.include_image.is_empty() { o.include_image = s.include_image.clone() }
+            for x in s.leave_out { o.leave_out.push(x.clone()) }
+            for x in s.exclude {
+                let path = if x.starts_with("${container}:") { let v: view str = x[(container.len() + 1u64)..x.len()]; v.to_owned() } else { x.clone() }
+                if !opts.selected_volumes.contains(path) && !opts.selected_binds.contains(path) { o.exclude.push(x.clone()) }
+            }
+        }
+    }
+    o
+}
+
+pub fn is_excluded(exclude: Vec<str>, container: str, destination: str) -> bool {
+    exclude.contains(destination) || exclude.contains("${container}:${destination}")
+}
+
+/// `holds_db`: the data of a database server is there. Patterns are for files, and never take one apart; only naming the
+/// mount itself leaves it out.
+pub fn is_left_out(opts: BackupOptions, container: str, destination: str, holds_db: bool) -> bool {
+    if is_excluded(opts.exclude, container, destination) { return true }
+    !holds_db && ddd.patterns.leaves_out_mount(ddd.patterns.of_container(opts.leave_out, container), destination)
+}
+
+/// Does mount `i` hold the data of a database? When nobody knows where that is, any of them can.
+fn holds_db(is_db: bool, place: Option<(u64, str)>, i: u64) -> bool {
+    is_db && (match place { .Some(p) => p.0 == i, .None => true })
+}
+
+/// Forget a finished job's mark, or all of them when no job is running.
+pub fn clear_cancel(backup_dir: str, job_id: str) needs { std.sys.Fs } {
+    if job_id.is_empty() {
+        let _ = try { std.sys.Fs.remove_tree("${backup_dir}/.ddd/cancel")? } catch { std.sys.IoError { .. } => () }
+    } else {
+        let _ = try { std.sys.Fs.remove(cancel_mark(backup_dir, job_id))? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// A file with this name says that the job is to stop.
+pub fn cancel_mark(backup_dir: str, job_id: str) -> str {
+    if job_id.is_empty() { "" } else { "${backup_dir}/.ddd/cancel/${ddd.golden_record.sanitize_docker_name(job_id)}" }
+}
+
+pub fn is_cancelled(backup_dir: str, job_id: str) -> bool needs { std.sys.Fs } {
+    if job_id.is_empty() { return false }
+    try { std.sys.Fs.exists(cancel_mark(backup_dir, job_id))? } catch { std.sys.IoError { .. } => false }
+}
+
+pub const CANCELLED: str = "Cancelled"
+
+/// Stop a backup: the mark keeps new steps from starting, and killing the worker ends the current one. The backup itself
+/// then resumes a paused container and deletes what it wrote.
+pub fn cancel_backup(sock_path: str, backup_dir: str, job_id: str) -> bool needs { std.sys.Net, std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all("${backup_dir}/.ddd/cancel")? } catch { std.sys.IoError { .. } => return false }
+    if !write_file(cancel_mark(backup_dir, job_id), "") { return false }
+    let filter = ddd.docker_api.url_encode_segment("{\"label\":[\"ddd.job=${job_id}\"]}")
+    let list = try { ddd.docker_api.get_json(sock_path, "/containers/json?filters=${filter}")? } catch { _ => return true }
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(c) { let _ = ddd.docker_api.post_checked(sock_path, "/containers/${get_jstr(c, "Id")}/kill", "") }
+    }
+    true
+}
+
+/// Pure helper: check whether a mount should be included given `BackupOptions`.
+pub fn should_include_mount(m: ddd.golden_record.MountInfo, opts: BackupOptions) -> bool {
+    if opts.scope == "config_only" {
+        return false
+    }
+    if m.mount_type == "volume" {
+        if !opts.include_volumes { return false }
+        if opts.selected_volumes.is_empty() { return true }
+        for sv in opts.selected_volumes {
+            if sv == m.source || sv == m.destination { return true }
+        }
+        return false
+    }
+    if m.mount_type == "bind" {
+        if !opts.include_binds { return false }
+        if opts.selected_binds.is_empty() { return true }
+        for sb in opts.selected_binds {
+            if sb == m.destination || sb == m.source { return true }
+        }
+        return false
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct DiscoveredStack {
+    name: str,
+    containers: Vec<DiscoveredContainer>,
+}
+
+@derive(std.Json)
+pub struct DiscoverySnapshot {
+    docker_version: str,
+    host_os: str,
+    host_arch: str,
+    stacks: Vec<DiscoveredStack>,
+    standalone: Vec<DiscoveredContainer>,
+    total_containers: u64,
+}
+
+@derive(std.Json)
+pub struct ContainerBackupResult {
+    ok: bool,
+    container_name: str,
+    error: str = "",
+    backup_scope: str = "full",
+    archive_name: str = "",
+    archive_path: str = "",
+    archive_sha256: str = "",
+    compressed_bytes: u64 = 0u64,
+    uncompressed_bytes: u64 = 0u64,
+    files_count: u64 = 0u64,
+    checksums_count: u64 = 0u64,
+    db_type: str = "",
+    db_dump_bytes: u64 = 0u64,
+    total_wall_ms: u64 = 0u64,
+    worker_peak_rss_kb: u64 = 0u64,
+    status: str = "failed", // "complete" | "partial" (usable, but something is missing) | "failed"
+    db_version: str = "",
+    db_method: str = "", // how the databases were copied, for people
+    image_saved: str = "", // fingerprint of the image in this archive
+    base: str = "",        // the full backup this one builds on
+    base_files: u64 = 0u64, // files that did not change since, and are only in there
+    base_bytes: u64 = 0u64,
+    left_out: u64 = 0u64,   // files and folders that patterns kept out
+    verified: bool = false, // re-read after writing, every checksum matched
+    after_error: str = "",  // the user's command after the backup went wrong; the archive is not affected
+    warnings: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct StackBackupResult {
+    ok: bool,
+    stack_name: str,
+    error: str = "",
+    backup_scope: str = "full",
+    archive_name: str = "",
+    archive_path: str = "",
+    compressed_bytes: u64 = 0u64,
+    uncompressed_bytes: u64 = 0u64,
+    archived_files: u64 = 0u64,
+    total_wall_ms: u64 = 0u64,
+    containers: Vec<ContainerBackupResult>,
+    base: str = "",
+    base_files: u64 = 0u64,
+    base_bytes: u64 = 0u64,
+    status: str = "failed",
+    after_error: str = "",
+    warnings: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct BackupArchiveItem {
+    filename: str,
+    path: str,
+    size_bytes: u64,
+    modified_epoch: u64,
+    modified_iso: str,
+    kind: str, // "container" | "stack"
+    target_name: str,
+    base: str = "",            // the full backup this one builds on
+    needed_by: Vec<str> = [],  // the small backups that build on this one
+    encrypted: bool = false,
+}
+
+pub fn push_jstr(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn get_jstr(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Resolve container names currently belonging to a Compose/DDD stack.
+pub fn resolve_stack_containers(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    stack_name: str,
+) -> Vec<str> needs { std.sys.Net } {
+    let out = Vec.new<str>()
+    let snap_opt: Option<DiscoverySnapshot> = try {
+        .Some(discover_containers(sock_path, self_cfg)?)
+    } catch {
+        _ => .None
+    }
+    if snap_opt is .Some(snap) {
+        for st in snap.stacks {
+            if st.name == stack_name {
+                for c in st.containers { out.push(c.name.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Discover all containers grouped by Compose stack + standalone containers (zero labels needed!).
+/// Docker calls a container unhealthy from the moment it is paused, as for a backup, until its next check after that.
+/// No check has failed then.
+pub fn only_paused(inspected: view std.json.Value) -> bool {
+    let .Some(state) = inspected.get_view("State") else { return false }
+    let .Some(health) = state.get_view("Health") else { return false }
+    match health.get_view("FailingStreak") { .Some(n) => (n.as_u64() ?? 1u64) == 0u64, .None => false }
+}
+
+pub fn discover_containers(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+) -> DiscoverySnapshot needs { std.sys.Net } fails { std.sys.IoError, std.json.Bad } {
+    let list_val = ddd.docker_api.get_json(sock_path, "/containers/json?all=1")?
+    let stack_names = Vec.new<str>()
+    let stack_buckets = Vec.new<Vec<DiscoveredContainer>>()
+    let standalone = Vec.new<DiscoveredContainer>()
+    let total: u64 = 0u64
+
+    match list_val {
+        std.json.Value.List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let c = items[i]
+                let cid = get_jstr(c, "Id")
+                let cname = ""
+                if c.get_view("Names") is .Some(nv) {
+                    match nv {
+                        std.json.Value.List { items: nitems } => {
+                            if nitems.len() > 0u64 {
+                                cname = ddd.golden_record.strip_leading_slash(nitems[0].as_str() ?? "")
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                if cname.starts_with("ddd-worker-") {
+                    i = i + 1u64
+                    continue
+                }
+
+                let image = get_jstr(c, "Image")
+                let state = get_jstr(c, "State")
+                let status = get_jstr(c, "Status")
+                if status.contains("(unhealthy)") {
+                    let now = try { ddd.docker_api.get_json(sock_path, "/containers/${cid}/json")? } catch { _ => std.json.Value.Null }
+                    if only_paused(now) { status = std.text.replace(status, "(unhealthy)", "(checking health)") }
+                }
+                let stack_name = ""
+                let svc_name = ""
+                let lbl_db = ""
+                let sandbox_id = ""
+                if c.get_view("Labels") is .Some(lbls) {
+                    // A copy that is only there for a restore drill, and gone in a minute
+                    if get_jstr(lbls, "ddd.drill") == "true" {
+                        i = i + 1u64
+                        continue
+                    }
+                    let cp = get_jstr(lbls, "com.docker.compose.project")
+                    let ds = get_jstr(lbls, "ddd.stack")
+                    stack_name = if !cp.is_empty() { cp } else { ds }
+                    svc_name = get_jstr(lbls, "com.docker.compose.service")
+                    lbl_db = get_jstr(lbls, "ddd.db.type")
+                    sandbox_id = get_jstr(lbls, "ddd.sandbox")
+                }
+
+                let vols = Vec.new<str>()
+                let binds = Vec.new<str>()
+                let mdetails = Vec.new<ddd.golden_record.MountInfo>()
+                if c.get_view("Mounts") is .Some(mv) {
+                    match mv {
+                        std.json.Value.List { items: mitems } => {
+                            let mi: u64 = 0u64
+                            while mi < mitems.len() {
+                                let mt = get_jstr(mitems[mi], "Type")
+                                let dst = get_jstr(mitems[mi], "Destination")
+                                let ro = !(match mitems[mi].get_view("RW") { .Some(v) => v.as_bool() ?? true, .None => true })
+                                if mt == "volume" {
+                                    let vn = get_jstr(mitems[mi], "Name")
+                                    let src = if !vn.is_empty() { vn } else { get_jstr(mitems[mi], "Source") }
+                                    vols.push(if !src.is_empty() { "${src} -> ${dst}" } else { dst.clone() })
+                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "volume", source: src, destination: dst, read_only: ro })
+                                } else if mt == "bind" {
+                                    let src = get_jstr(mitems[mi], "Source")
+                                    binds.push("${src} -> ${dst}")
+                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "bind", source: src, destination: dst, read_only: ro })
+                                }
+                                mi = mi + 1u64
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+
+                let ports = Vec.new<str>()
+                if c.get_view("Ports") is .Some(pv) {
+                    match pv {
+                        std.json.Value.List { items: pitems } => {
+                            let pi: u64 = 0u64
+                            while pi < pitems.len() {
+                                let pub_p = match pitems[pi].get_view("PublicPort") {
+                                    .Some(v) => v.as_u64() ?? 0u64,
+                                    .None => 0u64,
+                                }
+                                let priv_p = match pitems[pi].get_view("PrivatePort") {
+                                    .Some(v) => v.as_u64() ?? 0u64,
+                                    .None => 0u64,
+                                }
+                                let ptype = get_jstr(pitems[pi], "Type")
+                                if pub_p > 0u64 {
+                                    ports.push("${pub_p}:${priv_p}/${ptype}")
+                                } else if priv_p > 0u64 {
+                                    ports.push("${priv_p}/${ptype}")
+                                }
+                                pi = pi + 1u64
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+
+                let db_cfg = ddd.golden_record.detect_database(image, [], lbl_db, "")
+                let short_id = if cid.len() >= 12u64 {
+                    let sv: view str = cid[0..12]
+                    sv.to_owned()
+                } else {
+                    cid.clone()
+                }
+                let is_self = !self_cfg.self_container_id.is_empty() && cid == self_cfg.self_container_id
+                let mc = vols.len() + binds.len()
+
+                let dc = DiscoveredContainer {
+                    id: cid,
+                    short_id: short_id,
+                    name: cname,
+                    image: image,
+                    state: state,
+                    status: status,
+                    stack_name: stack_name.clone(),
+                    service_name: svc_name,
+                    db_type: db_cfg.db_type,
+                    mounts_count: mc,
+                    volumes: move vols,
+                    binds: move binds,
+                    mount_details: move mdetails,
+                    ports: move ports,
+                    is_self: is_self,
+                    sandbox_id: sandbox_id,
+                }
+                total = total + 1u64
+
+                if stack_name.is_empty() {
+                    standalone.push(move dc)
+                } else {
+                    let found_idx: Option<u64> = .None
+                    let si: u64 = 0u64
+                    while si < stack_names.len() {
+                        if stack_names[si] == stack_name {
+                            found_idx = .Some(si)
+                            break
+                        }
+                        si = si + 1u64
+                    }
+                    match found_idx {
+                        .Some(idx) => stack_buckets[idx].push(move dc),
+                        .None => {
+                            stack_names.push(stack_name)
+                            let bucket = Vec.new<DiscoveredContainer>()
+                            bucket.push(move dc)
+                            stack_buckets.push(move bucket)
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => ()
+    }
+
+    let stacks = Vec.new<DiscoveredStack>()
+    let si: u64 = 0u64
+    while si < stack_names.len() {
+        stacks.push(DiscoveredStack {
+            name: stack_names[si].clone(),
+            containers: stack_buckets[si].clone(),
+        })
+        si = si + 1u64
+    }
+
+    DiscoverySnapshot {
+        docker_version: self_cfg.docker_version.clone(),
+        host_os: self_cfg.host_os.clone(),
+        host_arch: self_cfg.host_arch.clone(),
+        stacks: move stacks,
+        standalone: move standalone,
+        total_containers: total,
+    }
+}
+
+// The scripts run inside the database container and take no text from DDD except positional arguments, so names and
+// passwords are never quoted into shell code. Exit code 97 means the container holds no database server: many
+// applications carry POSTGRES_PASSWORD or MYSQL_ROOT_PASSWORD only to reach a database elsewhere.
+//
+// Pass each one through `script_text`: a Windows checkout may have put carriage returns into this file.
+pub fn script_text(s: str) -> str { std.text.replace(s, "\r", "") }
+
+pub const PG_DUMP_SCRIPT: str = r#"
+if ! command -v postgres >/dev/null 2>&1; then
+  p=$(ls /usr/lib/postgresql/*/bin/postgres 2>/dev/null | tail -n 1); [ -n "$p" ] || exit 97
+  PATH="$PATH:${p%/postgres}"; export PATH
+fi
+# Bitnami's names for them
+if [ -n "$POSTGRESQL_POSTGRES_PASSWORD" ]; then
+  POSTGRES_USER=postgres; POSTGRES_PASSWORD="$POSTGRESQL_POSTGRES_PASSWORD"
+fi
+u="${POSTGRES_USER:-$POSTGRESQL_USERNAME}"
+[ -n "$u" ] || { [ -n "$POSTGRES_USER_FILE" ] && u=$(cat "$POSTGRES_USER_FILE"); }
+[ -n "$u" ] || u="${1:-postgres}"
+d="${POSTGRES_DB:-$POSTGRESQL_DATABASE}"
+[ -n "$d" ] || { [ -n "$POSTGRES_DB_FILE" ] && d=$(cat "$POSTGRES_DB_FILE"); }
+[ -n "$d" ] || { [ "$u" = "$1" ] && d="$2"; }
+if [ -z "$PGPASSWORD" ]; then
+  PGPASSWORD="${POSTGRES_PASSWORD:-$POSTGRESQL_PASSWORD}"; f="${POSTGRES_PASSWORD_FILE:-$POSTGRESQL_PASSWORD_FILE}"
+  [ -n "$PGPASSWORD" ] || { [ -n "$f" ] && PGPASSWORD=$(cat "$f"); }
+  export PGPASSWORD
+fi
+if [ "$(psql -U "$u" -d template1 -Atc 'select rolsuper from pg_roles where rolname = current_user')" = t ]; then
+  exec pg_dumpall -U "$u"
+fi
+echo 'ddd: not the whole server' >&2
+exec pg_dump -U "$u" --create "${d:-$u}"
+"#
+
+pub const MYSQL_DUMP_SCRIPT: str = r#"
+command -v mysqld >/dev/null 2>&1 || command -v mariadbd >/dev/null 2>&1 || exit 97
+dump=mysqldump; command -v mariadb-dump >/dev/null 2>&1 && dump=mariadb-dump
+from() { [ -n "$1" ] && printf %s "$1" || { [ -n "$2" ] && cat "$2"; }; }
+root=$(from "${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" "${MYSQL_ROOT_PASSWORD_FILE:-$MARIADB_ROOT_PASSWORD_FILE}")
+client=mysql; command -v mariadb >/dev/null 2>&1 && client=mariadb
+can() { MYSQL_PWD="$2" "$client" -u "$1" -e 'select 1' >/dev/null 2>&1; }
+# Some images, such as LinuxServer's, let root in from inside the container without the password, and only without.
+open=; if can root "$root"; then open=1; elif can root ""; then root=; open=1; fi
+if [ -n "$open$root" ] || [ -n "$MYSQL_ALLOW_EMPTY_PASSWORD$MARIADB_ALLOW_EMPTY_ROOT_PASSWORD" ]; then
+  MYSQL_PWD="$root"; export MYSQL_PWD
+  exec "$dump" -u root --single-transaction --quick --routines --events --triggers --flush-privileges --all-databases
+fi
+user=$(from "${MYSQL_USER:-$MARIADB_USER}" "${MYSQL_USER_FILE:-$MARIADB_USER_FILE}")
+MYSQL_PWD=$(from "${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" "${MYSQL_PASSWORD_FILE:-$MARIADB_PASSWORD_FILE}"); export MYSQL_PWD
+echo 'ddd: not the whole server' >&2
+exec "$dump" -u "${user:-root}" --single-transaction --quick --triggers --no-tablespaces --databases "$(from "${MYSQL_DATABASE:-$MARIADB_DATABASE}" "${MYSQL_DATABASE_FILE:-$MARIADB_DATABASE_FILE}")"
+"#
+
+// Exit code 98: a server is here, but a dump of it could not be loaded again as it was.
+const MONGO_DUMP_SCRIPT: str = r#"
+command -v mongod >/dev/null 2>&1 || exit 97
+command -v mongodump >/dev/null 2>&1 || exit 98
+for p in /proc/[0-9]*/cmdline; do
+  tr '\0' ' ' < "$p" 2>/dev/null | grep -qE '(^|/)mongod .*--(replSet|configsvr|shardsvr)' && exit 98
+done
+grep -qsE '^ *(replSetName|clusterRole):' /etc/mongod.conf /etc/mongo/*.conf && exit 98
+from() { [ -n "$1" ] && printf %s "$1" || { [ -n "$2" ] && cat "$2"; }; }
+user=$(from "$MONGO_INITDB_ROOT_USERNAME" "$MONGO_INITDB_ROOT_USERNAME_FILE")
+[ -n "$user" ] || exec mongodump --quiet --archive
+from "$MONGO_INITDB_ROOT_PASSWORD" "$MONGO_INITDB_ROOT_PASSWORD_FILE" | mongodump --quiet --archive -u "$user" --authenticationDatabase admin
+"#
+
+// Has Redis write its memory to its file first, if it keeps one. The password argument is only for `--requirepass`.
+pub const REDIS_SAVE_SCRIPT: str = r#"
+cli=; for b in valkey-cli keydb-cli redis-cli; do command -v $b >/dev/null 2>&1 && { cli=$b; break; }; done
+[ -n "$cli" ] || exit 1
+pw="${1:-${REDIS_PASSWORD:-$VALKEY_PASSWORD}}"; file="${REDIS_PASSWORD_FILE:-$VALKEY_PASSWORD_FILE}"
+[ -n "$pw" ] || { [ -n "$file" ] && pw=$(cat "$file"); }
+[ -n "$pw" ] && { REDISCLI_AUTH="$pw"; export REDISCLI_AUTH; }
+[ "$($cli ping 2>/dev/null)" = PONG ] || exit 1
+[ "$($cli config get save)" = save ] && exit 0
+[ "$($cli config get appendonly | tail -n 1)" = yes ] && exit 0
+n=0
+saved() { while $cli info persistence | grep -q rdb_bgsave_in_progress:1; do n=$((n+1)); [ $n -lt 600 ] || exit 1; sleep 1; done; }
+# One that runs already began before this backup. And a refusal is only a line of text: the client still ends with 0.
+saved
+$cli bgsave 2>&1 | grep -qi 'saving started' || exit 1
+saved
+$cli info persistence | grep -q rdb_last_bgsave_status:ok
+"#
+
+pub struct DumpResult {
+    file: str,  // empty: no dump was made
+    bytes: u64,
+    error: str,
+    note: str,
+    whole: bool, // every database with its users, not only the one that this login can see
+}
+
+const PART_OF_IT: str = "ddd: not the whole server";
+
+fn dump_database_to_file(
+    sock_path: str,
+    container_id: str,
+    db: ddd.golden_record.DbConfig,
+    db_dir: str,
+    cancel: str,
+) -> DumpResult needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let cmd = Vec.new<str>()
+    let filename = ddd.databases.dump_file(db.db_type)
+    if db.db_type == "postgres" {
+        cmd = ["sh", "-c", script_text(PG_DUMP_SCRIPT), "sh", db.username.clone(), db.database.clone()].to_vec()
+    } else if db.db_type == "mysql" || db.db_type == "mariadb" {
+        cmd = ["sh", "-c", script_text(MYSQL_DUMP_SCRIPT)].to_vec()
+    } else if db.db_type == "mongodb" {
+        cmd = ["sh", "-c", script_text(MONGO_DUMP_SCRIPT)].to_vec()
+    } else if db.db_type == "sqlite" && !db.db_path.is_empty() {
+        let (_, base) = ddd.golden_record.split_posix_parent_and_name(db.db_path)
+        filename = "${base}.sql"
+        cmd = ["sqlite3", "-readonly", db.db_path.clone(), ".dump"].to_vec()
+    } else {
+        return DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+    }
+
+    let out_path = "${db_dir}/${filename}"
+    let res = ddd.docker_api.exec_to_file(sock_path, container_id, cmd, out_path, cancel)
+    if res.exit_code == 0i64 && res.bytes > 0u64 {
+        return DumpResult { file: filename, bytes: res.bytes, error: "", note: "", whole: !res.stderr.contains(PART_OF_IT) }
+    }
+    let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => () }
+    if res.exit_code == 97i64 || res.exit_code == 98i64 {
+        return DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+    }
+    if db.db_type == "sqlite" {
+        // The database is a file in one of the mounts, so it is in the backup either way.
+        return DumpResult { file: "", bytes: 0u64, error: "", note: "No extra SQL dump of ${db.db_path}: sqlite3 could not run in the container", whole: false }
+    }
+    DumpResult { file: "", bytes: 0u64, error: "Database dump failed (exit ${res.exit_code}): ${res.stderr.trim()}", note: "", whole: false }
+}
+
+/// A mount of a worker container. Unlike `Binds`, Docker refuses a bind whose source does not exist instead of
+/// creating an empty folder for it.
+pub struct WorkerMount {
+    kind: str, // "volume" | "bind"
+    source: str,
+    target: str,
+}
+
+pub fn push_worker_container(
+    mut b: std.bytes.Bytes,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    action: str,
+    job_path: str,
+    target: str,
+    binds: Vec<str>,
+    read_only_mounts: Vec<WorkerMount>,
+    job_id: str,
+    load: str,
+    keys: str, // from `ddd.crypt.worker_env`
+) {
+    b.push_str("{\"Image\":")
+    push_jstr(mut b, self_cfg.worker_image)
+    // The image asks whether the server answers, and a worker is none.
+    b.push_str(",\"Healthcheck\":{\"Test\":[\"NONE\"]},\"Cmd\":[\"worker\",")
+    push_jstr(mut b, action)
+    b.push_str(",")
+    push_jstr(mut b, job_path)
+    b.push_str("],\"Env\":[")
+    push_jstr(mut b, "DDD_UMASK=${self_cfg.umask}")
+    if self_cfg.worker_threads > 0u64 {
+        b.push_str(",")
+        push_jstr(mut b, "DDD_THREADS=${self_cfg.worker_threads}")
+    }
+    if !keys.is_empty() {
+        b.push_str(",")
+        push_jstr(mut b, keys)
+    }
+    b.push_str("],\"Labels\":{\"ddd.worker\":\"true\",\"ddd.target\":")
+    push_jstr(mut b, target)
+    b.push_str(",\"ddd.job\":")
+    push_jstr(mut b, job_id)
+    b.push_str(",\"${ddd.docker_api.OWNER_LABEL}\":")
+    push_jstr(mut b, self_cfg.self_container_id)
+    // A worker only reads and writes its mounts.
+    b.push_str("},\"HostConfig\":{\"NetworkMode\":\"none\",\"SecurityOpt\":[\"no-new-privileges\"],\"Memory\":")
+    b.push_u64(self_cfg.worker_mem_limit_bytes)
+    b.push_str(worker_limits_json(load))
+    b.push_str(",\"Binds\":[")
+    for i in 0u64..binds.len() {
+        if i > 0u64 { b.push_str(",") }
+        push_jstr(mut b, binds[i])
+    }
+    b.push_str("],\"Mounts\":[")
+    for i in 0u64..read_only_mounts.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"ReadOnly\":true,\"Type\":")
+        push_jstr(mut b, read_only_mounts[i].kind)
+        b.push_str(",\"Source\":")
+        push_jstr(mut b, read_only_mounts[i].source)
+        b.push_str(",\"Target\":")
+        push_jstr(mut b, read_only_mounts[i].target)
+        b.push_str("}")
+    }
+    b.push_str("]}}")
+}
+
+pub fn write_file(path: str, content: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Folder name of each mount inside the archive, in the order given. "/a/b" and "/a_b" read the same once cleaned up,
+/// so later ones get a number. Backup and restore both derive the names from the full list in the Golden Record.
+pub fn mount_safe_names(mounts: Vec<ddd.golden_record.MountInfo>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for m in mounts {
+        let base = ddd.golden_record.sanitize_path_name(m.destination)
+        let name = base.clone()
+        let n: u64 = 2u64
+        while out.contains(name) {
+            name = "${base}_${n}"
+            n = n + 1u64
+        }
+        out.push(name)
+    }
+    out
+}
+
+pub fn is_docker_socket(m: ddd.golden_record.MountInfo) -> bool {
+    m.source.ends_with("/docker.sock") || m.destination.ends_with("/docker.sock")
+}
+
+/// While a container is paused or stopped for a backup, this file says so. It keeps two backups from undoing each
+/// other's pause, and lets the next start of DDD resume the container if this one is killed.
+fn quiesce_marker(backup_dir: str, container_id: str) -> str {
+    "${backup_dir}/.ddd/resume/${container_id}"
+}
+
+/// Returns an error text, empty when the container is now quiet.
+fn quiesce_container(sock_path: str, backup_dir: str, container_id: str, how: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let marker = quiesce_marker(backup_dir, container_id)
+    let _ = try { std.sys.Fs.make_dir_all("${backup_dir}/.ddd/resume")? } catch { _ => () }
+    let marked = try {
+        let fd = std.sys.Fs.open(marker, std.sys.OpenHow.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(how).view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        ""
+    } catch {
+        e => if e.kind is std.sys.IoKind.Exists { "another backup is holding it" } else { "the backup folder is not writable" }
+    }
+    if !marked.is_empty() { return marked }
+    let err = if how == "pause" {
+        ddd.docker_api.pause_container(sock_path, container_id)
+    } else {
+        ddd.docker_api.stop_container(sock_path, container_id, 30u64)
+    }
+    if !err.is_empty() {
+        let _ = release_container(sock_path, backup_dir, container_id, how)
+    }
+    err
+}
+
+fn release_container(sock_path: str, backup_dir: str, container_id: str, how: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let err = ddd.docker_api.resume_container(sock_path, container_id, how)
+    if err.is_empty() {
+        let _ = try { std.sys.Fs.remove(quiesce_marker(backup_dir, container_id))? } catch { _ => () }
+    }
+    err
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The worker looks for SQLite files. If it finds some, it asks for the container to be paused, copies them aside, and
+/// says when it is done; the long rest of the backup then runs beside the working container. Returns an error text only
+/// when the container could not be resumed.
+fn freeze_on_request(sock_path: str, backup_dir: str, container_id: str, worker_id: str, dir: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let frozen = false
+    let asked = false
+    let turn: u64 = 0u64
+    while true {
+        if is_there("${dir}/done") { break }
+        if !asked && is_there("${dir}/ask") {
+            asked = true
+            let err = quiesce_container(sock_path, backup_dir, container_id, "pause")
+            frozen = err.is_empty()
+            let _ = write_file("${dir}/go", if frozen { "ok" } else { "no ${err}" })
+        }
+        turn = turn + 1u64
+        if turn % 20u64 == 0u64 {
+            // A worker that is gone will never say that it is done.
+            let v = try { ddd.docker_api.get_json(sock_path, "/containers/${worker_id}/json")? } catch { _ => break }
+            let alive = match v.get_view("State") { .Some(st) => get_jstr(st, "Status") == "running", .None => false }
+            if !alive { break }
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    if frozen { release_container(sock_path, backup_dir, container_id, "pause") } else { "" }
+}
+
+/// Take a name for a new archive, unless it is in use or somebody is writing to it. The claim is the `.tmp` file that
+/// the archive is written to, so it ends when that is renamed. Otherwise `drop_claim` ends it.
+pub fn claim_name(path: str) -> bool needs { std.sys.Fs } {
+    let made = try { std.sys.Fs.close_quiet(std.sys.Fs.open("${path}.tmp", std.sys.OpenHow.CreateNew)?); true } catch { _ => false }
+    if !made { return false }
+    // Whoever had the claim before may have finished just now.
+    if !is_there(path) { return true }
+    drop_claim(path)
+    false
+}
+
+pub fn drop_claim(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove("${path}.tmp")? } catch { _ => () }
+}
+
+/// Give a finished file its name, but never replace an archive. Returns whether it has it now.
+pub fn install_new(from: str, path: str) -> bool needs { std.sys.Fs } {
+    if !claim_name(path) { return false }
+    let done = try { std.sys.Fs.rename(from, path)?; true } catch { _ => false }
+    drop_claim(path)
+    done
+}
+
+/// The time in an archive's name, which is claimed with it. A second backup within the same second must neither replace
+/// the first nor write to the same file.
+pub fn free_second(dir: str, before: str, epoch: u64, after: str) -> u64 needs { std.sys.Fs } {
+    let t = epoch
+    let refused: u64 = 0u64
+    while true {
+        let path = "${dir}/${before}${t}${after}"
+        if claim_name(path) { break }
+        if is_there(path) || is_there("${path}.tmp") {
+            t = t + 1u64
+            continue
+        }
+        // Nobody has it, so the folder cannot be written to. Whoever writes the archive will say so.
+        refused = refused + 1u64
+        if refused >= 3u64 { break }
+    }
+    t
+}
+
+/// Resume whatever an interrupted backup left paused or stopped. Call once at start, before any backup.
+pub fn resume_interrupted(sock_path: str, backup_dir: str) -> Vec<str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let done = Vec.new<str>()
+    let entries = try { std.sys.Fs.list("${backup_dir}/.ddd/resume")? } catch { _ => return done }
+    for e in entries {
+        let how = try { std.sys.Fs.read_text(quiesce_marker(backup_dir, e.name))? } catch { _ => continue }
+        let err = release_container(sock_path, backup_dir, e.name, if how == "pause" { "pause" } else { "stop" })
+        done.push(if err.is_empty() { "Resumed ${e.name}" } else { "Could not resume ${e.name}: ${err}" })
+    }
+    done
+}
+
+fn backup_failed(name: str, scope: str, warnings: Vec<str>, t0: u64, msg: str) -> ContainerBackupResult {
+    ContainerBackupResult {
+        ok: false,
+        container_name: name.clone(),
+        backup_scope: scope.clone(),
+        error: msg.clone(),
+        total_wall_ms: (std.perf.now_ns() - t0) / 1000000u64,
+        warnings: warnings.clone(),
+    }
+}
+
+/// Read a finished archive back and compare it with what the worker says it wrote. Returns an error text.
+fn verify_new_archive(
+    path: str,
+    wo: ddd.worker.BackupWorkerOutput,
+    expected_roots: Vec<str>,
+    dump_file: str,
+    with_image: bool,
+) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let scan = ddd.tar_gzip.scan_or_extract_archive(path, [], false, false)
+    if !scan.ok { return scan.error }
+    if scan.archive_sha256 != wo.archive_sha256 { return "the file on disk differs from what was written" }
+    if scan.files_verified + wo.base_files != wo.checksums_count || scan.base_files != wo.base_files { return "${wo.checksums_count - wo.base_files} files were written, ${scan.files_verified} read back" }
+    for r in expected_roots {
+        if !scan.dir_mounts.contains(r) && !scan.file_mounts.contains(r) { return "${r} is not in the archive" }
+    }
+    if !dump_file.is_empty() && !scan.db_dumps.contains("db_dumps/${dump_file}") { return "the database dump is not in the archive" }
+    if with_image && !scan.has_image { return "the image is not in the archive" }
+    ""
+}
+
+/// What someone has to enter again after a restore, said while the original is still there to look it up.
+pub fn missing_note(record: str) -> str {
+    let gr = try { std.json.Value.parse(record)? } catch { _ => return "" }
+    let gone = ddd.golden_record.redacted_env_names(gr)
+    if gone.is_empty() { "" } else { "This backup is without secrets. After a restore you have to set these again, so keep them somewhere: ${std.text.join(gone, ", ")}" }
+}
+
+/// Secrets that were taken out of the environment and are still in the record because the command, a label or a health
+/// check repeats them.
+pub fn leaked_secret_names(env: Vec<str>, record: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in env {
+        let pair = try { item.split_once("=")? } catch { _ => continue }
+        if pair.after.len() < 6u64 || !ddd.golden_record.is_secret_env(pair.before, pair.after) { continue }
+        let b = std.bytes.Bytes.new()
+        push_jstr(mut b, pair.after)
+        let quoted = try { b.to_str()? } catch { _ => continue }
+        if record.contains(quoted[1u64..(quoted.len() - 1u64)]) { out.push(pair.before) }
+    }
+    out
+}
+
+pub fn build_backup_mount_entry(self_cfg: ddd.docker_api.SelfMountConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    if !self_cfg.backup_mount_source.is_empty() {
+        b.push_str(self_cfg.backup_mount_source)
+        b.push_str(":")
+        b.push_str(if self_cfg.backup_mount_target.is_empty() { self_cfg.backup_dir.clone() } else { self_cfg.backup_mount_target.clone() })
+        b.push_str(":rw")
+    } else {
+        b.push_str("${self_cfg.backup_dir}:${self_cfg.backup_dir}:rw")
+    }
+    try { b.to_str()? } catch { _ => "/backups:/backups:rw" }
+}
+
+/// Back up a single container via self-spawned `/ddd worker backup` sister container.
+pub fn backup_container(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    output_dir: str,
+    container_ref: str,
+    compression_level: u8,
+    quiesce_mode: str,
+) -> ContainerBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    backup_container_with_options(
+        sock_path,
+        self_cfg,
+        output_dir,
+        container_ref,
+        BackupOptions.full(compression_level, quiesce_mode),
+    )
+}
+
+pub fn backup_container_with_options(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    output_dir: str,
+    container_ref: str,
+    asked: BackupOptions,
+) -> ContainerBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    let unmounted = ddd.mount_guard.problem(self_cfg)
+    if unmounted.is_empty() { unmounted = ddd.crypt.Keys.problem() }
+    if !unmounted.is_empty() { return backup_failed(container_ref, asked.scope, [], std.perf.now_ns(), unmounted) }
+    let work = ddd.restore.begin_work(self_cfg.backup_dir)
+    defer ddd.restore.end_turn(work)
+    // A member of a stack leaves its index with the others.
+    let index_dir = if asked.claim_dir.is_empty() { "${self_cfg.backup_dir}/.staging_index_${std.perf.now_ns()}" } else { "${asked.claim_dir}/index" }
+    let owed = ddd.hooks.Owed {}
+    let after_error = ""
+    let r = make_backup(sock_path, self_cfg, output_dir, container_ref, asked, index_dir, mut owed, mut after_error)
+    // Whatever made the backup end early, the container gets its second command.
+    if !owed.container_id.is_empty() { after_error = ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed) }
+    if !after_error.is_empty() {
+        r.after_error = after_error.clone()
+        if r.ok { r.warnings.push(after_error) } else { r.error = "${r.error}. ${after_error}" }
+    }
+    if !asked.claim_dir.is_empty() { return r }
+    if !r.archive_name.is_empty() && r.base.is_empty() && is_there("${index_dir}/${r.container_name}.json") { ddd.changes.adopt_index(self_cfg.backup_dir, index_dir, r.archive_name) }
+    let _ = try { std.sys.Fs.remove_tree(index_dir)? } catch { std.sys.IoError { .. } => () }
+    if !r.base.is_empty() && !is_there("${self_cfg.backup_dir}/${r.base}") {
+        let _ = try { std.sys.Fs.remove(r.archive_path)? } catch { std.sys.IoError { .. } => () }
+        return backup_failed(r.container_name, r.backup_scope, r.warnings, std.perf.now_ns() - r.total_wall_ms * 1000000u64, BASE_GONE)
+    }
+    r
+}
+
+const BASE_GONE: str = "The full backup was deleted while this one was made, so this one was of no use and was deleted too";
+
+fn make_backup(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    output_dir: str,
+    container_ref: str,
+    asked: BackupOptions,
+    index_dir: str,
+    mut owed: ddd.hooks.Owed,
+    mut after_error: str,
+) -> ContainerBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    let t_total_0 = std.perf.now_ns()
+    let opts = asked.clone()
+    let epoch = ddd.posix.now_epoch_secs()
+    let ts_iso = ddd.posix.now_iso_utc()
+    let eff_scope = if opts.scope.is_empty() { "full" } else { opts.scope.clone() }
+    let eff_secrets = if eff_scope == "data_only" { false } else { opts.include_secrets }
+
+    if is_cancelled(self_cfg.backup_dir, opts.job_id) { return backup_failed(container_ref, eff_scope, [], t_total_0, CANCELLED) }
+    let bad = options_error(opts.quiesce_mode, opts.include_image)
+    if bad.is_empty() { bad = ddd.patterns.error_in(opts.leave_out) }
+    if !bad.is_empty() { return backup_failed(container_ref, eff_scope, [], t_total_0, bad) }
+    let whole = eff_scope == "full"
+    let changes = opts.style == "changes"
+    if !["", "full", "changes"].to_vec().contains(opts.style) { return backup_failed(container_ref, eff_scope, [], t_total_0, "Invalid style '${opts.style}': use full or changes") }
+    if changes && !whole { return backup_failed(container_ref, eff_scope, [], t_total_0, "Only a backup with the scope full can be limited to what changed") }
+    let ext = try {
+        ddd.golden_record.extract_golden_record_with_options(sock_path, container_ref, ts_iso, eff_secrets)?
+    } catch {
+        _ => {
+            return ContainerBackupResult {
+                ok: false,
+                container_name: container_ref.clone(),
+                backup_scope: eff_scope,
+                error: "There is no container named '${container_ref}', or Docker did not answer",
+                total_wall_ms: (std.perf.now_ns() - t_total_0) / 1000000u64,
+            }
+        }
+    }
+
+    let own = ddd.state.load_container_settings(self_cfg.backup_dir)
+    opts = with_own_settings(asked, own, ext.name, ext.stack_name)
+    // The files of a database server only work together, and some of its logs are data.
+    let leave_out = ddd.patterns.of_container(opts.leave_out, ext.name)
+    let is_db = !ext.db.db_type.is_empty() && ext.db.db_type != "sqlite"
+    let db_place: Option<(u64, str)> = if is_db && ddd.databases.has_dump_tool(ext.db.db_type) { ddd.databases.data_place(ext.db.db_type, ext.env, ext.mounts) } else { .None }
+    if eff_scope == "full" {
+        // A backup that leaves something out is not a full one.
+        for i in 0u64..ext.mounts.len() { if is_left_out(opts, ext.name, ext.mounts[i].destination, holds_db(is_db, db_place, i)) { eff_scope = "custom" } }
+    }
+
+    let warnings = Vec.new<str>()
+    let base = ddd.changes.Base { archive: opts.base.clone(), dir: opts.base_dir.clone(), why: "" }
+    if changes && opts.claim_dir.is_empty() {
+        base = ddd.changes.find_base(self_cfg.backup_dir, "container", ext.name)
+        if base.archive.is_empty() { warnings.push(base.why.clone()) }
+    }
+    let base_note: Option<ddd.changes.BaseNote> = if changes && !base.archive.is_empty() { ddd.changes.read_note(base.dir, ext.name) } else { .None }
+    let small = base_note is .Some(_)
+
+    let staging_rel = ".staging_${ext.name}_${epoch}_${std.perf.now_ns() % 1000000u64}"
+    let staging_dir = "${self_cfg.backup_dir}/${staging_rel}"
+    let db_dir = "${staging_dir}/db_dumps"
+    let _ = try { std.sys.Fs.make_dir_all(output_dir)? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all(db_dir)? } catch { _ => () }
+
+    let gr_path = "${staging_dir}/golden_record.json"
+    let wrote_gr = try {
+        let fd = std.sys.Fs.open(gr_path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(ext.golden_record_json).view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote_gr {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return ContainerBackupResult { ok: false, container_name: ext.name, backup_scope: eff_scope, error: ddd.posix.folder_problem(self_cfg.backup_dir) }
+    }
+
+    let running = ext.state_status == "running"
+
+    // The user's own command. A container that is not running needs none, and one whose settings alone are saved neither.
+    for s in own {
+        if s.target != "container:${ext.name}" || (s.pre_exec.is_empty() && s.post_exec.is_empty()) || !running || eff_scope == "config_only" { continue }
+        let (o, bad) = ddd.hooks.before(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, s, cancel_mark(self_cfg.backup_dir, opts.job_id))
+        owed = o
+        if !bad.is_empty() {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+            return backup_failed(ext.name, eff_scope, warnings, t_total_0, bad)
+        }
+    }
+
+    // Consistent DB dump via docker exec while container is running (skipped in config_only or when unchecked)
+    let dump = if eff_scope != "config_only" && opts.include_db_dump && running {
+        dump_database_to_file(sock_path, ext.container_id, ext.db, db_dir, cancel_mark(self_cfg.backup_dir, opts.job_id))
+    } else {
+        DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+    }
+    // The files of a database change all the time. In a small backup a complete dump stands for them.
+    let dumped: Option<(u64, str)> = if small && dump.whole && ddd.databases.has_dump_tool(ext.db.db_type) { ddd.databases.data_place(ext.db.db_type, ext.env, ext.mounts) } else { .None }
+    if !eff_secrets {
+        // Only of a backup that is meant to bring the container back
+        let note = if eff_scope == "data_only" { "" } else { missing_note(ext.golden_record_json) }
+        if !note.is_empty() { warnings.push(note) }
+        for name in leaked_secret_names(ext.env, ext.golden_record_json) {
+            warnings.push("The backup is without secrets, but the value of ${name} also appears elsewhere in the container's settings, such as its command, health check or labels, and is still in there")
+        }
+    }
+    if !dump.error.is_empty() { warnings.push(dump.error.clone()) }
+    if !dump.note.is_empty() { warnings.push(dump.note.clone()) }
+
+    // The image itself, when nobody else has it
+    let image_mode = if !opts.include_image.is_empty() && opts.include_image != "auto" { opts.include_image.clone() } else if eff_scope == "data_only" || eff_scope == "config_only" { "" } else { "auto" }
+    let in_base = if small && !image_mode.is_empty() && image_mode != "never" { ddd.changes.who_has_image(base.dir, ext.image_fingerprint) } else { "" }
+    let image = if !in_base.is_empty() || image_mode.is_empty() || ext.container_id == self_cfg.self_container_id {
+        ddd.images.Kept { dir: "", fingerprint: "", warning: "", failed: false }
+    } else {
+        ddd.images.keep(sock_path, self_cfg.backup_dir, ext.image, ext.image_id, ext.image_fingerprint, ddd.images.own_digest(ext.image, [ext.image_digest.clone()].to_vec()), image_mode, opts.claim_dir, staging_dir, cancel_mark(self_cfg.backup_dir, opts.job_id))
+    }
+    if !image.warning.is_empty() { warnings.push(image.warning.clone()) }
+
+    let worker_mounts = Vec.new<WorkerMount>()
+    let job_mounts = Vec.new<ddd.worker.MountSpec>()
+    let expected_roots = Vec.new<str>()
+    let safe_names = mount_safe_names(ext.mounts)
+    for i in 0u64..ext.mounts.len() {
+        let m = ext.mounts[i]
+        if !should_include_mount(m, opts) || is_docker_socket(m) {
+            continue
+        }
+        let is_volume = m.mount_type == "volume"
+        let source = if is_volume { m.source.clone() } else { ddd.golden_record.convert_windows_path_to_docker_desktop(m.source) }
+        if !source.is_empty() && source == self_cfg.backup_mount_source {
+            warnings.push("${m.destination} is the DDD backup folder itself and is not backed up")
+            continue
+        }
+        if is_left_out(opts, ext.name, m.destination, holds_db(is_db, db_place, i)) { continue }
+        let skip = Vec.new<str>()
+        if !is_volume {
+            let reason = ddd.posix.machine_path_reason(source, self_cfg.docker_root)
+            if !reason.is_empty() {
+                warnings.push("${m.destination} (${m.source} on the host) is not backed up, because ${reason}. A restore uses the one it finds")
+                continue
+            }
+            let own = if self_cfg.backup_mount_type == "bind" { ddd.golden_record.convert_windows_path_to_docker_desktop(self_cfg.backup_mount_source) } else { "" }
+            for (dir, what) in [(own, "DDD's own backups"), (self_cfg.docker_root.clone(), "Docker's own data")] {
+                if dir.is_empty() || !dir.starts_with("${source}/") { continue }
+                let below: view str = dir[(source.len() + 1u64)..dir.len()]
+                skip.push(below.to_owned())
+                warnings.push("${dir} is inside ${m.destination} and was left out: it holds ${what}")
+            }
+            // A folder of its own that nobody wants in the backup does not come in through the one above it.
+            for k in 0u64..ext.mounts.len() {
+                let other = ext.mounts[k]
+                let at = ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(other.source))
+                let above = ddd.posix.plain_path(source)
+                if k == i || other.mount_type != "bind" || at == above || !ddd.posix.is_within(at, above) { continue }
+                if should_include_mount(other, opts) && !is_left_out(opts, ext.name, other.destination, holds_db(is_db, db_place, k)) { continue }
+                let below: view str = at[(above.len() + 1u64)..at.len()]
+                skip.push(below.to_owned())
+            }
+        }
+        let target = "/src/mount_${i}"
+        let root = if is_volume { "data/volumes/${safe_names[i]}" } else { "data/binds/${safe_names[i]}" }
+        worker_mounts.push(WorkerMount { kind: m.mount_type.clone(), source: source, target: target.clone() })
+        job_mounts.push(ddd.worker.MountSpec {
+            source_dir: target,
+            arc_prefix: root.clone(),
+            kind: m.mount_type.clone(),
+            volume_name: if is_volume { m.source.clone() } else { "" },
+            host_path: if is_volume { "" } else { m.source.clone() },
+            container_path: m.destination.clone(),
+            safe_name: safe_names[i].clone(),
+            skip: move skip,
+            leave_out: if is_db && db_place is .None { [] } else { leave_out.clone() },
+            untouched: match db_place { .Some(p) => ddd.databases.place_from(ext.mounts, p, i), .None => "" },
+            dumped: match dumped { .Some(p) => ddd.databases.place_from(ext.mounts, p, i), .None => "" },
+            dumped_keep: if dumped is .Some(_) { ddd.databases.settings_files(ext.db.db_type) } else { [] },
+        })
+        expected_roots.push(root)
+    }
+
+    let has_data = !job_mounts.is_empty()
+    if !image.dir.is_empty() {
+        job_mounts.push(ddd.worker.MountSpec { source_dir: image.dir.clone(), arc_prefix: "image", kind: "image" })
+    }
+    if !dump.file.is_empty() {
+        job_mounts.push(ddd.worker.MountSpec {
+            source_dir: db_dir.clone(),
+            arc_prefix: "db_dumps",
+            kind: "db_dumps",
+        })
+    }
+
+    let host_files = Vec.new<ddd.worker.HostFileCopySpec>()
+    let compose_dir = ""
+    if opts.include_config && eff_scope != "data_only" && !ext.compose_config_file.is_empty() {
+        let (parent_dir, compose_names, elsewhere) = ddd.golden_record.compose_project(ext.compose_config_file)
+        let compose_name = if compose_names.is_empty() { "" } else { compose_names[0u64].clone() }
+        for f in elsewhere { warnings.push("The compose file ${f} is in another folder than ${parent_dir} and is not in the backup") }
+        // This path comes from a label, which the image can set as well. Without these limits it could name any file.
+        let is_yaml = ddd.golden_record.is_compose_name(compose_name)
+        if is_yaml && !ddd.posix.is_sensitive_host_path("${parent_dir}/${compose_name}") && !ddd.posix.is_sensitive_host_path(parent_dir) {
+            compose_dir = parent_dir
+            host_files.push(ddd.worker.HostFileCopySpec {
+                source_path: "/src/compose_dir/${compose_name}",
+                arc_name: "original_docker-compose.yml",
+                role: "compose",
+            })
+            for k in 1u64..compose_names.len() {
+                if !ddd.golden_record.is_compose_name(compose_names[k]) { continue }
+                host_files.push(ddd.worker.HostFileCopySpec {
+                    source_path: "/src/compose_dir/${compose_names[k]}",
+                    arc_name: ddd.golden_record.compose_file_in_archive(k, compose_names[k]),
+                    role: "compose_extra",
+                })
+            }
+            if eff_secrets {
+                host_files.push(ddd.worker.HostFileCopySpec {
+                    source_path: "/src/compose_dir/.env",
+                    arc_name: "original_.env",
+                    role: "env",
+                })
+            }
+        }
+    }
+
+    // How to get a sound copy of the files. A database without a dump is stopped while its files are copied. Redis is
+    // only paused: stopping one that keeps everything in memory would empty it. Everything else keeps running, and only
+    // freezes for the moment its SQLite files are copied.
+    let is_self = ext.container_id == self_cfg.self_container_id
+    let decide = opts.quiesce_mode.is_empty() || opts.quiesce_mode == "auto"
+    let unsafe_db = !ext.db.db_type.is_empty() && ext.db.db_type != "sqlite" && dump.file.is_empty()
+    let quiesce = if eff_scope == "config_only" || !running || !has_data || opts.quiesce_mode == "live" {
+        ""
+    } else if is_self {
+        if !decide { warnings.push("DDD cannot pause itself; its own files were copied while it ran") }
+        ""
+    } else if !decide {
+        opts.quiesce_mode.clone()
+    } else if !unsafe_db {
+        ""
+    } else if ext.db.db_type == "redis" || ext.auto_remove {
+        "pause"
+    } else {
+        "stop"
+    }
+    let db_name = "${ddd.databases.title(ext.db.db_type)} ${ext.db.version}".trim()
+    let db_method = ""
+    if !ext.db.db_type.is_empty() {
+        db_method = if !dump.file.is_empty() {
+            if dumped is .Some(_) { "${db_name}: dump" } else { "${db_name}: dump and files" }
+        } else if !has_data {
+            "${db_name}: not copied"
+        } else {
+            "${db_name}: files, copied ${if quiesce == "stop" { "while it was stopped" } else if quiesce == "pause" { "while it was paused" } else if !running { "while it was not running" } else { "while it ran" }}"
+        }
+        if unsafe_db && has_data && running && quiesce.is_empty() {
+            warnings.push("The files of ${db_name} were copied while it ran and may be damaged. Let DDD decide what happens during the backup, or choose Pause or Stop")
+        }
+    }
+    if ext.db.db_type == "redis" && running && has_data && !is_cancelled(self_cfg.backup_dir, opts.job_id) {
+        let pw = ""
+        for i in 1u64..ext.cmd.len() { if ext.cmd[i - 1u64] == "--requirepass" { pw = ext.cmd[i].clone() } }
+        let res = try { ddd.docker_api.exec_run_as(sock_path, ext.container_id, ["sh", "-c", script_text(REDIS_SAVE_SCRIPT), "sh", pw].to_vec(), "", 900000i32)?.exit_code } catch { _ => -1i64 }
+        if res != 0i64 { warnings.push("Redis could not be asked to save first, so the backup has what it last saved by itself") }
+    }
+    let freeze = if !quiesce.is_empty() || !running || !has_data || eff_scope == "config_only" { "" } else if decide && !is_self { "ask" } else { "report" }
+
+    let seal = ddd.crypt.Keys.seal()
+    if seal.header.is_empty() && ddd.crypt.Keys.is_on() {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, "The backup could not be encrypted, so none was made: no random numbers are available")
+    }
+    let end = if seal.header.is_empty() { ".tar.gz" } else { ".tar.gz.age" }
+    let ending = if small && opts.claim_dir.is_empty() { "~${ddd.changes.time_in_name(base.archive)}${end}" } else { end.clone() }
+    let archive_name = "${ext.name}_${free_second(output_dir, "${ext.name}_", epoch, ending)}${ending}"
+    let archive_path = "${output_dir}/${archive_name}"
+    let claimed = archive_path.clone()
+    defer drop_claim(claimed)
+    let job_spec = ddd.worker.BackupJobSpec {
+        container_name: ext.name.clone(),
+        output_path: archive_path.clone(),
+        golden_record_path: gr_path.clone(),
+        backup_timestamp: ts_iso,
+        stack_name: ext.stack_name.clone(),
+        service_name: if ext.compose_service.is_empty() { ext.name.clone() } else { ext.compose_service.clone() },
+        consistency: if quiesce == "pause" { "paused" } else if quiesce == "stop" || !running { "stopped" } else { "live" },
+        backup_scope: eff_scope.clone(),
+        ddd_version: ddd.version.VERSION.clone(),
+        compression_level: opts.compression_level,
+        freeze: freeze.clone(),
+        freeze_dir: "${staging_dir}/freeze",
+        index_path: if whole && !small { "${index_dir}/${ext.name}.idx" } else { "" },
+        base_archive: if small { base.archive.clone() } else { "" },
+        base_member: if small && !opts.claim_dir.is_empty() { ext.name.clone() } else { "" },
+        base_sha256: match base_note { .Some(n) => n.sha256.clone(), .None => "" },
+        base_image: in_base,
+        base_index: if small { "${base.dir}/${ext.name}.idx" } else { "" },
+        base_started_ns: match base_note { .Some(n) => n.started_ns, .None => 0i64 },
+        seal_header: seal.header.clone(),
+        mounts: move job_mounts,
+        host_files: move host_files,
+    }
+
+    if whole && !small { let _ = try { std.sys.Fs.make_dir_all(index_dir)? } catch { std.sys.IoError { .. } => () } }
+    let job_path = "${staging_dir}/job.json"
+    if !write_file(job_path, std.json.encode(job_spec)) {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, ddd.posix.folder_problem(self_cfg.backup_dir))
+    }
+
+    // Spawn sister worker from OUR OWN IMAGE using multi-call `/ddd worker backup <job.json>`.
+    // It is created before the target is paused, to keep the pause short.
+    let safe_w_slug = ddd.golden_record.sanitize_docker_name(ext.name)
+    let worker_name = "ddd-worker-bk-${safe_w_slug}-${epoch}-${std.perf.now_ns() % 100000u64}"
+    let binds = [build_backup_mount_entry(self_cfg)].to_vec()
+    if !compose_dir.is_empty() {
+        worker_mounts.push(WorkerMount { kind: "bind", source: compose_dir.clone(), target: "/src/compose_dir" })
+    }
+    // Whoever waits for a stopped container wants it back soon.
+    let load = if quiesce.is_empty() { load_of(opts, self_cfg.backup_dir) } else { "fast" }
+    let cbody = std.bytes.Bytes.with_capacity(2048u64)
+    let worker_keys = ddd.crypt.worker_env([seal.header.clone()].to_vec())
+    push_worker_container(mut cbody, self_cfg, "backup", job_path, ext.name, binds, worker_mounts, opts.job_id, load, worker_keys)
+    let (worker_id, spawn_err) = ddd.docker_api.create_container_checked(sock_path, worker_name, try { cbody.to_str()? } catch { _ => "{}" })
+    if worker_id.is_empty() && !compose_dir.is_empty() && spawn_err.contains("bind source path does not exist") {
+        // Tools such as Portainer keep compose files where the Docker host cannot see them.
+        worker_mounts.truncate(worker_mounts.len() - 1u64)
+        cbody.clear()
+        push_worker_container(mut cbody, self_cfg, "backup", job_path, ext.name, binds, worker_mounts, opts.job_id, load, worker_keys)
+        let (id2, err2) = ddd.docker_api.create_container_checked(sock_path, worker_name, try { cbody.to_str()? } catch { _ => "{}" })
+        worker_id = id2
+        spawn_err = err2
+    }
+    if worker_id.is_empty() {
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, "Failed to create the backup worker: ${spawn_err}")
+    }
+
+    if is_cancelled(self_cfg.backup_dir, opts.job_id) { quiesce = "" }
+    let quiet_err = if quiesce.is_empty() { "" } else { quiesce_container(sock_path, self_cfg.backup_dir, ext.container_id, quiesce) }
+    if !quiet_err.is_empty() {
+        let _ = try { ddd.docker_api.remove_container(sock_path, worker_id)? } catch { _ => () }
+        let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, "Could not ${quiesce} '${ext.name}' for the backup: ${quiet_err}")
+    }
+
+    let (started, start_err) = if is_cancelled(self_cfg.backup_dir, opts.job_id) { (false, CANCELLED) } else { ddd.docker_api.start_container_checked(sock_path, worker_id) }
+    if started && freeze == "ask" {
+        let err = freeze_on_request(sock_path, self_cfg.backup_dir, ext.container_id, worker_id, "${staging_dir}/freeze")
+        if !err.is_empty() { warnings.push("'${ext.name}' could not be resumed after the backup, please start it: ${err}") }
+    }
+    let exit_code = if started {
+        try { ddd.docker_api.wait_container(sock_path, worker_id)? } catch { _ => -1i64 }
+    } else {
+        -1i64
+    }
+
+    // Resume container immediately after worker finishes
+    if !quiesce.is_empty() {
+        let err = release_container(sock_path, self_cfg.backup_dir, ext.container_id, quiesce)
+        if !err.is_empty() { warnings.push("'${ext.name}' could not be resumed after the backup, please start it: ${err}") }
+    }
+    // Everything is copied. The rest, such as reading the archive again, does not concern the container.
+    after_error = ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed)
+
+    let (w_out, w_err) = if started {
+        try { ddd.docker_api.container_logs(sock_path, worker_id)? } catch { _ => ("", "") }
+    } else {
+        ("", start_err)
+    }
+    let _ = try { ddd.docker_api.remove_container(sock_path, worker_id)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
+
+    if is_cancelled(self_cfg.backup_dir, opts.job_id) {
+        for f in ["${archive_path}.tmp", "${archive_path}.sums.tmp", archive_path.clone()] { let _ = try { std.sys.Fs.remove(f)? } catch { std.sys.IoError { .. } => () } }
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, CANCELLED)
+    }
+    let parsed_opt: Option<ddd.worker.BackupWorkerOutput> = try {
+        .Some(std.json.decode<ddd.worker.BackupWorkerOutput>(w_out.trim())?)
+    } catch {
+        _ => .None
+    }
+    let wo = match parsed_opt {
+        .Some(w) => move w,
+        .None => {
+            for f in ["${archive_path}.tmp", "${archive_path}.sums.tmp"] { let _ = try { std.sys.Fs.remove(f)? } catch { _ => () } }
+            return backup_failed(ext.name, eff_scope, warnings, t_total_0, "The backup worker did not finish: ${ddd.docker_api.worker_end(exit_code, self_cfg)}. ${w_out} ${w_err}".trim())
+        }
+    }
+    for w in wo.warnings { warnings.push(w.clone()) }
+    if exit_code != 0i64 || !wo.ok {
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, if wo.error.is_empty() { "The backup worker failed (exit ${exit_code}): ${w_err}" } else { wo.error.clone() })
+    }
+
+    let verify_err = verify_new_archive(archive_path, wo, expected_roots, dump.file, !image.dir.is_empty())
+    if !verify_err.is_empty() {
+        let _ = try { std.sys.Fs.remove(archive_path)? } catch { _ => () }
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, "The new archive failed verification and was deleted: ${verify_err}")
+    }
+
+    if wo.indexed {
+        let _ = ddd.orchestrator.write_file("${index_dir}/${ext.name}.json", std.json.encode(ddd.changes.BaseNote { sha256: wo.archive_sha256.clone(), started_ns: wo.started_ns, image: if image.dir.is_empty() { "" } else { image.fingerprint.clone() }, header: seal.header.clone() }))
+    }
+    if wo.left_out > 0u64 && eff_scope == "full" { eff_scope = "custom" }
+    // Who chose a backup without a pause knows what that means. Who left it to DDD has to hear that it did not work.
+    let in_use = freeze == "ask" && wo.sqlite_files > 0u64 && !wo.sqlite_frozen
+    let complete = dump.error.is_empty() && wo.files_missed == 0u64 && !image.failed && !in_use
+    if wo.sqlite_files > 0u64 {
+        let what = "${wo.sqlite_files} SQLite database${if wo.sqlite_files == 1u64 { "" } else { "s" }}"
+        if wo.sqlite_frozen {
+            db_method = "${if db_method.is_empty() { "" } else { "${db_method}; " }}${what}: copied during a pause of ${wo.frozen_ms} ms"
+        } else {
+            warnings.push("${what} copied while in use and may be damaged: ${wo.sqlite_names}. ${if freeze == "ask" { "'${ext.name}' could not be paused: ${wo.freeze_error}" } else { "Let DDD decide what happens during the backup, or choose Pause or Stop" }}")
+        }
+    }
+    if wo.files_missed > 0u64 { warnings.push("${wo.files_missed} item(s) are missing from this backup or incomplete") }
+    ContainerBackupResult {
+        ok: dump.error.is_empty(),
+        container_name: ext.name,
+        backup_scope: eff_scope,
+        error: if dump.error.is_empty() { "" } else { "${dump.error}. The files were archived without it." },
+        archive_name: archive_name,
+        archive_path: archive_path,
+        archive_sha256: wo.archive_sha256,
+        compressed_bytes: wo.compressed_bytes,
+        uncompressed_bytes: wo.uncompressed_bytes,
+        files_count: wo.files_count,
+        checksums_count: wo.checksums_count,
+        db_type: ext.db.db_type,
+        db_dump_bytes: dump.bytes,
+        db_version: ext.db.version,
+        db_method: db_method,
+        image_saved: if image.dir.is_empty() { "" } else { image.fingerprint },
+        total_wall_ms: (std.perf.now_ns() - t_total_0) / 1000000u64,
+        worker_peak_rss_kb: wo.peak_rss_kb,
+        status: if complete { "complete" } else { "partial" },
+        base: if small { base.archive.clone() } else { "" },
+        base_files: wo.base_files,
+        base_bytes: wo.base_bytes,
+        left_out: wo.left_out,
+        verified: true,
+        warnings: move warnings,
+    }
+}
+
+fn write_raw_tar_bytes(fd: std.os.Fd, name: str, data: [u8], mtime: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr = ddd.tar_gzip.build_entry_header(name, 420u32, 0u32, 0u32, data.len(), mtime, 48u8, "")
+    std.sys.Fs.write_all(fd, hdr.view_of())?
+    std.sys.Fs.write_all(fd, data)?
+    let zeros: [u8; 512] = [0u8; 512]
+    std.sys.Fs.write_all(fd, zeros[0..((512u64 - (data.len() % 512u64)) % 512u64)])?
+}
+
+/// Copy a service archive into the bundle. Returns the SHA-256 of what was copied.
+fn write_raw_tar_file(fd: std.os.Fd, arc_name: str, disk_path: str, mtime: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let in_fd = std.sys.Fs.open(disk_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let size = std.sys.Fs.stat_fd(in_fd)?.len
+    let hdr = ddd.tar_gzip.build_entry_header(arc_name, 420u32, 0u32, 0u32, size, mtime, 48u8, "")
+    std.sys.Fs.write_all(fd, hdr.view_of())?
+
+    let sha = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(262144u64)
+    let rem = size
+    while rem > 0u64 {
+        buf.clear()
+        let n = std.sys.Fs.read_some_max(in_fd, mut buf, if rem < 262144u64 { rem } else { 262144u64 })?
+        if n == 0u64 { fail std.sys.io_of(5i32, "${disk_path} became shorter") }
+        sha.update(buf.view_of())
+        std.sys.Fs.write_all(fd, buf.view_of())?
+        rem = rem - n
+    }
+    let zeros: [u8; 512] = [0u8; 512]
+    std.sys.Fs.write_all(fd, zeros[0..((512u64 - (size % 512u64)) % 512u64)])?
+    ddd.posix.hex_encode_32(sha.finish())
+}
+
+fn member_name(r: ContainerBackupResult) -> str { "containers/${r.container_name}${if ddd.posix.is_sealed_name(r.archive_path) { ".tar.gz.age" } else { ".tar.gz" }}" }
+
+/// Bundle the service archives into one plain tar. With `consume`, each one is deleted once it is safely in the bundle,
+/// so a large stack does not need its size twice on disk for longer than necessary.
+pub fn bundle_stack_tar(
+    stack_name: str,
+    stack_archive_path: str,
+    results: Vec<ContainerBackupResult>,
+    epoch: u64,
+    consume: bool,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "${stack_archive_path}.tmp"
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)?
+
+    let mf = std.bytes.Bytes.with_capacity(2048u64)
+    mf.push_str("{\n  \"manifest_version\": \"2.1.0\",\n  \"stack_name\": ")
+    push_jstr(mut mf, stack_name)
+    mf.push_str(",\n  \"created_epoch\": ")
+    mf.push_u64(epoch)
+    mf.push_str(",\n  \"containers\": [")
+    let i: u64 = 0u64
+    while i < results.len() {
+        if i > 0u64 { mf.push_str(",") }
+        let r = results[i]
+        mf.push_str("{\"name\":")
+        push_jstr(mut mf, r.container_name)
+        mf.push_str(",\"archive\":\"${member_name(r)}\",\"sha256\":")
+        push_jstr(mut mf, r.archive_sha256)
+        mf.push_str(",\"compressed_bytes\":")
+        mf.push_u64(r.compressed_bytes)
+        mf.push_str(",\"files_count\":")
+        mf.push_u64(r.files_count)
+        mf.push_str(",\"db_type\":")
+        push_jstr(mut mf, r.db_type)
+        mf.push_str(",\"image\":")
+        push_jstr(mut mf, r.image_saved)
+        mf.push_str("}")
+        i = i + 1u64
+    }
+    mf.push_str("]\n}\n")
+
+    let bad: Option<std.sys.IoError> = .None
+    try {
+        write_raw_tar_bytes(fd, "stack_manifest.json", mf.view_of(), epoch)?
+        for r in results {
+            if !r.archive_path.is_empty() {
+                let sha = write_raw_tar_file(fd, member_name(r), r.archive_path, epoch)?
+                if consume {
+                    // Its checksums were verified just now; the copy has to be the same bytes.
+                    if sha != r.archive_sha256 { fail std.sys.io_of(5i32, "${r.container_name} changed on disk") }
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    std.sys.Fs.remove(r.archive_path)?
+                }
+            }
+        }
+        let zeros: [u8; 512] = [0u8; 512]
+        std.sys.Fs.write_all(fd, zeros)?
+        std.sys.Fs.write_all(fd, zeros)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => { bad = .Some(e) }
+    }
+    try { std.sys.Fs.close(move fd)? } catch { e => { if bad is .None { bad = .Some(e) } } }
+    if bad is .Some(e) {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+    std.sys.Fs.rename(tmp, stack_archive_path)?
+    let st = std.sys.Fs.stat(stack_archive_path)?
+    st.len
+}
+
+/// Concurrent stack backup using Blood structured concurrency (`scope` + `fork`).
+pub fn backup_stack(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    output_dir: str,
+    stack_name: str,
+    containers: Vec<str>,
+    compression_level: u8,
+    quiesce_mode: str,
+) -> StackBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    backup_stack_with_options(
+        sock_path,
+        self_cfg,
+        output_dir,
+        stack_name,
+        containers,
+        BackupOptions.full(compression_level, quiesce_mode),
+    )
+}
+
+pub fn backup_stack_with_options(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    output_dir: str,
+    stack_name: str,
+    containers: Vec<str>,
+    opts: BackupOptions,
+) -> StackBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    backup_stack_with_service_options(sock_path, self_cfg, output_dir, stack_name, containers, opts, [])
+}
+
+/// Stack backup where each container can carry its own mount and DB dump selection.
+pub fn backup_stack_with_service_options(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    output_dir: str,
+    stack_name: str,
+    containers: Vec<str>,
+    opts: BackupOptions,
+    service_options: Vec<ServiceBackupOptions>,
+) -> StackBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    let t0 = std.perf.now_ns()
+    let epoch = ddd.posix.now_epoch_secs()
+    let eff_scope = if opts.scope.is_empty() { "full" } else { opts.scope.clone() }
+    let unmounted = ddd.mount_guard.problem(self_cfg)
+    if unmounted.is_empty() { unmounted = ddd.crypt.Keys.problem() }
+    if !unmounted.is_empty() {
+        return StackBackupResult { ok: false, stack_name: stack_name.clone(), backup_scope: eff_scope, error: unmounted, containers: [], status: "failed" }
+    }
+    let work = ddd.restore.begin_work(self_cfg.backup_dir)
+    defer ddd.restore.end_turn(work)
+    // The name can come from a label or a request, and becomes part of two paths.
+    let file_name = ddd.golden_record.sanitize_docker_name(stack_name)
+    let per_dir = "${output_dir}/.stack_tmp_${file_name}_${epoch}_${std.perf.now_ns()}"
+    let _ = try { std.sys.Fs.make_dir_all(per_dir)? } catch { _ => () }
+
+    let warnings = Vec.new<str>()
+    let base = ddd.changes.Base { archive: "", dir: "", why: "" }
+    if opts.style == "changes" {
+        base = ddd.changes.find_base(output_dir, "stack", file_name)
+        if base.archive.is_empty() { warnings.push(base.why.clone()) }
+    }
+    let eff_opts = Vec.new<BackupOptions>()
+    for c in containers {
+        let o = resolve_service_options(c, opts, service_options)
+        o.claim_dir = per_dir.clone()
+        o.base = base.archive.clone()
+        o.base_dir = base.dir.clone()
+        eff_opts.push(o)
+    }
+
+    let results = std.tasks.for_n_bounded(containers.len(), side_by_side_with(load_of(opts, self_cfg.backup_dir), self_cfg.stack_workers)) { (i: u64) -> ContainerBackupResult =>
+        backup_container_with_options(sock_path, self_cfg, per_dir, containers[i], eff_opts[i])
+    }
+
+    let after_errors = Vec.new<str>()
+    let all_ok = !results.is_empty()
+    let bundle_ready = !results.is_empty()
+    let complete = true
+    let first_err = ""
+    let base_files: u64 = 0u64
+    let base_bytes: u64 = 0u64
+    let small = false
+    let total_uncomp: u64 = 0u64
+    let total_files: u64 = 0u64
+    for r in results {
+        total_uncomp = total_uncomp + r.uncompressed_bytes
+        total_files = total_files + r.files_count
+        base_files = base_files + r.base_files
+        base_bytes = base_bytes + r.base_bytes
+        if !r.base.is_empty() { small = true }
+        if r.archive_path.is_empty() { bundle_ready = false }
+        if r.status != "complete" { complete = false }
+        if !r.after_error.is_empty() { after_errors.push(r.after_error.clone()) }
+        if eff_scope == "full" && r.backup_scope == "custom" { eff_scope = "custom" }
+        for w in r.warnings { warnings.push("${r.container_name}: ${w}") }
+        if !r.ok {
+            all_ok = false
+            if first_err.is_empty() { first_err = "${r.container_name}: ${r.error}" }
+        }
+    }
+    if is_cancelled(self_cfg.backup_dir, opts.job_id) {
+        bundle_ready = false
+        all_ok = false
+        first_err = CANCELLED
+    }
+
+    // A service whose dump failed still has its files in the bundle. One without any archive means no bundle.
+    let end = if ddd.crypt.Keys.is_on() { ".age.tar" } else { ".tar" }
+    let ending = if small { "~${ddd.changes.time_in_name(base.archive)}${end}" } else { end }
+    let stack_archive_name = "stack_${file_name}_${free_second(output_dir, "stack_${file_name}_", epoch, ending)}${ending}"
+    let stack_archive_path = "${output_dir}/${stack_archive_name}"
+    let claimed = stack_archive_path.clone()
+    defer drop_claim(claimed)
+    let stack_size: u64 = if bundle_ready {
+        try { bundle_stack_tar(stack_name, stack_archive_path, results, epoch, true)? } catch {
+            e => {
+                if first_err.is_empty() { first_err = "The stack bundle could not be written${ddd.posix.why_not_written(e.kind)}${if e.path.is_empty() { "" } else { " (${e.path})" }}" }
+                0u64
+            }
+        }
+    } else {
+        0u64
+    }
+
+    if stack_size > 0u64 && !small && is_there("${per_dir}/index") { ddd.changes.adopt_index(output_dir, "${per_dir}/index", stack_archive_name) }
+    let _ = try { std.sys.Fs.remove_tree(per_dir)? } catch { _ => () }
+    if stack_size > 0u64 && small && !is_there("${output_dir}/${base.archive}") {
+        let _ = try { std.sys.Fs.remove(stack_archive_path)? } catch { std.sys.IoError { .. } => () }
+        stack_size = 0u64
+        first_err = BASE_GONE
+    }
+
+    let bundled = stack_size > 0u64
+    StackBackupResult {
+        ok: all_ok && bundled,
+        stack_name: stack_name.clone(),
+        backup_scope: eff_scope,
+        error: first_err,
+        archive_name: if bundled { stack_archive_name } else { "" },
+        archive_path: if bundled { stack_archive_path } else { "" },
+        compressed_bytes: stack_size,
+        uncompressed_bytes: total_uncomp,
+        archived_files: total_files,
+        total_wall_ms: (std.perf.now_ns() - t0) / 1000000u64,
+        containers: move results,
+        base: if small && bundled { base.archive.clone() } else { "" },
+        base_files: base_files,
+        base_bytes: base_bytes,
+        after_error: std.text.join(after_errors, ". "),
+        status: if !bundled { "failed" } else if complete { "complete" } else { "partial" },
+        warnings: move warnings,
+    }
+}
+
+@derive(std.Json)
+pub struct MountSizeItem {
+    key: str,
+    bytes: u64 = 0u64,
+    files: u64 = 0u64,
+    capped: bool = false,
+}
+
+@derive(std.Json)
+pub struct MountSizesResponse {
+    ok: bool,
+    target: str = "",
+    sizes: Vec<MountSizeItem> = [],
+    error: str = "",
+}
+
+/// Measure all unique mounts of one container or stack using one bounded, read-only worker container.
+pub fn measure_mount_sizes(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    target: str,
+) -> MountSizesResponse needs { std.sys.Net, std.sys.Fs } {
+    let (kind, name) = ddd.state.split_target(target)
+    if (kind != "container" && kind != "stack") || name.is_empty() {
+        return MountSizesResponse { ok: false, target: target.clone(), error: "Invalid target" }
+    }
+    let snap = try { discover_containers(sock_path, self_cfg)? } catch {
+        _ => return MountSizesResponse { ok: false, target: target.clone(), error: "Cannot reach Docker socket" }
+    }
+    let cs = Vec.new<DiscoveredContainer>()
+    if kind == "stack" {
+        for st in snap.stacks {
+            if st.name == name {
+                for c in st.containers { cs.push(c.clone()) }
+                break
+            }
+        }
+    } else {
+        for st in snap.stacks {
+            for c in st.containers { if c.name == name { cs.push(c.clone()) } }
+        }
+        for c in snap.standalone { if c.name == name { cs.push(c.clone()) } }
+    }
+    if cs.is_empty() {
+        return MountSizesResponse { ok: false, target: target.clone(), error: "Target not found" }
+    }
+
+    // Deduplicate identical volume/bind sources across stack services so shared mounts are walked once.
+    let src_ids = Vec.new<str>()
+    let ro_mounts = Vec.new<WorkerMount>()
+    let specs = Vec.new<ddd.worker.SizeTarget>()
+    let key_to_slot = Vec.new<(str, str)>() // (container:destination, slot_key)
+    for c in cs {
+        for m in c.mount_details {
+            if is_docker_socket(m) || m.source.is_empty() || m.destination.is_empty() { continue }
+            if m.mount_type != "volume" && m.mount_type != "bind" { continue }
+            // Skip DDD's own /backups volume when inspecting DDD itself to avoid self-mount conflicts.
+            if c.is_self && m.destination == "/backups" { continue }
+            let src_id = "${m.mount_type}:${m.source}"
+            let slot_idx: Option<u64> = .None
+            for i in 0u64..src_ids.len() {
+                if src_ids[i] == src_id { slot_idx = .Some(i); break }
+            }
+            let idx = match slot_idx {
+                .Some(i) => i,
+                .None => {
+                    let next = src_ids.len()
+                    let slot_key = "m${next}"
+                    let mpath = "/m/${slot_key}"
+                    src_ids.push(src_id)
+                    ro_mounts.push(WorkerMount { kind: m.mount_type.clone(), source: m.source.clone(), target: mpath.clone() })
+                    specs.push(ddd.worker.SizeTarget { key: slot_key, path: mpath })
+                    next
+                }
+            }
+            key_to_slot.push(("${c.name}:${m.destination}", "m${idx}"))
+        }
+    }
+    if specs.is_empty() {
+        return MountSizesResponse { ok: true, target: target.clone(), sizes: [] }
+    }
+
+    let unmounted = ddd.mount_guard.problem(self_cfg)
+    if !unmounted.is_empty() { return MountSizesResponse { ok: false, target: target.clone(), error: unmounted } }
+    let job = "${ddd.state.ensure_meta_dir(self_cfg.backup_dir)}/sizes_${std.perf.now_ns()}.json"
+    if !write_file(job, std.json.encode(specs)) {
+        return MountSizesResponse { ok: false, target: target.clone(), error: "Could not write size job" }
+    }
+    let body = std.bytes.Bytes.with_capacity(1024u64)
+    push_worker_container(mut body, self_cfg, "sizes", job, target, [build_backup_mount_entry(self_cfg)].to_vec(), ro_mounts, "", "auto", "")
+    let (id, create_err) = ddd.docker_api.create_container_checked(sock_path, "ddd-worker-sizes-${std.perf.now_ns()}", try { body.to_str()? } catch { _ => "{}" })
+    let found = Vec.new<ddd.worker.SizeResult>()
+    let err = create_err
+    if !id.is_empty() {
+        let (started, start_err) = ddd.docker_api.start_container_checked(sock_path, id)
+        if started {
+            let _ = try { ddd.docker_api.wait_container(sock_path, id)? } catch { _ => -1i64 }
+            let (text, _) = try { ddd.docker_api.container_logs(sock_path, id)? } catch { _ => ("", "") }
+            found = try { std.json.decode<Vec<ddd.worker.SizeResult>>(text.trim())? } catch { _ => Vec.new<ddd.worker.SizeResult>() }
+        } else {
+            err = start_err
+        }
+        ddd.docker_api.remove_helper(sock_path, id)
+    }
+    let _ = try { std.sys.Fs.remove(job)? } catch { std.sys.IoError { .. } => () }
+    if found.is_empty() && !err.is_empty() {
+        return MountSizesResponse { ok: false, target: target.clone(), error: err }
+    }
+
+    let out = Vec.new<MountSizeItem>()
+    for (k, slot) in key_to_slot {
+        for r in found {
+            if r.key == slot {
+                out.push(MountSizeItem { key: k.clone(), bytes: r.bytes, files: r.files, capped: r.capped })
+                break
+            }
+        }
+    }
+    MountSizesResponse { ok: true, target: target.clone(), sizes: out }
+}
+
+/// Scan `backup_dir` for `.tar.gz` and `stack_*.tar` archives sorted newest-first.
+pub fn list_backup_archives(backup_dir: str) -> Vec<BackupArchiveItem> needs { std.sys.Fs } {
+    let found = Vec.new<(u64, i64, BackupArchiveItem)>()
+    let entries = try { std.sys.Fs.list(backup_dir)? } catch { _ => return [] }
+    for e in entries {
+        let end = ddd.posix.archive_ending(e.name)
+        let is_gz = end.starts_with(".tar.gz")
+        let is_stack = e.name.starts_with("stack_") && !end.is_empty() && !is_gz
+        if !is_gz && !is_stack {
+            continue
+        }
+        let full = "${backup_dir}/${e.name}"
+        let st = try { std.sys.Fs.stat(full)? } catch { _ => continue }
+        let file_s = if st.modified.ns <= 0i64 { 0u64 } else { (st.modified.ns / 1000000000i64).to_u64() }
+        // Prefer the backup's own creation timestamp from its filename so re-uploads and offsite fetches keep their true date.
+        let name_s = ddd.changes.created_epoch_in_name(e.name)
+        let mod_s = if name_s > 0u64 { name_s } else { file_s }
+
+        // Derive target name from `<name>_<epoch>.tar.gz` or `stack_<name>_<epoch>.tar`
+        let base = if is_gz {
+            let v: view str = e.name[0..(e.name.len() - end.len())]
+            v.to_owned()
+        } else {
+            let v: view str = e.name[6..(e.name.len() - end.len())]
+            v.to_owned()
+        }
+        // Strip trailing `_<digits>`
+        let target = base.clone()
+        let sb: [u8] = base
+        let last_us: Option<u64> = .None
+        let idx: u64 = 0u64
+        while idx < sb.len() {
+            if sb[idx] == 95u8 { last_us = .Some(idx) }
+            idx = idx + 1u64
+        }
+        if last_us is .Some(u) {
+            if u > 0u64 {
+                let tv: view str = base[0..u]
+                target = tv.to_owned()
+            }
+        }
+
+        found.push((mod_s, st.modified.ns, BackupArchiveItem {
+            filename: e.name.clone(),
+            path: full,
+            size_bytes: st.len,
+            modified_epoch: mod_s,
+            modified_iso: ddd.posix.format_epoch_iso(mod_s),
+            kind: if is_stack { "stack" } else { "container" },
+            target_name: target,
+            base: ddd.changes.base_in_name(e.name),
+            encrypted: ddd.posix.is_sealed_name(e.name),
+        }))
+    }
+
+    // Sort newest first by creation epoch, breaking same-second ties with filesystem mtime.
+    found.sort_by { (a: (u64, i64, BackupArchiveItem), b: (u64, i64, BackupArchiveItem)) -> std.Ordering =>
+        let by_time = b.0.cmp(a.0)
+        if by_time == std.Ordering.Equal { b.1.cmp(a.1) } else { by_time }
+    }
+    let out = Vec.with_capacity<BackupArchiveItem>(found.len())
+    for (_, _, item) in found { out.push(item.clone()) }
+    for i in 0u64..out.len() {
+        if out[i].base.is_empty() { continue }
+        let (small, base) = (out[i].filename.clone(), out[i].base.clone())
+        for o in mut out { if o.filename == base { o.needed_by.push(small.clone()) } }
+    }
+    out
+}

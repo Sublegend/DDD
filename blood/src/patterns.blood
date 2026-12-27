@@ -1,0 +1,170 @@
+namespace ddd.patterns;
+
+// Files and folders that a backup leaves out, named by patterns as in a .gitignore:
+//   cache/           every folder of that name; the folder itself stays, empty
+//   *.log            every file or folder whose name fits
+//   thumbs/small     the same with the folder it is in
+//   /config/Logs     exactly this path in the container
+//   db:*.bak         only in the container `db` of a stack
+// `*` and `?` stay within one name, `**` goes across folders. Capital letters count.
+
+const MAX_PATTERNS: u64 = 100u64
+const MAX_LENGTH: u64 = 300u64
+
+/// Why this list cannot be used; empty when it can.
+pub fn error_in(all: Vec<str>) -> str {
+    if all.len() > MAX_PATTERNS { return "At most ${MAX_PATTERNS} patterns can be left out" }
+    for raw in all {
+        let p = raw.trim()
+        if p.len() > MAX_LENGTH { return "The pattern '${ddd.posix.clip(p, 60u64)}…' is too long" }
+        let pb: [u8] = p
+        for i in 0u64..pb.len() { if pb[i] < 32u8 || pb[i] == 127u8 { return "A pattern must not contain line breaks or control characters" } }
+        if p.starts_with("!") { return "'${p}': patterns can only leave things out, not bring them back with !" }
+        for seg in p.split("/") { if seg == ".." { return "'${p}': a pattern must not contain .." } }
+        let bare = std.text.replace(std.text.replace(std.text.replace(p, "*", ""), "/", ""), "?", "")
+        if !p.is_empty() && (bare.is_empty() || bare.ends_with(":")) && !p.contains("?") { return "'${p}' would leave out everything" }
+    }
+    ""
+}
+
+/// The patterns that apply to this container, without its name before them.
+pub fn of_container(all: Vec<str>, container: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for raw in all {
+        let p = raw.trim()
+        if p.starts_with("${container}:") {
+            let v: view str = p[(container.len() + 1u64)..p.len()]
+            p = v.trim()
+        }
+        if !p.is_empty() && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+fn has_double_star(p: [u8]) -> bool {
+    for i in 1u64..p.len() { if p[i] == 42u8 && p[i - 1u64] == 42u8 { return true } }
+    false
+}
+
+/// The same as `fits_from` for a pattern with `**`, for all places at once where it may begin: `at[i]` says that what was
+/// read of the pattern so far can end before `s[i]`. The work is the length of one times that of the other, whatever the
+/// pattern. Trying each possibility after the other would take years with a few `**`.
+fn fits_deep(p: [u8], s: [u8], move at: Vec<bool>) -> bool {
+    let n = s.len()
+    let pi = 0u64
+    while pi < p.len() {
+        let next = Vec.filled<bool>(n + 1u64, false)
+        if p[pi] == 42u8 {
+            let deep = pi + 1u64 < p.len() && p[pi + 1u64] == 42u8
+            // `a/**/b` also means `a/b`.
+            let folders = deep && pi + 2u64 < p.len() && p[pi + 2u64] == 47u8 && (pi == 0u64 || p[pi - 1u64] == 47u8)
+            let seen = false
+            for i in 0u64..(n + 1u64) {
+                if folders { next[i] = at[i] || (seen && s[i - 1u64] == 47u8) }
+                else { next[i] = at[i] || (i > 0u64 && next[i - 1u64] && (deep || s[i - 1u64] != 47u8)) }
+                seen = seen || at[i]
+            }
+            pi = pi + (if folders { 3u64 } else if deep { 2u64 } else { 1u64 })
+        } else {
+            for i in 0u64..n {
+                if !at[i] { continue }
+                if p[pi] == 63u8 && s[i] != 47u8 {
+                    // One character of a name can be several bytes.
+                    let k = i + 1u64
+                    while k < n && (s[k] & 192u8) == 128u8 { k = k + 1u64 }
+                    next[k] = true
+                } else if p[pi] == s[i] { next[i + 1u64] = true }
+            }
+            pi = pi + 1u64
+        }
+        at = move next
+    }
+    at[n]
+}
+
+/// For patterns without `**`
+fn fits_from(p: [u8], pi0: u64, s: [u8], si0: u64) -> bool {
+    let pi = pi0
+    let si = si0
+    // Where to go on when the rest does not fit: the last `*` takes one more character.
+    let star: Option<(u64, u64)> = .None
+    while true {
+        if pi < p.len() && p[pi] == 42u8 {
+            star = .Some((pi + 1u64, si))
+            pi = pi + 1u64
+            continue
+        }
+        if pi == p.len() && si == s.len() { return true }
+        if pi < p.len() && si < s.len() && (p[pi] == s[si] || (p[pi] == 63u8 && s[si] != 47u8)) {
+            pi = pi + 1u64
+            // One character of a name can be several bytes.
+            si = si + 1u64
+            if p[pi - 1u64] == 63u8 { while si < s.len() && (s[si] & 192u8) == 128u8 { si = si + 1u64 } }
+            continue
+        }
+        match star {
+            .Some(at) => {
+                if at.1 >= s.len() || s[at.1] == 47u8 { return false }
+                star = .Some((at.0, at.1 + 1u64))
+                pi = at.0
+                si = at.1 + 1u64
+            }
+            .None => return false,
+        }
+    }
+    false
+}
+
+/// Does one of these patterns leave this out? `path`: in the container, from its root.
+pub fn leaves_out(patterns: Vec<str>, path: str, is_folder: bool) -> bool {
+    if patterns.is_empty() { return false }
+    let whole: [u8] = path
+    let cut: u64 = 0u64
+    for i in 0u64..whole.len() { if whole[i] == 47u8 { cut = i + 1u64 } }
+    for p in patterns {
+        let pb: [u8] = p
+        let n = pb.len()
+        if n > 0u64 && pb[n - 1u64] == 47u8 {
+            if !is_folder { continue }
+            n = n - 1u64
+        }
+        let slash = false
+        for i in 0u64..n { if pb[i] == 47u8 { slash = true } }
+        let own = pb[0u64..n]
+        if has_double_star(own) {
+            let from = Vec.filled<bool>(whole.len() + 1u64, false)
+            if !slash { from[cut] = true } else if pb[0u64] == 47u8 { from[0u64] = true } else {
+                for i in 0u64..whole.len() { if whole[i] == 47u8 { from[i + 1u64] = true } }
+            }
+            if fits_deep(own, whole, move from) { return true }
+        } else if !slash {
+            if fits_from(own, 0u64, whole[cut..whole.len()], 0u64) { return true }
+        } else if pb[0u64] == 47u8 {
+            if fits_from(own, 0u64, whole, 0u64) { return true }
+        } else {
+            for i in 0u64..whole.len() { if whole[i] == 47u8 && fits_from(own, 0u64, whole, i + 1u64) { return true } }
+        }
+    }
+    false
+}
+
+/// Is a whole mount left out, because its path or a folder above it is named from the root?
+pub fn leaves_out_mount(patterns: Vec<str>, destination: str) -> bool {
+    let named = Vec.new<str>()
+    for p in patterns { if p.starts_with("/") { named.push(p.clone()) } }
+    if named.is_empty() { return false }
+    let at = ""
+    for seg in destination.split("/") {
+        if seg.is_empty() { continue }
+        at = "${at}/${seg}"
+        if leaves_out(named, at, true) { return true }
+    }
+    false
+}
+
+/// Folders of LevelDB and RocksDB, which many apps use inside. Their `.log` files are data.
+pub fn is_log_database(names: Vec<str>) -> bool {
+    if !names.contains("CURRENT") { return false }
+    for n in names { if n.starts_with("MANIFEST-") { return true } }
+    false
+}

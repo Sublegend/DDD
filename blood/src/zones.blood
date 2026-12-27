@@ -1,0 +1,262 @@
+namespace ddd.zones;
+
+// What time it is where the user lives, for cron times. The image holds nothing but DDD, so the rules come along here.
+
+/// "The fifth Sunday of March at 2:00". The fifth is the last one, and the time can be on a day before or after.
+struct Switch {
+    month: i64,
+    week: i64,
+    weekday: i64, // 0 is Sunday
+    secs: i64,
+}
+
+pub struct Zone {
+    name: str,
+    offset: i64,       // seconds east of Greenwich
+    other: i64,        // the same in the other half of the year
+    changes: bool,
+    begins: Switch,    // when `other` begins, in the time before it
+    ends: Switch,
+}
+
+pub fn Zone.utc() -> Zone {
+    let none = Switch { month: 1i64, week: 1i64, weekday: 0i64, secs: 0i64 }
+    Zone { name: "UTC", offset: 0i64, other: 0i64, changes: false, begins: none.clone(), ends: none }
+}
+
+fn number(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 3u64 { return .None }
+    let n: i64 = 0i64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        n = n * 10i64 + (c - 48u8).to_i64()
+    }
+    .Some(n)
+}
+
+/// "-5:30" as seconds.
+fn clock(s: str) -> Option<i64> {
+    let minus = s.starts_with("-")
+    let digits = if minus || s.starts_with("+") { let v: view str = s[1u64..s.len()]; v.to_owned() } else { s.clone() }
+    let parts = digits.split(":")
+    if parts.len() > 3u64 { return .None }
+    let total: i64 = 0i64
+    let unit: i64 = 3600i64
+    for i in 0u64..parts.len() {
+        let n = match number(parts[i]) { .Some(v) => v, .None => return .None }
+        if n > (if i == 0u64 { 167i64 } else { 59i64 }) { return .None }
+        total = total + n * unit
+        unit = unit / 60i64
+    }
+    .Some(if minus { 0i64 - total } else { total })
+}
+
+/// "M3.5.0/2"
+fn switch_day(s: str) -> Option<Switch> {
+    if !s.starts_with("M") { return .None }
+    let v: view str = s[1u64..s.len()]
+    let day = v.to_owned()
+    let secs: i64 = 7200i64
+    if day.contains("/") {
+        let p = try { day.split_once("/")? } catch { _ => return .None }
+        secs = match clock(p.after) { .Some(x) => x, .None => return .None }
+        day = p.before
+    }
+    let parts = day.split(".")
+    if parts.len() != 3u64 { return .None }
+    let month = number(parts[0u64]) ?? 0i64
+    let week = number(parts[1u64]) ?? 0i64
+    let weekday = number(parts[2u64]) ?? 9i64
+    if month < 1i64 || month > 12i64 || week < 1i64 || week > 5i64 || weekday > 6i64 { return .None }
+    .Some(Switch { month: month, week: week, weekday: weekday, secs: secs })
+}
+
+/// Where the short name at the start ends: letters, or anything in <>. 0 when there is none.
+fn name_end(s: str) -> u64 {
+    let i: u64 = 0u64
+    if s.starts_with("<") {
+        while i < s.len() { if s.byte(i) == 62u8 { return i + 1u64 }; i = i + 1u64 }
+        return 0u64
+    }
+    while i < s.len() && ((s.byte(i) >= 65u8 && s.byte(i) <= 90u8) || (s.byte(i) >= 97u8 && s.byte(i) <= 122u8)) { i = i + 1u64 }
+    if i < 3u64 { 0u64 } else { i }
+}
+
+fn time_end(s: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len() && ((s.byte(i) >= 48u8 && s.byte(i) <= 58u8) || s.byte(i) == 43u8 || s.byte(i) == 45u8) { i = i + 1u64 }
+    i
+}
+
+/// A rule as POSIX writes it: "CET-1CEST,M3.5.0,M10.5.0/3". It counts westwards.
+fn parse_rule(name: str, rule: str) -> Option<Zone> {
+    if !std.text.is_ascii(rule) { return .None }
+    let parts = rule.split(",")
+    let head = parts[0u64].clone()
+    let a = name_end(head)
+    if a == 0u64 { return .None }
+    let rest_v: view str = head[a..head.len()]
+    let rest = rest_v.to_owned()
+    let b = time_end(rest)
+    let west_v: view str = rest[0u64..b]
+    let west = match clock(west_v.to_owned()) { .Some(x) => x, .None => return .None }
+    let z = Zone.utc()
+    z.name = name.clone()
+    z.offset = 0i64 - west
+    z.other = z.offset
+    if b == rest.len() { return if parts.len() == 1u64 { .Some(z) } else { .None } }
+    let second_v: view str = rest[b..rest.len()]
+    let second = second_v.to_owned()
+    let c = name_end(second)
+    if c == 0u64 || parts.len() != 3u64 { return .None }
+    z.other = z.offset + 3600i64
+    if c < second.len() {
+        let w: view str = second[c..second.len()]
+        z.other = match clock(w.to_owned()) { .Some(x) => 0i64 - x, .None => return .None }
+    }
+    z.begins = match switch_day(parts[1u64]) { .Some(x) => move x, .None => return .None }
+    z.ends = match switch_day(parts[2u64]) { .Some(x) => move x, .None => return .None }
+    z.changes = true
+    .Some(z)
+}
+
+/// The zone that TZ names: "Europe/Berlin", or a rule. Nothing at all is UTC, and an unknown one is None.
+pub fn find(tz: str) -> Option<Zone> {
+    let t = tz.trim()
+    if t.starts_with(":") { let v: view str = t[1u64..t.len()]; t = v.to_owned() }
+    if t.is_empty() { return .Some(Zone.utc()) }
+    let wanted = ddd.golden_record.ascii_lower(t)
+    for line in ZONES.lines() {
+        let words = line.trim().split(" ")
+        for i in 1u64..words.len() {
+            if ddd.golden_record.ascii_lower(words[i]) == wanted { return parse_rule(words[i], words[0u64]) }
+        }
+    }
+    parse_rule(t, t)
+}
+
+/// How many days after 1970-01-01 the first of a month is.
+fn first_of(year: i64, month: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let m = if month <= 2i64 { month + 9i64 } else { month - 3i64 }
+    365i64 * y + y / 4i64 - y / 100i64 + y / 400i64 + (153i64 * m + 2i64) / 5i64 - 719468i64
+}
+
+/// A switch in seconds since 1970, on the clock that was right until then.
+fn moment(s: Switch, year: i64) -> i64 {
+    let first = first_of(year, s.month)
+    let next = if s.month == 12i64 { first_of(year + 1i64, 1i64) } else { first_of(year, s.month + 1i64) }
+    // 1970-01-01 was a Thursday.
+    let day = first + (s.weekday - (first + 4i64) % 7i64 + 7i64) % 7i64 + (s.week - 1i64) * 7i64
+    if day >= next { day = day - 7i64 }
+    day * 86400i64 + s.secs
+}
+
+/// How far the clocks there are ahead of UTC at this time, in seconds.
+pub fn Zone.offset_at(z: Zone, epoch: i64) -> i64 {
+    if !z.changes { return z.offset }
+    let year = std.time.utc(std.time.Timestamp { ns: (epoch + z.offset) * 1000000000i64 }).date.year.to_i64()
+    let begins = moment(z.begins, year) - z.offset
+    let ends = moment(z.ends, year) - z.other
+    let in_other = if begins < ends { epoch >= begins && epoch < ends } else { epoch >= begins || epoch < ends }
+    if in_other { z.other } else { z.offset }
+}
+
+// Each line: the rule that is in force now, and the places where it is. From the tz database, release 2026c, which is in
+// the public domain.
+const ZONES: str = r#"
+CET-1 Africa/Algiers Africa/Tunis
+EAT-3 Africa/Addis_Ababa Africa/Asmara Africa/Asmera Africa/Dar_es_Salaam Africa/Djibouti Africa/Kampala Africa/Mogadishu Africa/Nairobi Indian/Antananarivo Indian/Comoro Indian/Mayotte
+WAT-1 Africa/Bangui Africa/Brazzaville Africa/Douala Africa/Kinshasa Africa/Lagos Africa/Libreville Africa/Luanda Africa/Malabo Africa/Ndjamena Africa/Niamey Africa/Porto-Novo
+EET-2EEST,M4.5.5/0,M10.5.4/24 Africa/Cairo Egypt
+CET-1CEST,M3.5.0,M10.5.0/3 Africa/Ceuta Arctic/Longyearbyen Atlantic/Jan_Mayen CET Europe/Amsterdam Europe/Andorra Europe/Belgrade Europe/Berlin Europe/Bratislava Europe/Brussels Europe/Budapest Europe/Busingen Europe/Copenhagen Europe/Gibraltar Europe/Ljubljana Europe/Luxembourg Europe/Madrid Europe/Malta Europe/Monaco Europe/Oslo Europe/Paris Europe/Podgorica Europe/Prague Europe/Rome Europe/San_Marino Europe/Sarajevo Europe/Skopje Europe/Stockholm Europe/Tirane Europe/Vaduz Europe/Vatican Europe/Vienna Europe/Warsaw Europe/Zagreb Europe/Zurich MET Poland
+<+00>0 Africa/Casablanca Africa/El_Aaiun
+CAT-2 Africa/Blantyre Africa/Bujumbura Africa/Gaborone Africa/Harare Africa/Juba Africa/Khartoum Africa/Kigali Africa/Lubumbashi Africa/Lusaka Africa/Maputo Africa/Windhoek
+SAST-2 Africa/Johannesburg Africa/Maseru Africa/Mbabane
+EET-2 Africa/Tripoli Europe/Kaliningrad Libya
+CST5CDT,M3.2.0/0,M11.1.0/1 America/Havana Cuba
+AST4 America/Anguilla America/Antigua America/Aruba America/Barbados America/Blanc-Sablon America/Curacao America/Dominica America/Grenada America/Guadeloupe America/Kralendijk America/Lower_Princes America/Marigot America/Martinique America/Montserrat America/Port_of_Spain America/Puerto_Rico America/Santo_Domingo America/St_Barthelemy America/St_Kitts America/St_Lucia America/St_Thomas America/St_Vincent America/Tortola America/Virgin
+<-03>3<-02>,M3.2.0,M11.1.0 America/Miquelon
+<-02>2<-01>,M3.5.0/-1,M10.5.0/0 America/Godthab America/Nuuk America/Scoresbysund
+<+00>0<+02>-2,M3.5.0/1,M10.5.0/3 Antarctica/Troll
+EET-2EEST,M3.5.0/0,M10.5.0/0 Asia/Beirut
+<+0530>-5:30 Asia/Colombo
+EET-2EEST,M3.5.0/3,M10.5.0/4 Asia/Famagusta Asia/Nicosia EET Europe/Athens Europe/Bucharest Europe/Chisinau Europe/Helsinki Europe/Kiev Europe/Kyiv Europe/Mariehamn Europe/Nicosia Europe/Riga Europe/Sofia Europe/Tallinn Europe/Tiraspol Europe/Uzhgorod Europe/Vilnius Europe/Zaporozhye
+EET-2EEST,M3.4.4/50,M10.4.4/50 Asia/Gaza Asia/Hebron
+WIB-7 Asia/Jakarta Asia/Pontianak
+WIT-9 Asia/Jayapura
+<+0430>-4:30 Asia/Kabul
+PKT-5 Asia/Karachi
+<+0545>-5:45 Asia/Kathmandu Asia/Katmandu
+IST-5:30 Asia/Calcutta Asia/Kolkata
+WITA-8 Asia/Makassar Asia/Ujung_Pandang
+PST-8 Asia/Manila
+KST-9 Asia/Pyongyang Asia/Seoul ROK
+IST-2IDT,M3.4.4/26,M10.5.0 Asia/Jerusalem Asia/Tel_Aviv Israel
+JST-9 Asia/Tokyo Japan
+<-01>1<+00>,M3.5.0/0,M10.5.0/1 Atlantic/Azores
+AST4ADT,M3.2.0,M11.1.0 America/Glace_Bay America/Goose_Bay America/Halifax America/Moncton America/Thule Atlantic/Bermuda Canada/Atlantic
+<-01>1 Atlantic/Cape_Verde Etc/GMT+1
+<-02>2 America/Noronha Atlantic/South_Georgia Brazil/DeNoronha Etc/GMT+2
+<-03>3 America/Araguaina America/Argentina/Buenos_Aires America/Argentina/Catamarca America/Argentina/ComodRivadavia America/Argentina/Cordoba America/Argentina/Jujuy America/Argentina/La_Rioja America/Argentina/Mendoza America/Argentina/Rio_Gallegos America/Argentina/Salta America/Argentina/San_Juan America/Argentina/San_Luis America/Argentina/Tucuman America/Argentina/Ushuaia America/Asuncion America/Bahia America/Belem America/Buenos_Aires America/Catamarca America/Cayenne America/Cordoba America/Coyhaique America/Fortaleza America/Jujuy America/Maceio America/Mendoza America/Montevideo America/Paramaribo America/Punta_Arenas America/Recife America/Rosario America/Santarem America/Sao_Paulo Antarctica/Palmer Antarctica/Rothera Atlantic/Stanley Brazil/East Etc/GMT+3
+ACST-9:30ACDT,M10.1.0,M4.1.0/3 Australia/Adelaide Australia/Broken_Hill Australia/South Australia/Yancowinna
+<+0845>-8:45 Australia/Eucla
+AEST-10 Australia/Brisbane Australia/Lindeman Australia/Queensland
+<+1030>-10:30<+11>-11,M10.1.0,M4.1.0 Australia/LHI Australia/Lord_Howe
+AEST-10AEDT,M10.1.0,M4.1.0/3 Antarctica/Macquarie Australia/ACT Australia/Canberra Australia/Currie Australia/Hobart Australia/Melbourne Australia/NSW Australia/Sydney Australia/Tasmania Australia/Victoria
+ACST-9:30 Australia/Darwin Australia/North
+AWST-8 Australia/Perth Australia/West
+NST3:30NDT,M3.2.0,M11.1.0 America/St_Johns Canada/Newfoundland
+CST6 America/Bahia_Banderas America/Belize America/Chihuahua America/Costa_Rica America/Edmonton America/El_Salvador America/Guatemala America/Managua America/Merida America/Mexico_City America/Monterrey America/Regina America/Swift_Current America/Tegucigalpa America/Yellowknife Canada/Mountain Canada/Saskatchewan Mexico/General
+<-04>4<-03>,M9.1.6/24,M4.1.6/24 America/Santiago Chile/Continental
+<-06>6<-05>,M9.1.6/22,M4.1.6/22 Chile/EasterIsland Pacific/Easter
+EST5 America/Atikokan America/Cancun America/Cayman America/Coral_Harbour America/Jamaica America/Panama EST Jamaica
+EST5EDT,M3.2.0,M11.1.0 America/Detroit America/Fort_Wayne America/Grand_Turk America/Indiana/Indianapolis America/Indiana/Marengo America/Indiana/Petersburg America/Indiana/Vevay America/Indiana/Vincennes America/Indiana/Winamac America/Indianapolis America/Iqaluit America/Kentucky/Louisville America/Kentucky/Monticello America/Louisville America/Montreal America/Nassau America/New_York America/Nipigon America/Pangnirtung America/Port-au-Prince America/Thunder_Bay America/Toronto Canada/Eastern EST5EDT US/East-Indiana US/Eastern US/Michigan
+IST-1GMT0,M10.5.0,M3.5.0/1 Eire Europe/Dublin
+<-10>10 Etc/GMT+10 Pacific/Rarotonga Pacific/Tahiti
+<-11>11 Etc/GMT+11 Pacific/Niue
+<-12>12 Etc/GMT+12
+<-04>4 America/Boa_Vista America/Campo_Grande America/Caracas America/Cuiaba America/Guyana America/La_Paz America/Manaus America/Porto_Velho Brazil/West Etc/GMT+4
+<-05>5 America/Bogota America/Eirunepe America/Guayaquil America/Lima America/Porto_Acre America/Rio_Branco Brazil/Acre Etc/GMT+5
+<-06>6 Etc/GMT+6 Pacific/Galapagos
+<-07>7 Etc/GMT+7
+<-08>8 Etc/GMT+8 Pacific/Pitcairn
+<-09>9 Etc/GMT+9 Pacific/Gambier
+<+01>-1 Etc/GMT-1
+<+10>-10 Antarctica/DumontDUrville Asia/Ust-Nera Asia/Vladivostok Etc/GMT-10 Pacific/Chuuk Pacific/Port_Moresby Pacific/Truk Pacific/Yap
+<+11>-11 Asia/Magadan Asia/Sakhalin Asia/Srednekolymsk Etc/GMT-11 Pacific/Bougainville Pacific/Efate Pacific/Guadalcanal Pacific/Kosrae Pacific/Noumea Pacific/Pohnpei Pacific/Ponape
+<+12>-12 Asia/Anadyr Asia/Kamchatka Etc/GMT-12 Kwajalein Pacific/Fiji Pacific/Funafuti Pacific/Kwajalein Pacific/Majuro Pacific/Nauru Pacific/Tarawa Pacific/Wake Pacific/Wallis
+<+13>-13 Etc/GMT-13 Pacific/Apia Pacific/Enderbury Pacific/Fakaofo Pacific/Kanton Pacific/Tongatapu
+<+14>-14 Etc/GMT-14 Pacific/Kiritimati
+<+02>-2 Etc/GMT-2
+<+03>-3 Antarctica/Syowa Asia/Aden Asia/Amman Asia/Baghdad Asia/Bahrain Asia/Damascus Asia/Istanbul Asia/Kuwait Asia/Qatar Asia/Riyadh Etc/GMT-3 Europe/Istanbul Europe/Minsk Turkey
+<+04>-4 Asia/Baku Asia/Dubai Asia/Muscat Asia/Tbilisi Asia/Yerevan Etc/GMT-4 Europe/Astrakhan Europe/Samara Europe/Saratov Europe/Ulyanovsk Indian/Mahe Indian/Mauritius Indian/Reunion
+<+05>-5 Antarctica/Mawson Antarctica/Vostok Asia/Almaty Asia/Aqtau Asia/Aqtobe Asia/Ashgabat Asia/Ashkhabad Asia/Atyrau Asia/Dushanbe Asia/Oral Asia/Qostanay Asia/Qyzylorda Asia/Samarkand Asia/Tashkent Asia/Yekaterinburg Etc/GMT-5 Indian/Kerguelen Indian/Maldives
+<+06>-6 Asia/Bishkek Asia/Dacca Asia/Dhaka Asia/Kashgar Asia/Omsk Asia/Thimbu Asia/Thimphu Asia/Urumqi Etc/GMT-6 Indian/Chagos
+<+07>-7 Antarctica/Davis Asia/Bangkok Asia/Barnaul Asia/Ho_Chi_Minh Asia/Hovd Asia/Krasnoyarsk Asia/Novokuznetsk Asia/Novosibirsk Asia/Phnom_Penh Asia/Saigon Asia/Tomsk Asia/Vientiane Etc/GMT-7 Indian/Christmas
+<+08>-8 Antarctica/Casey Asia/Brunei Asia/Choibalsan Asia/Irkutsk Asia/Kuala_Lumpur Asia/Kuching Asia/Singapore Asia/Ulaanbaatar Asia/Ulan_Bator Etc/GMT-8 Singapore
+<+09>-9 Asia/Chita Asia/Dili Asia/Khandyga Asia/Yakutsk Etc/GMT-9 Pacific/Palau
+GMT0BST,M3.5.0/1,M10.5.0 Europe/Belfast Europe/Guernsey Europe/Isle_of_Man Europe/Jersey Europe/London GB GB-Eire
+GMT0 Africa/Abidjan Africa/Accra Africa/Bamako Africa/Banjul Africa/Bissau Africa/Conakry Africa/Dakar Africa/Freetown Africa/Lome Africa/Monrovia Africa/Nouakchott Africa/Ouagadougou Africa/Sao_Tome Africa/Timbuktu America/Danmarkshavn Atlantic/Reykjavik Atlantic/St_Helena Etc/GMT Etc/GMT+0 Etc/GMT-0 Etc/GMT0 Etc/Greenwich GMT GMT+0 GMT-0 GMT0 Greenwich Iceland
+HST10 HST Pacific/Honolulu Pacific/Johnston US/Hawaii
+HKT-8 Asia/Hong_Kong Hongkong
+<+0630>-6:30 Asia/Rangoon Asia/Yangon Indian/Cocos
+<+0330>-3:30 Asia/Tehran Iran
+NZST-12NZDT,M9.5.0,M4.1.0/3 Antarctica/McMurdo Antarctica/South_Pole NZ Pacific/Auckland
+MST7MDT,M3.2.0,M11.1.0 America/Boise America/Cambridge_Bay America/Ciudad_Juarez America/Denver America/Inuvik America/Shiprock MST7MDT Navajo US/Mountain
+CST-8 Asia/Chongqing Asia/Chungking Asia/Harbin Asia/Macao Asia/Macau Asia/Shanghai Asia/Taipei PRC ROC
+PST8PDT,M3.2.0,M11.1.0 America/Ensenada America/Los_Angeles America/Santa_Isabel America/Tijuana Mexico/BajaNorte PST8PDT US/Pacific
+<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45 NZ-CHAT Pacific/Chatham
+<-0930>9:30 Pacific/Marquesas
+<+11>-11<+12>,M10.1.0,M4.1.0/3 Pacific/Norfolk
+ChST-10 Pacific/Guam Pacific/Saipan
+WET0WEST,M3.5.0/1,M10.5.0 Atlantic/Canary Atlantic/Faeroe Atlantic/Faroe Atlantic/Madeira Europe/Lisbon Portugal WET
+AKST9AKDT,M3.2.0,M11.1.0 America/Anchorage America/Juneau America/Metlakatla America/Nome America/Sitka America/Yakutat US/Alaska
+HST10HDT,M3.2.0,M11.1.0 America/Adak America/Atka US/Aleutian
+MST7 America/Creston America/Dawson America/Dawson_Creek America/Fort_Nelson America/Hermosillo America/Mazatlan America/Phoenix America/Vancouver America/Whitehorse Canada/Pacific Canada/Yukon MST Mexico/BajaSur US/Arizona
+CST6CDT,M3.2.0,M11.1.0 America/Chicago America/Indiana/Knox America/Indiana/Tell_City America/Knox_IN America/Matamoros America/Menominee America/North_Dakota/Beulah America/North_Dakota/Center America/North_Dakota/New_Salem America/Ojinaga America/Rainy_River America/Rankin_Inlet America/Resolute America/Winnipeg CST6CDT Canada/Central US/Central US/Indiana-Starke
+SST11 Pacific/Midway Pacific/Pago_Pago Pacific/Samoa US/Samoa
+UTC0 Etc/UCT Etc/UTC Etc/Universal Etc/Zulu UCT UTC Universal Zulu
+MSK-3 Europe/Kirov Europe/Moscow Europe/Simferopol Europe/Volgograd W-SU
+"#

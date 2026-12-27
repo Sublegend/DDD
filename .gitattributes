@@ -1,0 +1,2 @@
+# Files keep the line endings of Linux, also on Windows: shell scripts, and scripts inside other files, break without them.
+* text=auto eol=lf

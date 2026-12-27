@@ -1,0 +1,3569 @@
+namespace ddd.server;
+
+pub struct HttpRequest {
+    method: str,
+    path: str,
+    query: str,
+    headers: Map<str, str>,
+    body: str,
+}
+
+pub struct ServerContext {
+    sock_path: str,
+    backup_dir: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    auth: ddd.auth.AuthConfig,
+    zone: ddd.zones.Zone, // whose clock cron times mean
+    zone_error: str,
+    place: ddd.offsite.Place, // where copies of the archives go
+}
+
+/// One thing to back up. Without a list of containers, a stack means those it has when its turn comes.
+pub struct BackupItem {
+    kind: str, // "container" | "stack"
+    name: str,
+    containers: Vec<str>,
+}
+
+pub enum JobWork {
+    Backup {
+        job_id: str,
+        items: Vec<BackupItem>,
+        schedule: Option<ddd.state.ScheduleItem>, // what it covers is looked up when its turn comes
+        opts: ddd.orchestrator.BackupOptions,
+        service_options: Vec<ddd.orchestrator.ServiceBackupOptions>,
+        keep: ddd.state.Keep,
+        actor_ip: str,
+        schedule_id: str,
+    }
+    Restore {
+        job_id: str,
+        req: ddd.restore.RestoreRequest,
+        actor_ip: str,
+    }
+    Drill {
+        job_id: str,
+        name: str,
+        actor_ip: str,
+    }
+    StackRestore {
+        job_id: str,
+        req: ddd.restore.StackRestoreRequest,
+        actor_ip: str,
+    }
+    Files {
+        job_id: str,
+        req: ddd.browse.FilesRequest,
+        actor_ip: str,
+    }
+    Fetch {
+        job_id: str,
+        name: str,
+        actor_ip: str,
+    }
+}
+
+/// Scheduled backups take turns. What someone starts by hand does not wait for them.
+pub struct JobQueues {
+    now: std.sync.Channel<JobWork>,
+    scheduled: std.sync.Channel<JobWork>,
+}
+
+fn push_jstr(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+/// A text as a JSON string, quotes included.
+fn jstr(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_jstr(mut b, s)
+    try { b.to_str()? } catch { _ => "\"\"" }
+}
+
+fn get_jstr(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// A value in a query, where a plus sign stands for a space.
+pub fn url_decode(s: str) -> str { decoded(s, true) }
+
+/// A part of a path, where a plus sign is one.
+pub fn url_decode_path(s: str) -> str { decoded(s, false) }
+
+fn decoded(s: str, plus_is_space: bool) -> str {
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if sb[i] == 37u8 && i + 2u64 < sb.len() {
+            let hi = hex_nibble(sb[i + 1u64])
+            let lo = hex_nibble(sb[i + 2u64])
+            if hi < 16u8 && lo < 16u8 {
+                out.push_byte((hi << 4u8) | lo)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(if plus_is_space && sb[i] == 43u8 { 32u8 } else { sb[i] })
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 97u8 + 10u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 65u8 + 10u8 }
+    else { 255u8 }
+}
+
+pub fn parse_http_request(raw: [u8]) -> Option<HttpRequest> {
+    let sep_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 3u64 < raw.len() {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            sep_idx = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let hdr_end = match sep_idx {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    let hdr_text = try { std.text.from_utf8_slice(raw[0..hdr_end])? } catch { _ => return .None }
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return .None }
+
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() != 3u64 || req_parts[0].is_empty() || req_parts[1].is_empty() || (req_parts[2] != "HTTP/1.1" && req_parts[2] != "HTTP/1.0") { return .None }
+    // A proxy in front may read an unclean request in another way than DDD does, and let something through that it
+    // should have stopped.
+    for line in lines {
+        let b: [u8] = line
+        for i in 0u64..b.len() { if (b[i] < 32u8 && b[i] != 9u8) || b[i] == 127u8 { return .None } }
+    }
+    for i in 1u64..lines.len() {
+        let name = try { lines[i].split_once(":")?.before.clone() } catch { _ => return .None }
+        if name.is_empty() || name.contains(" ") || name.contains("\t") { return .None }
+    }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let path = target.clone()
+    let query = ""
+    if target.contains("?") {
+        let qp = try { target.split_once("?")? } catch { _ => std.text.Pair { before: target, after: "" } }
+        path = qp.before
+        query = qp.after
+    }
+
+    let headers = Map.new<str, str>()
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line = lines[li]
+        if line.contains(":") {
+            let hp = try { line.split_once(":")? } catch { _ => { li = li + 1u64; continue } }
+            let hk = ddd.golden_record.ascii_lower(hp.before.trim())
+            let hv = hp.after.trim()
+            let earlier: Option<str> = try { .Some(headers.get_str(hk)?) } catch { _ => .None }
+            if earlier is .Some(e) {
+                // A proxy in front could read the other one, and then two programs disagree on what was asked.
+                if hk == "host" || hk == "content-length" || hk == "authorization" || hk == "origin" { return .None }
+                if hk == "cookie" { hv = "${e}; ${hv}" }
+            }
+            if hk == "transfer-encoding" { return .None }
+            if hk == "content-length" { let _ = try { std.num.parse_u64(hv)? } catch { _ => return .None } }
+            headers.insert(hk, hv)
+        }
+        li = li + 1u64
+    }
+
+    let body_start = hdr_end + 4u64
+    let body = if body_start < raw.len() {
+        try { std.text.from_utf8_slice(raw[body_start..raw.len()])? } catch { _ => "" }
+    } else {
+        ""
+    }
+
+    .Some(HttpRequest {
+        method: method,
+        path: path,
+        query: query,
+        headers: move headers,
+        body: body,
+    })
+}
+
+pub fn format_sse_frame(ev: ddd.state.SseEvent) -> str {
+    let json = std.json.encode(ev)
+    "id: ${ev.seq}\ndata: ${json}\n\n"
+}
+
+/// No other site may show DDD in a frame and have someone click in it, and a page of DDD loads nothing from elsewhere.
+const PAGE_RULES: str = "X-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n"
+
+/// Uploads and downloads at the same time. Each one keeps a request worker busy for as long as the client likes, so some
+/// workers are always left for everything else.
+const MAX_TRANSFERS: u64 = 6u64
+
+fn start_transfer(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> bool {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+        let free = st.transfers < MAX_TRANSFERS
+        if free { st.transfers = st.transfers + 1u64 }
+        free
+    }
+}
+
+fn end_transfer(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.transfers = st.transfers - 1u64 }
+}
+
+fn send_busy(fd: std.os.Fd) needs { std.sys.Net } {
+    send_json(fd, 503u64, "Service Unavailable", "{\"ok\":false,\"error\":\"${MAX_TRANSFERS} uploads or downloads are already running. Try again when one is done.\"}")
+}
+
+fn send_http(fd: std.os.Fd, status: u64, reason: str, content_type: str, extra_headers: str, body: [u8]) needs { std.sys.Net } {
+    let hdr = std.bytes.Bytes.with_capacity(256u64 + extra_headers.len())
+    hdr.push_str("HTTP/1.1 ")
+    hdr.push_u64(status)
+    hdr.push_str(" ")
+    hdr.push_str(reason)
+    hdr.push_str("\r\nContent-Type: ")
+    hdr.push_str(content_type)
+    hdr.push_str("\r\nContent-Length: ")
+    hdr.push_u64(body.len())
+    hdr.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n")
+    hdr.push_str(PAGE_RULES)
+    if !extra_headers.is_empty() {
+        hdr.push_str(extra_headers)
+    }
+    hdr.push_str("\r\n")
+    let _ = try { std.sys.Net.send(fd, hdr.view_of())? } catch { _ => return }
+    if !body.is_empty() {
+        let _ = try { std.sys.Net.send(fd, body)? } catch { _ => () }
+    }
+}
+
+fn send_json(fd: std.os.Fd, status: u64, reason: str, json_str: str) needs { std.sys.Net } {
+    let bb: [u8] = json_str
+    send_http(fd, status, reason, "application/json; charset=utf-8", "", bb)
+}
+
+fn send_json_cookie(fd: std.os.Fd, status: u64, reason: str, cookie_hdr: str, json_str: str) needs { std.sys.Net } {
+    let bb: [u8] = json_str
+    send_http(fd, status, reason, "application/json; charset=utf-8", cookie_hdr, bb)
+}
+
+/// A file that came out of an archive. It can have any name, and a browser must never open it as a page of DDD.
+fn send_taken_file(fd: std.os.Fd, file_path: str, name: str) needs { std.sys.Net, std.sys.Fs } {
+    send_file_as(fd, file_path, "application/octet-stream", "attachment; filename*=UTF-8''${ddd.docker_api.url_encode_segment(name)}")
+}
+
+fn send_file_stream(fd: std.os.Fd, file_path: str, download_name: str) needs { std.sys.Net, std.sys.Fs } {
+    send_file_as(fd, file_path, if ddd.posix.is_sealed_name(download_name) { "application/octet-stream" } else { "application/gzip" }, "attachment; filename=\"${download_name}\"")
+}
+
+/// Nothing has changed then, neither in memory nor on disk.
+fn send_not_saved(fd: std.os.Fd) needs { std.sys.Net } {
+    send_json(fd, 500u64, "Internal Server Error", "{\"ok\":false,\"error\":\"This could not be saved, so nothing has changed. The backup folder is full, not writable or not mounted\"}")
+}
+
+fn send_file_as(fd: std.os.Fd, file_path: str, content_type: str, disposition: str) needs { std.sys.Net, std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(file_path)?) } catch { _ => .None }
+    let st = match st_opt {
+        .Some(s) => s,
+        .None => {
+            send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":\"Archive not found\"}")
+            return
+        }
+    }
+    let f_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(file_path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { _ => .None }
+    let file_fd = match f_opt {
+        .Some(f) => move f,
+        .None => {
+            send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":\"Cannot open archive\"}")
+            return
+        }
+    }
+    defer std.sys.Fs.close_quiet(move file_fd)
+
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: ${content_type}\r\nContent-Disposition: ${disposition}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nCache-Control: no-store\r\nContent-Length: ${st.len}\r\nConnection: close\r\n\r\n"
+    let hb: [u8] = hdr
+    let sent_hdr = try { std.sys.Net.send(fd, hb)?; true } catch { _ => false }
+    if !sent_hdr { return }
+
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    while true {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some_max(file_fd, mut buf, 65536u64)? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+        let ok = try { std.sys.Net.send(fd, buf.view_of()[0..n])?; true } catch { _ => false }
+        if !ok { break }
+    }
+}
+
+fn is_request_authenticated(cfg: ddd.auth.AuthConfig, req: HttpRequest, now_epoch: u64) -> bool {
+    if !cfg.enabled { return true }
+    let cookie_hdr = try { req.headers.get_str("cookie")? } catch { _ => "" }
+    if cookie_hdr.is_empty() { return false }
+    let tok = ddd.auth.extract_cookie(cookie_hdr, "ddd_session")
+    ddd.auth.verify_session_token(cfg, tok, now_epoch)
+}
+
+pub fn sanitize_upload_filename(raw: str) -> Option<str> {
+    let decoded = url_decode(raw).trim()
+    if decoded.is_empty() || decoded.len() > 200u64 {
+        return .None
+    }
+    if decoded.contains("/") || decoded.contains("\\") || decoded.contains("..") {
+        return .None
+    }
+    let sb: [u8] = decoded
+    let i: u64 = 0u64
+    while i < sb.len() {
+        let c = sb[i]
+        // Reject NUL, control characters, quotes, shell metacharacters
+        if c < 32u8 || c == 127u8 || c == 34u8 || c == 39u8 || c == 59u8 || c == 60u8 || c == 62u8 || c == 124u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if ddd.posix.archive_ending(decoded).is_empty() {
+        return .None
+    }
+    if decoded.starts_with(".") {
+        return .None
+    }
+    .Some(decoded)
+}
+
+pub fn query_param(query: str, key: str) -> str {
+    let prefix = "${key}="
+    let parts = query.split("&")
+    for p in parts {
+        if p.starts_with(prefix) {
+            let v: view str = p[prefix.len()..p.len()]
+            return v.to_owned()
+        }
+    }
+    ""
+}
+
+/// Of several proxies in a row, the first one is what the browser talks to.
+pub fn came_over_https(forwarded_proto: str) -> bool { ddd.golden_record.ascii_lower(forwarded_proto.split(",")[0u64].trim()) == "https" }
+
+/// Does the caller want the answer when the work is done, instead of the number of a job?
+pub fn wants_to_wait(query: str) -> bool { query_param(query, "sync") == "1" || query_param(query, "wait") == "true" }
+
+/// A connection whose request has not fully arrived.
+struct Waiting {
+    raw_fd: i32,
+    data: std.bytes.Bytes,
+    since: u64,
+    need: u64, // bytes to wait for; 0 until the head is complete
+}
+
+/// A connection with a whole request head, and with the body too when that is small.
+struct Arrived {
+    raw_fd: i32,
+    data: std.bytes.Bytes,
+}
+
+const MAX_WAITING: u64 = 512u64
+const MAX_HEAD_BYTES: u64 = 65536u64
+const SMALL_BODY_BYTES: u64 = 16384u64
+const ARRIVAL_DEADLINE_NS: u64 = 10000000000u64
+
+fn find_head_end(s: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 3u64 < s.len() {
+        if s[i] == 13u8 && s[i + 1u64] == 10u8 && s[i + 2u64] == 13u8 && s[i + 3u64] == 10u8 { return .Some(i + 4u64) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn content_length(req: HttpRequest) -> u64 {
+    let cl = try { req.headers.get_str("content-length")? } catch { _ => return 0u64 }
+    try { std.num.parse_u64(cl)? } catch { _ => 0u64 }
+}
+
+/// How many bytes to wait for before a worker gets this request, once its head is complete.
+fn bytes_needed(data: [u8], from: u64) -> u64 {
+    let end = match find_head_end(data, from) { .Some(e) => e, .None => return 0u64 }
+    let body = match parse_http_request(data[0..end]) { .Some(req) => content_length(req), .None => 0u64 }
+    if body <= SMALL_BODY_BYTES { end + body } else { end }
+}
+
+/// How long an answer may wait for a client that has stopped reading.
+const SEND_PATIENCE_MS: i32 = 60000i32
+
+/// When too many clients are still sending, the one that has had the most time goes, not the newcomer.
+fn drop_oldest(mut waiting: Vec<Waiting>) needs { std.sys.Net } {
+    let w = try { waiting.remove(0u64)? } catch { _ => return }
+    std.sys.Net.close_quiet(std.os.from_raw(w.raw_fd))
+}
+
+/// All connections start here, in one task, so slow or silent clients never occupy the workers that answer requests.
+fn arrivals_loop(new_ch: std.sync.Channel<i32>, conn_ch: std.sync.Channel<Arrived>) needs { std.sys.Net, std.sys.Clock } {
+    let waiting = Vec.new<Waiting>()
+    let tmp = std.bytes.Bytes.with_capacity(16384u64)
+    while true {
+        if waiting.is_empty() {
+            let raw = try { new_ch.recv()? } catch { _ => return }
+            waiting.push(Waiting { raw_fd: raw, data: std.bytes.Bytes.new(), since: std.perf.now_ns(), need: 0u64 })
+        }
+        for _ in 0u64..MAX_WAITING {
+            let raw = match new_ch.try_recv() { .Ok(r) => r, .Err(_) => break }
+            if waiting.len() >= MAX_WAITING { drop_oldest(mut waiting) }
+            waiting.push(Waiting { raw_fd: raw, data: std.bytes.Bytes.new(), since: std.perf.now_ns(), need: 0u64 })
+        }
+        let kept = Vec.new<Waiting>()
+        let fresh = false
+        let now = std.perf.now_ns()
+        for w in move waiting {
+            let fd = std.os.from_raw(w.raw_fd)
+            // 1: more may come, 2: closed or broken
+            let state: u8 = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                tmp.clear()
+                if std.sys.Net.recv_upto(fd, mut tmp, 16384u64)? == 0u64 { 2u8 } else { 0u8 }
+            } catch {
+                e => if e.kind is std.sys.IoKind.WouldBlock { 1u8 } else { 2u8 }
+            }
+            if state == 0u8 {
+                let from = if w.data.len() > 3u64 { w.data.len() - 3u64 } else { 0u64 }
+                w.data.push_bytes(tmp.view_of())
+                if w.need == 0u64 { w.need = bytes_needed(w.data.view_of(), from) }
+            }
+            if state != 2u8 && w.need > 0u64 && w.data.len() >= w.need {
+                let blocking = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { std.sys.IoError { .. } => false }
+                if !blocking {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let raw = std.os.into_raw(move fd)
+                match conn_ch.try_send(Arrived { raw_fd: raw, data: move w.data }) {
+                    .Ok(_) => (),
+                    .Err(_) => std.sys.Net.close_quiet(std.os.from_raw(raw)),
+                }
+                continue
+            }
+            let age = if now > w.since { now - w.since } else { 0u64 }
+            if state == 2u8 || age > ARRIVAL_DEADLINE_NS || (w.need == 0u64 && w.data.len() > MAX_HEAD_BYTES) {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            w.raw_fd = std.os.into_raw(move fd)
+            if age < 50000000u64 { fresh = true }
+            kept.push(move w)
+        }
+        waiting = move kept
+        if !waiting.is_empty() { std.sys.Clock.sleep(std.time.millis(if fresh { 1i64 } else { 5i64 })) }
+    }
+}
+
+fn split_request(data: std.bytes.Bytes) -> Option<(HttpRequest, std.bytes.Bytes, u64)> {
+    let s = data.view_of()
+    let end = match find_head_end(s, 0u64) { .Some(e) => e, .None => return .None }
+    let req = match parse_http_request(s[0..end]) { .Some(r) => move r, .None => return .None }
+    let len = content_length(req)
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(s[end..s.len()])
+    .Some((move req, move rest, len))
+}
+
+const MAX_JSON_BODY: u64 = 4194304u64
+const BODY_DEADLINE_NS: u64 = 60000000000u64
+
+/// The rest of the body. None: it did not arrive as a whole. Half a request must not count as one.
+fn finish_read_body_str(fd: std.os.Fd, leftover: std.bytes.Bytes, content_len: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let want = if content_len > MAX_JSON_BODY { MAX_JSON_BODY } else { content_len }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let lv = leftover.view_of()
+    if !lv.is_empty() {
+        let take = if lv.len() > want { want } else { lv.len() }
+        buf.push_bytes(lv[0..take])
+    }
+    let tmp = std.bytes.Bytes.with_capacity(8192u64)
+    let since = std.perf.now_ns()
+    while buf.len() < want {
+        if std.perf.now_ns() - since > BODY_DEADLINE_NS { return .None }
+        tmp.clear()
+        let rem = want - buf.len()
+        let ask = if rem < 8192u64 { rem } else { 8192u64 }
+        let n = recv_idle(fd, mut tmp, ask, 10000u64)
+        if n == 0u64 { return .None }
+        buf.push_bytes(tmp.view_of()[0..n])
+    }
+    .Some(try { buf.to_str()? } catch { _ => "" })
+}
+
+/// Why there is no room for an upload of this size, empty when there is.
+pub fn upload_room(free: Option<u64>, size: u64) -> str {
+    let .Some(n) = free else { return "" }
+    if n >= 67108864u64 && n - 67108864u64 >= size { return "" }
+    "There is not enough free space in the backup folder: the file has ${size / 1048576u64} MB, and ${n / 1048576u64} MB are free"
+}
+
+/// Only a few uploads run at once, so one that hardly moves must not keep its place. Every minute has to bring 64 KiB.
+const UPLOAD_MINUTE_BYTES: u64 = 65536u64
+
+fn handle_archive_upload(
+    fd: std.os.Fd,
+    ctx: ServerContext,
+    req: HttpRequest,
+    role: ddd.auth.AuthRole,
+    leftover: std.bytes.Bytes,
+    content_len: u64,
+    now_s: u64,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ddd.posix.PosixPerm } {
+    if role == ddd.auth.AuthRole.Denied {
+        send_json(fd, 401u64, "Unauthorized", "{\"ok\":false,\"error\":\"Authentication required\"}")
+        return false
+    }
+    if role == ddd.auth.AuthRole.ReadOnly {
+        send_json(fd, 403u64, "Forbidden", "{\"ok\":false,\"error\":\"Read-only token cannot upload archives\"}")
+        return false
+    }
+    let raw_name = query_param(req.query, "filename")
+    let safe_name = match sanitize_upload_filename(raw_name) {
+        .Some(n) => n,
+        .None => {
+            send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid filename: must be a plain name that ends in .tar.gz, .tar.gz.age or .tar\"}")
+            return false
+        }
+    }
+    if content_len == 0u64 {
+        send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Empty upload body (Content-Length required)\"}")
+        return false
+    }
+
+    let final_path = "${ctx.backup_dir}/${safe_name}"
+    let taken = try { std.sys.Fs.exists(final_path)? } catch { _ => true }
+    if taken {
+        send_json(fd, 409u64, "Conflict", "{\"ok\":false,\"error\":\"An archive with this name is already here. Delete it first, or rename the file.\"}")
+        return false
+    }
+    let full = upload_room(ddd.posix.free_bytes(ctx.backup_dir), content_len)
+    if !full.is_empty() {
+        send_json(fd, 507u64, "Insufficient Storage", "{\"ok\":false,\"error\":\"${full}\"}")
+        return false
+    }
+    let work = ddd.restore.begin_work(ctx.backup_dir)
+    defer ddd.restore.end_turn(work)
+    let tmp_path = "${final_path}.upload_${now_s}_${std.perf.now_ns()}.tmp"
+    let out_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        _ => .None
+    }
+    let out_fd = match out_opt {
+        .Some(f) => move f,
+        .None => {
+            send_json(fd, 500u64, "Internal Server Error", "{\"ok\":false,\"error\":\"Failed to create temp file in /backups\"}")
+            return false
+        }
+    }
+
+    let written: u64 = 0u64
+    let ok_write = true
+    let lv = leftover.view_of()
+    if !lv.is_empty() {
+        let take = if lv.len() > content_len { content_len } else { lv.len() }
+        let w = try { std.sys.Fs.write_all(out_fd, lv[0..take])?; true } catch { _ => false }
+        if w { written = written + take } else { ok_write = false }
+    }
+
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let slow = false
+    let minute = std.perf.now_ns()
+    let before = written
+    while ok_write && written < content_len {
+        chunk.clear()
+        if std.perf.now_ns() - minute >= 60000000000u64 {
+            if written - before < UPLOAD_MINUTE_BYTES { slow = true; ok_write = false; break }
+            minute = std.perf.now_ns()
+            before = written
+        }
+        let rem = content_len - written
+        let want = if rem < 65536u64 { rem } else { 65536u64 }
+        let n = recv_idle(fd, mut chunk, want, 60000u64)
+        if n == 0u64 {
+            ok_write = false
+            break
+        }
+        let w = try { std.sys.Fs.write_all(out_fd, chunk.view_of()[0..n])?; true } catch { _ => false }
+        if w { written = written + n } else { ok_write = false }
+    }
+
+    let closed = try { std.sys.Fs.close(move out_fd)?; true } catch { _ => false }
+    if !ok_write || !closed || written != content_len {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        if slow {
+            send_json(fd, 408u64, "Request Timeout", "{\"ok\":false,\"error\":\"The upload hardly moved for a minute, so it was ended\"}")
+            return false
+        }
+        send_json(fd, 500u64, "Internal Server Error", "{\"ok\":false,\"error\":\"Upload stream truncated or write failed\"}")
+        return false
+    }
+
+    if !ddd.orchestrator.install_new(tmp_path, final_path) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        if try { std.sys.Fs.exists(final_path)? } catch { _ => false } {
+            send_json(fd, 409u64, "Conflict", "{\"ok\":false,\"error\":\"An archive with this name appeared during the upload. Rename the file and try again.\"}")
+            return false
+        }
+        send_json(fd, 500u64, "Internal Server Error", "{\"ok\":false,\"error\":\"Failed atomic rename into /backups\"}")
+        return false
+    }
+
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"ok\":true,\"filename\":")
+    push_jstr(mut b, safe_name)
+    b.push_str(",\"size_bytes\":")
+    b.push_u64(written)
+    b.push_str("}")
+    let js = try { b.to_str()? } catch { _ => "{\"ok\":true}" }
+    send_json(fd, 200u64, "OK", js)
+    true
+}
+
+// ============================================================================
+// State Helpers (named fns so fork never holds inline closures)
+// ============================================================================
+
+fn state_alloc_job(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    kind: str,
+    target: str,
+    now_epoch: u64,
+) -> str {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
+        let id = "job_${now_epoch}_${st.next_job_seq}"
+        st.next_job_seq = st.next_job_seq + 1u64
+        let rec = ddd.state.JobRecord {
+            id: id.clone(),
+            kind: kind.clone(),
+            target: target.clone(),
+            status: "queued",
+            progress_pct: 5u64,
+            stage: "Queued",
+            started_epoch: now_epoch,
+        }
+        let rec_json = std.json.encode(rec)
+        ddd.state.upsert_job(mut st, move rec)
+        let _ = ddd.state.push_event(mut st, "job_update", id.clone(), "Queued ${kind} for ${target}", rec_json, now_epoch)
+        id
+    }
+}
+
+fn state_update_job(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    move job: ddd.state.JobRecord,
+    event_type: str,
+    message: str,
+    now_epoch: u64,
+) {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        let jid = job.id.clone()
+        let jjson = std.json.encode(job)
+        ddd.state.upsert_job(mut st, move job)
+        let _ = ddd.state.push_event(mut st, event_type, jid, message, jjson, now_epoch)
+    }
+}
+
+fn state_record_history(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    backup_dir: str,
+    entry: ddd.state.HistoryEntry,
+) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        let _ = st.can_save(backup_dir) && ddd.state.append_history(backup_dir, entry)
+        st.history.push(entry.clone())
+        st.made.count(entry)
+        if st.history.len() > ddd.state.MAX_HISTORY { let _ = try { st.history.remove(0u64)?; true } catch { _ => false } }
+    }
+}
+
+fn state_record_audit(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    backup_dir: str,
+    action: str,
+    actor_ip: str,
+    target: str,
+    ok: bool,
+    detail: str,
+    now_s: u64,
+) needs { std.sys.Fs } {
+    // Anyone can cause these without a login. A flood of them counts once a minute.
+    if action == "csrf_blocked" || action == "host_blocked" || action == "login_locked" {
+        let repeated = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+            for e in st.audit { if e.action == action && e.timestamp_epoch + 60u64 > now_s { return true } }
+            false
+        }
+        if repeated { return }
+    }
+    let entry = ddd.state.AuditEntry {
+        timestamp_epoch: now_s,
+        timestamp_iso: ddd.posix.format_epoch_iso(now_s),
+        action: action.clone(),
+        actor_ip: actor_ip.clone(),
+        target: ddd.posix.clip(target, 200u64),
+        ok: ok,
+        detail: ddd.posix.clip(detail, 500u64),
+    }
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        let _ = st.can_save(backup_dir) && ddd.state.append_audit(backup_dir, entry)
+        st.audit.push(entry.clone())
+        if st.audit.len() > 250u64 {
+            let trimmed = Vec.with_capacity<ddd.state.AuditEntry>(200u64)
+            let i = st.audit.len() - 200u64
+            while i < st.audit.len() {
+                trimmed.push(st.audit[i].clone())
+                i = i + 1u64
+            }
+            st.audit = move trimmed
+        }
+    }
+}
+
+/// What is noted about the archives that are still there, as a JSON object by file name.
+fn notes_json(items: Vec<ddd.orchestrator.BackupArchiveItem>, notes: Map<str, str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    let first = true
+    for it in items {
+        let v = try { notes.get_str(it.filename)?.clone() } catch { _ => continue }
+        if !first { b.push_str(",") }
+        first = false
+        push_jstr(mut b, it.filename)
+        b.push_str(":")
+        push_jstr(mut b, v)
+    }
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+/// Which archives were found intact or damaged, as long as the file is still the one that was checked.
+fn checks_json(backup_dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, checks: Map<str, str>) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    let first = true
+    for it in items {
+        let noted = try { checks.get_str(it.filename)?.clone() } catch { _ => continue }
+        let stamp = ddd.state.check_stamp(backup_dir, it.filename)
+        if ddd.state.check_result(noted, stamp) is .Some(ok) {
+            if !first { b.push_str(",") }
+            first = false
+            push_jstr(mut b, it.filename)
+            b.push_str(if ok { ":true" } else { ":false" })
+        }
+    }
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+/// `/ddd mcp` is a process of its own and leaves what it knows about archives in the same files. Take that over, so that
+/// it is shown, and not lost when this process writes the files again.
+fn state_adopt_notes(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, backup_dir: str) needs { std.sys.Fs } {
+    let scopes = ddd.state.load_scopes(backup_dir)
+    let checks = ddd.state.load_checks(backup_dir)
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        ddd.state.adopt_notes(mut st.scope_cache, scopes)
+        ddd.state.adopt_notes(mut st.verified, checks)
+    }
+}
+
+/// Remember the result of a check, also after a restart. `stamp` is the file as it was before the check began.
+fn state_record_check(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    backup_dir: str,
+    filename: str,
+    stamp: str,
+    ok: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if stamp.is_empty() { return }
+    state_adopt_notes(st_shared, backup_dir)
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        st.verified.insert(filename.clone(), ddd.state.check_note(ok, stamp))
+        if !st.can_save(backup_dir) { return }
+        ddd.state.note_read_at(backup_dir, filename, ddd.posix.now_epoch_secs())
+        let _ = ddd.state.save_checks(backup_dir, st.verified)
+    }
+}
+
+/// Put a finished archive in the catalog. A new archive has always just been verified.
+fn state_record_archive(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    backup_dir: str,
+    filename: str,
+    status: str,
+    scope: str,
+    schedule_id: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if filename.is_empty() { return }
+    state_adopt_notes(st_shared, backup_dir)
+    if !schedule_id.is_empty() {
+        std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+            st.made_by.insert(filename.clone(), schedule_id.clone())
+            for s in st.schedules.clone() { if s.id == schedule_id { st.job_titles.insert(filename.clone(), ddd.state.job_title(s)) } }
+            let _ = st.can_save(backup_dir) && ddd.state.save_made_by(backup_dir, st.made_by)
+            let _ = st.can_save(backup_dir) && ddd.state.save_job_titles(backup_dir, st.job_titles)
+        }
+    }
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        st.scope_cache.insert(filename.clone(), ddd.state.catalog_scope(status, scope))
+        st.offsite_wake = true
+        let _ = st.can_save(backup_dir) && ddd.state.save_scopes(backup_dir, st.scope_cache)
+    }
+    state_record_check(st_shared, backup_dir, filename, ddd.state.check_stamp(backup_dir, filename), true)
+}
+
+/// Note how a scheduled backup ended, and leave word for the monitor of the job and the address in the settings.
+fn state_finish_schedule(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    backup_dir: str,
+    schedule_id: str,
+    raw_status: str,
+    error: str,
+    warnings: Vec<str>,
+    again: Option<Vec<str>>, // what another try could mend, an empty list for all of it
+    unsettled: str,
+    zone: ddd.zones.Zone,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if schedule_id.is_empty() { return 0u64 }
+    // Nobody wanted this job to end. The next start finds it still under way, and says that it was cut off.
+    if error == ddd.orchestrator.CANCELLED && is_stopping(st_shared) { return 0u64 }
+    let status = if error == ddd.orchestrator.CANCELLED { "cancelled" } else { raw_status.clone() }
+    let detail = if status == "complete" || status == "cancelled" { "" } else if !error.is_empty() { error.clone() } else if !warnings.is_empty() { warnings[warnings.len() - 1u64].clone() } else { "no reason given" }
+    let now_s = ddd.posix.now_epoch_secs()
+    let (retry_at, all) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (u64, Vec<ddd.state.ScheduleItem>) =>
+        let at = if status == "cancelled" || status == "complete" { 0u64 } else {
+            match again {
+                .Some(failed) => ddd.state.plan_retry(mut st.schedules, schedule_id, failed, status, detail, unsettled, now_s, zone),
+                .None => 0u64,
+            }
+        }
+        if at == 0u64 {
+            let (last, why) = ddd.state.final_result(st.schedules, schedule_id, status, detail)
+            status = last
+            detail = why
+            ddd.state.finish_schedule(mut st.schedules, schedule_id, status, detail, now_s)
+        }
+        let _ = st.can_save(backup_dir) && ddd.state.save_schedules(backup_dir, st.schedules)
+        (at, st.schedules.clone())
+    }
+    if retry_at > 0u64 { return retry_at }
+    let settings = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> ddd.state.AppSettings => st.settings.clone() }
+    if status == "cancelled" { return 0u64 }
+    let name = ""
+    let ping = ""
+    for s in all { if s.id == schedule_id { name = ddd.state.job_title(s); ping = s.ping_url.clone() } }
+    let (title, text) = if status == "complete" { ("DDD backup complete", "The backup job '${name}' is complete and verified.") }
+        else if status == "partial" { ("DDD backup incomplete", "The backup job '${name}' is incomplete: ${detail}") }
+        else { ("DDD backup FAILED", "The backup job '${name}' failed: ${detail}") }
+    let short = ddd.posix.clip(text, 1500u64)
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        ddd.notify.queue(mut st.outbox, ddd.notify.Outgoing { kind: if status == "complete" { "ok" } else { "fail" }, job: name.clone(), url: ping.clone(), auth: "", title: title.clone(), text: short.clone(), tries: 0u64, not_before: 0u64 })
+        if status == "complete" && settings.notify_on != "all" { return }
+        ddd.notify.queue(mut st.outbox, ddd.notify.Outgoing { kind: "message", job: name.clone(), url: settings.notify_url.clone(), auth: settings.notify_auth.clone(), title: title.clone(), text: short.clone(), tries: 0u64, not_before: 0u64 })
+    }
+    0u64
+}
+
+/// Sends what is in the outbox, one after the other, so that no backup waits for a slow server.
+fn outbox_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, std.sys.Random } {
+    while true {
+        let now_s = ddd.posix.now_epoch_secs()
+        let next = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<ddd.notify.Outgoing> => ddd.notify.take_due(mut st.outbox, now_s) }
+        let .Some(o) = next else {
+            std.sys.Clock.sleep(std.time.seconds(1i64))
+            continue
+        }
+        let (err, may_help) = ddd.notify.send(o, ctx.self_cfg.ca_file)
+        if err.is_empty() { continue }
+        let later = ddd.posix.now_epoch_secs()
+        let over = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool => ddd.notify.put_back(mut st.outbox, o.clone(), may_help, later) }
+        // Not every monitor wants to know when a job starts.
+        if over && o.kind != "start" {
+            let what = if o.kind == "message" { "message" } else { "heartbeat" }
+            state_record_audit(st_shared, ctx.backup_dir, "notify", "ddd", o.job, false, "The ${what} could not be sent: ${err}", later)
+        }
+    }
+}
+
+/// Why the backup folder cannot be used now; empty when it can. Once it is back after a start without it, what is kept
+/// in it is loaded first, so that nothing of it is overwritten, and what was cut off is put right.
+fn folder_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> str needs { ddd.crypt.Keys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let bad = ddd.mount_guard.problem(ctx.self_cfg)
+    if !bad.is_empty() { return bad }
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        if !st.not_loaded { return }
+        st.not_loaded = false
+        // Everyone else waits for the lock, so no backup has begun yet.
+        recover(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, mut st)
+    }
+    ""
+}
+
+/// What a start does with the backup folder, as soon as it is there. A command in another container, or another DDD, can
+/// be at work in it. Then what looks cut off may be theirs, and `make_up_for` puts it right when they are done.
+fn recover(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_dir: str, mut st: ddd.state.AppState) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
+    let old = ddd.docker_api.unfinished_in(backup_dir)
+    let (alone, work) = ddd.restore.turn_if_free(backup_dir, "work")
+    let done: Option<Vec<(str, bool, str, str)>> = if alone { put_right(sock_path, self_cfg, backup_dir, old) } else { .None }
+    let said = Vec.new<(str, bool, str, str)>()
+    if done is .Some(lines) {
+        said = lines
+        st.owed = ddd.hooks.left_over(backup_dir)
+    } else {
+        st.put_off = .Some(old)
+    }
+    ddd.restore.end_turn(work)
+    ddd.state.load_saved(mut st, backup_dir)
+    let now_s = ddd.posix.now_epoch_secs()
+    for (action, ok, target, detail) in said {
+        let entry = ddd.state.AuditEntry { timestamp_epoch: now_s, timestamp_iso: ddd.posix.format_epoch_iso(now_s), action: action.clone(), actor_ip: "ddd", target: target.clone(), ok: ok, detail: detail.clone() }
+        let _ = ddd.state.append_audit(backup_dir, entry)
+        st.audit.push(entry)
+    }
+}
+
+/// Undo or finish what was cut off, while nobody else works in the backup folder. Returns lines for the audit log. None:
+/// a worker of someone else is still there, and has the volumes in use, so this has to be done again a little later.
+fn put_right(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_dir: str, old: Vec<str>) -> Option<Vec<(str, bool, str, str)>> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
+    let said = Vec.new<(str, bool, str, str)>()
+    // A command that was killed leaves its worker running. That one still writes, and has the volumes in use.
+    let _ = ddd.docker_api.cleanup_orphans(sock_path, "")
+    if ddd.docker_api.others_have_workers(sock_path, self_cfg.self_container_id) { return .None }
+    ddd.docker_api.delete_unfinished(old)
+    // Older versions of DDD hold only this lock while they restore. The next restore ends the older ones.
+    let (free, lock) = ddd.restore.turn_if_free(backup_dir)
+    let ended = if free { ddd.restore.end_interrupted(sock_path, self_cfg) } else { [] }
+    ddd.restore.end_turn(lock)
+    for line in ddd.orchestrator.resume_interrupted(sock_path, backup_dir) { said.push(("backup", !line.starts_with("Could not"), "", "${line} (left over from an interrupted backup)")) }
+    for (ok, target, detail) in ended { said.push(("restore", ok, target.clone(), detail.clone())) }
+    ddd.orchestrator.clear_cancel(backup_dir, "")
+    .Some(said)
+}
+
+/// What a start had to put off, as soon as nobody works in the backup folder any more.
+fn catch_up(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
+    let waiting = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<Vec<str>> => st.put_off.clone() }
+    let .Some(old) = waiting else { return }
+    if !folder_problem(ctx, st_shared).is_empty() { return }
+    let (alone, work) = ddd.restore.turn_if_free(ctx.backup_dir, "work")
+    if alone {
+        let .Some(said) = put_right(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, old) else { ddd.restore.end_turn(work); return }
+        let owed = ddd.hooks.left_over(ctx.backup_dir)
+        std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+            st.put_off = .None
+            st.owed = owed.clone()
+        }
+        for (action, ok, target, detail) in said { state_record_audit(st_shared, ctx.backup_dir, action, "ddd", target, ok, detail, ddd.posix.now_epoch_secs()) }
+    }
+    ddd.restore.end_turn(work)
+}
+
+fn current_problems(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, now_s: u64) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ddd.crypt.Keys } {
+    let bad = folder_problem(ctx, st_shared)
+    if !bad.is_empty() { return [bad].to_vec() }
+    let no_key = ddd.crypt.Keys.problem()
+    if !no_key.is_empty() { return ["No backups are made: ${no_key}"].to_vec() }
+    let (all, checks, copies, settings, failed) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Vec<str>, Map<str, str>, ddd.offsite.Memory, ddd.state.AppSettings, Vec<ddd.state.DrillRecord>) =>
+        let all = ddd.state.schedule_problems(st.schedules, now_s)
+        let away = ddd.offsite.problem(ctx.place, st.offsite)
+        if !away.is_empty() { all.push(away) }
+        let failed = Vec.new<ddd.state.DrillRecord>()
+        for d in st.drills { if !d.ok { failed.push(d.clone()) } }
+        (all, st.verified.clone(), st.offsite.clone(), st.settings.clone(), failed)
+    }
+    let noted = Vec.new<str>()
+    checks.for_each { (name: str, note: str) -> () => if note.starts_with("bad ") { noted.push(name.clone()) } }
+    let bad_ones = ddd.care.damaged(ctx.backup_dir, noted, checks)
+    if !bad_ones.is_empty() {
+        let away = Vec.new<str>()
+        if ctx.place.usable() {
+            for it in ddd.orchestrator.list_backup_archives(ctx.backup_dir) {
+                if bad_ones.contains(it.filename) && copies.has(it.filename, it.size_bytes) { away.push(it.filename.clone()) }
+            }
+        }
+        all.push(ddd.care.damage_problem(bad_ones, away))
+    }
+    if settings.drill_every_days > 0u64 && !failed.is_empty() {
+        let there = Vec.new<str>()
+        for it in ddd.orchestrator.list_backup_archives(ctx.backup_dir) { there.push("${it.kind}:${it.target_name}") }
+        for p in ddd.care.drill_problems(failed, settings.drill_skip, there) { all.push(p.clone()) }
+    }
+    all
+}
+
+/// Send a message to the address in the settings. Good news goes only to those who asked for all of it.
+fn state_tell(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job: str, good: bool, title: str, text: str) {
+    let short = ddd.posix.clip(text, 1500u64)
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        if good && st.settings.notify_on != "all" { return }
+        ddd.notify.queue(mut st.outbox, ddd.notify.Outgoing { kind: "message", job: job.clone(), url: st.settings.notify_url.clone(), auth: st.settings.notify_auth.clone(), title: title.clone(), text: short.clone(), tries: 0u64, not_before: 0u64 })
+    }
+}
+
+/// Read one archive again. Only a new finding is worth a message; a good archive leaves nothing but the time. Returns
+/// whether it could be read.
+fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem, was_bad: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let started = ddd.posix.now_epoch_secs()
+    let no_room = ddd.care.room_error(ctx.backup_dir, items, it)
+    if !no_room.is_empty() {
+        state_record_audit(st_shared, ctx.backup_dir, "verify", "ddd", it.filename, false, no_room, started)
+        return false
+    }
+    let stamp = ddd.state.check_stamp(ctx.backup_dir, it.filename)
+    let scan = ddd.restore.check_archive(ctx.backup_dir, it.filename)
+    // Deleted while it was being read, or the whole folder is gone: that says nothing about the archive.
+    if !(try { std.sys.Fs.exists(it.path)? } catch { _ => false }) || !folder_problem(ctx, st_shared).is_empty() { return false }
+    let end_s = ddd.posix.now_epoch_secs()
+    if scan.locked || stamp != ddd.state.check_stamp(ctx.backup_dir, it.filename) {
+        ddd.state.note_read_at(ctx.backup_dir, it.filename, end_s)
+        return true
+    }
+    state_record_check(st_shared, ctx.backup_dir, it.filename, stamp, scan.ok)
+    if scan.ok || was_bad { return true }
+    let msg = "The regular check found this backup damaged: ${scan.error}"
+    state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+        id: "care_${end_s}",
+        kind: "verify",
+        target: it.target_name.clone(),
+        ok: false,
+        archive_name: it.filename.clone(),
+        size_bytes: it.size_bytes,
+        files_count: scan.files_verified,
+        duration_ms: (end_s - started) * 1000u64,
+        timestamp_epoch: end_s,
+        timestamp_iso: ddd.posix.format_epoch_iso(end_s),
+        message: msg,
+    })
+    state_tell(st_shared, it.target_name, false, "DDD found a damaged backup", "The backup '${it.filename}' failed its regular check and may not be restorable: ${scan.error}. Make a new full backup, and look at the disk if this happens again.")
+    true
+}
+
+/// Restore one archive for a test, remove the copy, and note how it went. The one worker for scheduled backups does
+/// this, so there is never more than one drill, and none while a scheduled backup is made.
+fn run_drill_job(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job_id: str, name: str, actor: str, now_s: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    let found: Option<ddd.orchestrator.BackupArchiveItem> = .None
+    for it in ddd.orchestrator.list_backup_archives(ctx.backup_dir) { if it.filename == name { found = .Some(it.clone()) } }
+    let target = match found { .Some(it) => it.target_name.clone(), .None => name.clone() }
+    let internet = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool => st.settings.drill_internet }
+    let job = ddd.state.JobRecord { id: job_id.clone(), kind: "drill", target: target.clone(), status: "running", progress_pct: 10u64, stage: "Checking the archive", started_epoch: now_s, archive_name: name.clone() }
+    state_update_job(st_shared, job.clone(), "job_update", "Testing the restore of ${target}", now_s)
+    let (ok, message) = match found {
+        .Some(it) => ddd.care.run_drill(ctx.sock_path, ctx.self_cfg, it, internet) { (pct: u64, stage: str) -> () =>
+            let now = job.clone()
+            now.progress_pct = pct
+            now.stage = stage.clone()
+            state_update_job(st_shared, now, "job_update", "Testing the restore of ${target}: ${stage}", now_s)
+        },
+        .None => (false, "The backup is not there any more"),
+    }
+    let end_s = ddd.posix.now_epoch_secs()
+    if found is .Some(it) {
+        std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+            let keep = Vec.new<ddd.state.DrillRecord>()
+            for d in st.drills { if d.kind != it.kind || d.target != it.target_name { keep.push(d.clone()) } }
+            keep.push(ddd.state.DrillRecord { kind: it.kind.clone(), target: it.target_name.clone(), archive_name: it.filename.clone(), ok: ok, message: message.clone(), at_epoch: end_s, duration_s: end_s - now_s })
+            st.drills = keep
+            let _ = st.can_save(ctx.backup_dir) && ddd.state.save_drills(ctx.backup_dir, st.drills)
+        }
+        if actor == "ddd" {
+            state_tell(st_shared, target, ok, if ok { "DDD restore test passed" } else { "DDD restore test FAILED" }, if ok { "The newest backup of '${target}' was restored for a test, and it works: ${message}." } else { "The newest backup of '${target}' was restored for a test, and that failed: ${message}" })
+        }
+    }
+    let done = job.clone()
+    done.status = job_status(ok, "")
+    done.progress_pct = 100u64
+    done.stage = if ok { "Complete" } else { "Failed" }
+    done.finished_epoch = end_s
+    done.error = if ok { "" } else { message.clone() }
+    state_update_job(st_shared, done, if ok { "restore_done" } else { "job_failed" }, if ok { "The restore test of ${target} passed" } else { "The restore test of ${target} failed: ${message}" }, end_s)
+    state_record_audit(st_shared, ctx.backup_dir, "drill", actor, target, ok, "archive=${name}", end_s)
+    state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+        id: job_id.clone(),
+        kind: "drill",
+        target: target,
+        ok: ok,
+        archive_name: name.clone(),
+        size_bytes: 0u64,
+        files_count: 0u64,
+        duration_ms: (end_s - now_s) * 1000u64,
+        timestamp_epoch: end_s,
+        timestamp_iso: ddd.posix.format_epoch_iso(end_s),
+        message: message,
+    })
+}
+
+/// Looks after the backups while nothing else is going on, one archive after the other.
+fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, scheduled: std.sync.Channel<JobWork>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let more = false
+    let tried = Map.new<str, u64>()
+    while true {
+        std.sys.Clock.sleep(std.time.seconds(if more { 1i64 } else { 30i64 }))
+        more = false
+        if !folder_problem(ctx, st_shared).is_empty() || !ddd.crypt.Keys.problem().is_empty() { continue }
+        let (busy, settings, checks) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, ddd.state.AppSettings, Map<str, str>) =>
+            let busy = false
+            for j in st.jobs { if j.status == "queued" || j.status == "running" { busy = true } }
+            (busy, st.settings.clone(), st.verified.clone())
+        }
+        if busy { continue }
+        let items = ddd.orchestrator.list_backup_archives(ctx.backup_dir)
+        if settings.verify_every_days > 0u64 {
+            let known = Vec.new<str>()
+            for it in items {
+                let noted = try { checks.get_str(it.filename)?.clone() } catch { _ => continue }
+                if ddd.state.check_result(noted, ddd.state.check_stamp(ctx.backup_dir, it.filename)) is .Some(_) { known.push(it.filename.clone()) }
+            }
+            if ddd.care.next_check(ddd.care.not_tried(items, tried, ddd.posix.now_epoch_secs()), ddd.state.load_read_at(ctx.backup_dir), known, settings.verify_every_days, ddd.posix.now_epoch_secs()) is .Some(it) {
+                let was_bad = !ddd.care.damaged(ctx.backup_dir, [it.filename.clone()].to_vec(), checks).is_empty()
+                tried.insert(it.filename.clone(), ddd.posix.now_epoch_secs())
+                more = read_again(ctx, st_shared, items, it, was_bad)
+                continue
+            }
+        }
+        let (scopes, done) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Map<str, str>, Vec<ddd.state.DrillRecord>) => (st.scope_cache.clone(), st.drills.clone()) }
+        let now_s = ddd.posix.now_epoch_secs()
+        if ddd.care.next_drill(items, scopes, done, settings.drill_every_days, settings.drill_skip, now_s) is .Some(it) {
+            let jid = state_alloc_job(st_shared, "drill", it.filename, now_s)
+            let _ = enqueue_job(st_shared, ctx.backup_dir, scheduled, JobWork.Drill { job_id: jid.clone(), name: it.filename.clone(), actor_ip: "ddd" }, jid, "drill", it.filename, now_s)
+        }
+    }
+}
+
+fn state_set_offsite(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, backup_dir: str, m: ddd.offsite.Memory, asked: Vec<str>, looked: u64) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        let next = m.clone()
+        // Somebody asked for another look during this step
+        if st.offsite.looked == 0u64 && looked > 0u64 { next.looked = 0u64 }
+        // What a job deleted meanwhile
+        for name in st.offsite.to_delete { if !asked.contains(name) { next.to_delete.push(name.clone()) } }
+        st.offsite = next
+        let _ = st.can_save(backup_dir) && ddd.state.save_offsite(backup_dir, st.offsite)
+    }
+}
+
+fn state_set_sent(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, n: u64) {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.offsite_sent = n }
+}
+
+/// Note how much has gone out, every few MiB. Answers whether the archive is still there.
+fn upload_goes_on(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, n: u64, path: str, mut last: u64) -> bool needs { std.sys.Fs } {
+    if n < last + 4194304u64 { return true }
+    last = n
+    state_set_sent(st_shared, n)
+    try { std.sys.Fs.exists(path)? } catch { _ => true }
+}
+
+/// Copies every archive to the offsite storage, one request after the other, and tells the user when that does not work.
+fn offsite_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, std.sys.Random, ddd.crypt.Keys } {
+    if !ctx.place.usable() { return }
+    let loaded = false
+    let idle = false
+    let seen_config = ""
+    // About 140 certificates, so not read again for each part of an upload. After an error they are, as somebody may have changed them.
+    let roots = tls.TrustStore.new()
+    let have_roots = false
+    while true {
+        if idle {
+            for _ in 0u64..15u64 {
+                let woken = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+                    let w = st.offsite_wake
+                    st.offsite_wake = false
+                    w
+                }
+                if woken { break }
+                std.sys.Clock.sleep(std.time.seconds(1i64))
+            }
+        }
+        idle = true
+        if !folder_problem(ctx, st_shared).is_empty() { continue }
+        if !loaded {
+            state_set_offsite(st_shared, ctx.backup_dir, ddd.offsite.load_memory(ctx.backup_dir, ctx.place), [], 0u64)
+            loaded = true
+        }
+        let now_s = ddd.posix.now_epoch_secs()
+        let (m, at_home, settings) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (ddd.offsite.Memory, Vec<str>, ddd.state.AppSettings) => (st.offsite.clone(), ddd.state.left_at_home(st), st.settings.clone()) }
+        if m.next_try > now_s { continue }
+        let asked = m.to_delete.clone()
+        let looked = m.looked
+        let before = m.copies.len()
+        let why = ""
+        if !have_roots {
+            let (fresh, trouble) = ddd.offsite.load_roots(ctx.place)
+            roots = move fresh
+            why = trouble
+            have_roots = why.is_empty()
+        }
+        let items = ddd.orchestrator.list_backup_archives(ctx.backup_dir)
+        let there = false
+        for it in items { if it.filename == m.half.name { there = true } }
+        let kept = ""
+        let gone = ""
+        if !why.is_empty() {
+            m.failed(why, true, now_s)
+        } else if m.wants_look(now_s) {
+            ddd.offsite.look(ctx.place, roots, mut m, now_s)
+        } else if !m.half.name.is_empty() && !there {
+            ddd.offsite.give_up_half(ctx.place, roots, mut m)
+        } else {
+            let todo = ddd.offsite.waiting(items, m, at_home)
+            if !todo.is_empty() {
+                let last: u64 = 0u64
+                ddd.offsite.advance(ctx.place, roots, mut m, todo[0u64], now_s) { (n: u64) -> bool => upload_goes_on(st_shared, n, todo[0u64].path, mut last) }
+                state_set_sent(st_shared, 0u64)
+                // Deleted while it was being read: nothing to copy, and nothing wrong.
+                if !m.error.is_empty() && !(try { std.sys.Fs.exists(todo[0u64].path)? } catch { _ => true }) { m.worked() }
+            } else {
+                if settings.offsite_delete != "follow" { m.to_delete = [] }
+                gone = ddd.offsite.next_deletion(m)
+                if gone.is_empty() {
+                    // Without a key the secrets stay here. So the content is another one once there is a key, and goes up again.
+                    let doc = config_now(ctx, st_shared, ddd.crypt.Keys.is_on())
+                    let print = ddd.config.fingerprint(doc)
+                    // Someone may still be changing things. So it goes up once it stayed the same from one look to the next.
+                    let settled = print == seen_config
+                    seen_config = print.clone()
+                    if !settings.offsite_config || !settled || print == m.config_sent || !doc.is_worth_keeping() {
+                        if m.to_delete.len() != asked.len() { state_set_offsite(st_shared, ctx.backup_dir, m, asked, looked) }
+                        continue
+                    }
+                    let packed = ddd.config.pack(doc, now_s)
+                    if packed.error.is_empty() { ddd.offsite.send_config(ctx.place, roots, mut m, packed.name, packed.text, print, now_s) } else { m.failed(packed.error, false, now_s) }
+                    if m.config_sent == print && settings.offsite_delete == "follow" { m.drop_old_configs() }
+                    if m.config_sent == print { state_record_audit(st_shared, ctx.backup_dir, "offsite", "ddd", packed.name, true, "Copied the jobs and settings to ${ctx.place.label()}", now_s) }
+                } else {
+                    kept = ddd.offsite.delete_copy(ctx.place, roots, mut m, gone, now_s)
+                }
+            }
+        }
+        idle = !m.error.is_empty()
+        if idle { have_roots = false }
+        let end_s = ddd.posix.now_epoch_secs()
+        if m.copies.len() > before && m.looked < now_s { state_record_audit(st_shared, ctx.backup_dir, "offsite", "ddd", m.copies[m.copies.len() - 1u64].name, true, "Copied to ${ctx.place.label()}", end_s) }
+        if !gone.is_empty() && m.error.is_empty() { state_record_audit(st_shared, ctx.backup_dir, "offsite", "ddd", gone, kept.is_empty(), if kept.is_empty() { if ddd.config.made_at(gone) > 0u64 { "Deleted an old copy of the jobs and settings" } else { "Deleted the copy, as its job says" } } else { kept }, end_s) }
+        let bad = ddd.offsite.problem(ctx.place, m)
+        if bad.is_empty() != !m.told {
+            m.told = !bad.is_empty()
+            let (title, text) = if m.told { ("DDD offsite copy FAILED", bad) } else { ("DDD offsite copy works again", "Backups are copied to ${ctx.place.label()} again.") }
+            state_record_audit(st_shared, ctx.backup_dir, "offsite", "ddd", ctx.place.label(), !m.told, text, end_s)
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+                ddd.notify.queue(mut st.outbox, ddd.notify.Outgoing { kind: "message", job: "offsite", url: settings.notify_url.clone(), auth: settings.notify_auth.clone(), title: title.clone(), text: text.clone(), tries: 0u64, not_before: 0u64 })
+            }
+        }
+        state_set_offsite(st_shared, ctx.backup_dir, m, asked, looked)
+    }
+}
+
+/// The jobs and settings as they are now.
+fn config_now(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, with_secrets: bool) -> ddd.config.Document needs { std.sys.Fs, std.sys.Clock } {
+    let (jobs, settings) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Vec<ddd.state.ScheduleItem>, ddd.state.AppSettings) => (st.schedules.clone(), st.settings.clone()) }
+    ddd.config.make(jobs, ddd.state.load_container_settings(ctx.backup_dir), settings, with_secrets, ddd.posix.now_iso_utc())
+}
+
+/// Load a file with jobs and settings, or only say what that would do. Returns the answer for whoever asked.
+fn load_config(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, name: str, file: str, only_look: bool, actor: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
+    let now_s = ddd.posix.now_epoch_secs()
+    let text = match ddd.config.unpack(name, file) { .Ok(t) => t, .Err(why) => return ddd.config.error_json(why) }
+    let bad = ""
+    let planned = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Result<ddd.config.Plan, str> =>
+        let here = ddd.state.load_container_settings(ctx.backup_dir)
+        let r = ddd.config.plan(text, st.schedules, here, st.settings, now_s)
+        if !only_look {
+            if r is .Ok(p) {
+                bad = if st.can_save(ctx.backup_dir) { ddd.config.save(ctx.backup_dir, p) } else { "The backup folder is not mounted" }
+                if bad.is_empty() {
+                    st.schedules = p.jobs.clone()
+                    if p.has_settings { st.settings = p.settings.clone() }
+                }
+            }
+        }
+        r
+    }
+    let p = match planned { .Ok(x) => move x, .Err(why) => {
+        if !only_look { state_record_audit(st_shared, ctx.backup_dir, "config_import", actor, "", false, why, now_s) }
+        return ddd.config.error_json(why)
+    } }
+    for j in p.jobs {
+        if !j.enabled || !(p.added.contains(ddd.state.job_title(j)) || p.replaced.contains(ddd.state.job_title(j))) { continue }
+        let w = target_warning(ctx, j)
+        if !w.is_empty() { p.notes.push("'${ddd.state.job_title(j)}': ${w}") }
+    }
+    if only_look { return p.json(false) }
+    let what = "${p.added.len()} new and ${p.replaced.len()} replaced jobs, settings of ${p.targets.len()} containers and stacks"
+    state_record_audit(st_shared, ctx.backup_dir, "config_import", actor, "", bad.is_empty(), if bad.is_empty() { "Loaded ${what}" } else { bad.clone() }, now_s)
+    if bad.is_empty() { p.json(true) } else { ddd.config.error_json(bad) }
+}
+
+/// A file that `ddd config import` put here.
+fn take_handed_over(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
+    ddd.state.take_asked(ctx.backup_dir, { (c: ddd.state.JobChange) -> (bool, bool) => change_jobs(ctx, st_shared, c) })
+    let path = ddd.config.hand_over_path(ctx.backup_dir)
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return }
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => return }
+    let _ = ddd.state.atomic_write_text(ddd.config.answer_path(ctx.backup_dir), load_config(ctx, st_shared, "", text, false, "cli"))
+}
+
+/// Change the jobs in memory and on disk. Returns whether anything changed and whether that is saved.
+fn change_jobs(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, c: ddd.state.JobChange) -> (bool, bool) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, bool) =>
+        if !ddd.state.apply_change(mut st.schedules, c) { return (false, true) }
+        (true, st.can_save(ctx.backup_dir) && ddd.state.save_schedules(ctx.backup_dir, st.schedules))
+    }
+}
+
+/// How the copies stand, without asking the server they are on.
+fn offsite_json(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> str needs { std.sys.Fs, ddd.crypt.Keys } {
+    let items = ddd.orchestrator.list_backup_archives(ctx.backup_dir)
+    let (m, at_home, out) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (ddd.offsite.Memory, Vec<str>, u64) => (st.offsite.clone(), ddd.state.left_at_home(st), st.offsite_sent) }
+    let have = Vec.new<str>()
+    for it in items { if m.has(it.filename, it.size_bytes) { have.push(it.filename.clone()) } }
+    let left = if ctx.place.usable() { ddd.offsite.waiting(items, m, at_home) } else { [] }
+    let bytes: u64 = 0u64
+    let names = Vec.new<str>()
+    for it in left { bytes = bytes + it.size_bytes; names.push(it.filename.clone()) }
+    let newest = Vec.new<ddd.offsite.Copy>()
+    for c in m.configs { if newest.len() < ddd.offsite.CONFIGS_KEPT { newest.push(c.clone()) } }
+    let sent = if ctx.place.dav { out } else { m.half.etags.len() * m.half.part_bytes }
+    "{\"set\":${if ctx.place.is_set { "true" } else { "false" }},\"kind\":\"${if ctx.place.dav { "webdav" } else { "s3" }}\",\"secure\":${if ctx.place.address.secure { "true" } else { "false" }},\"place\":${jstr(ctx.place.label())},\"problem\":${jstr(ddd.offsite.problem(ctx.place, m))},\"error\":${jstr(if ctx.place.error.is_empty() { m.error.clone() } else { ctx.place.error.clone() })},\"next_try\":${m.next_try},\"looked\":${m.looked},\"copied\":${std.json.encode(have)},\"waiting\":${std.json.encode(names)},\"waiting_bytes\":${bytes},\"sending\":${jstr(m.half.name)},\"sent_bytes\":${sent},\"sending_bytes\":${m.half.size},\"configs\":${std.json.encode(newest)}}"
+}
+
+/// Show how far it is. Answers whether nobody has cancelled it.
+fn fetch_goes_on(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job: ddd.state.JobRecord, pct: u64, mut last: u64) -> bool needs { std.sys.Fs } {
+    if pct == last { return true }
+    last = pct
+    if ddd.orchestrator.is_cancelled(ctx.backup_dir, job.id) { return false }
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+        let j = job.clone()
+        j.progress_pct = pct
+        ddd.state.upsert_job(mut st, move j)
+    }
+    true
+}
+
+/// Bring an archive back from the offsite storage, with the full backup it builds on.
+fn run_fetch(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job_id: str, name: str, actor: str, now_s: u64) needs { ddd.crypt.Keys, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, std.sys.Random, ddd.posix.PosixPerm } {
+    let shown = ddd.state.JobRecord { id: job_id.clone(), kind: "offsite_fetch", target: name.clone(), status: "running", stage: "Bringing it back…", started_epoch: now_s }
+    state_update_job(st_shared, shown.clone(), "job_update", "Bringing back ${name}…", now_s)
+    let last: u64 = 0u64
+    let unmounted = folder_problem(ctx, st_shared)
+    let (got, err): (Vec<str>, str) = if !unmounted.is_empty() { ([], unmounted) } else { ddd.offsite.bring_back(ctx.place, ctx.backup_dir, name, { (done: u64, all: u64) -> bool => fetch_goes_on(ctx, st_shared, shown, if all == 0u64 { 0u64 } else { done * 100u64 / all }, mut last) }) }
+    ddd.orchestrator.clear_cancel(ctx.backup_dir, job_id)
+    let end_s = ddd.posix.now_epoch_secs()
+    let stopped = err == "stopped"
+    let why = if stopped { ddd.orchestrator.CANCELLED.clone() } else { err }
+    let ok = why.is_empty()
+    let msg = if ok { "${name} is back in the backup folder" } else if stopped { "Cancelled" } else { "${name} could not be brought back: ${why}" }
+    state_update_job(st_shared, ddd.state.JobRecord {
+        id: job_id.clone(), kind: "offsite_fetch", target: name.clone(), status: job_status(ok, why), progress_pct: 100u64,
+        stage: if ok { "Complete" } else if stopped { "Cancelled" } else { "Failed" }, started_epoch: now_s, finished_epoch: end_s,
+        archive_name: if ok { name.clone() } else { "" }, error: why.clone(), result_json: "{\"ok\":${if ok { "true" } else { "false" }},\"fetched\":${std.json.encode(got)},\"error\":${jstr(why)}}",
+    }, if ok { "backup_done" } else { "job_failed" }, msg, end_s)
+    state_record_audit(st_shared, ctx.backup_dir, "offsite_fetch", actor, name, ok, msg, end_s)
+}
+
+/// Does what a schedule names exist now? A stopped container counts.
+fn target_warning(ctx: ServerContext, item: ddd.state.ScheduleItem) -> str needs { std.sys.Net } {
+    if item.target_kind == "all" { return "" }
+    let snap = try { ddd.orchestrator.discover_containers(ctx.sock_path, ctx.self_cfg)? } catch { _ => return "" }
+    let there = Vec.new<str>()
+    for st in snap.stacks {
+        there.push("stack:${st.name}")
+        for c in st.containers { there.push("container:${c.name}") }
+    }
+    for c in snap.standalone { there.push("container:${c.name}") }
+    let gone = Vec.new<str>()
+    for i in items_of(item, snap) { if !there.contains("${i.kind}:${i.name}") { gone.push("${i.kind} '${i.name}'") } }
+    if gone.is_empty() { "" } else { "There is no ${std.text.join(gone, ", ")} right now. Until there is, this job reports a failure" }
+}
+
+pub fn warning_text(warnings: Vec<str>) -> str {
+    if warnings.is_empty() { return "" }
+    let more = if warnings.len() > 1u64 { " (and ${warnings.len() - 1u64} more)" } else { "" }
+    ". Note: ${warnings[0u64]}${more}"
+}
+
+/// Record a job that never got to run.
+fn state_reject_job(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    backup_dir: str,
+    job_id: str,
+    kind: str,
+    target: str,
+    error: str,
+    now_s: u64,
+) needs { std.sys.Fs } {
+    state_update_job(st_shared, ddd.state.JobRecord {
+        id: job_id.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        status: "failed",
+        progress_pct: 100u64,
+        stage: "Failed",
+        started_epoch: now_s,
+        finished_epoch: now_s,
+        error: error.clone(),
+    }, "job_failed", "${target}: ${error}", now_s)
+    state_record_history(st_shared, backup_dir, ddd.state.HistoryEntry {
+        id: job_id.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        ok: false,
+        timestamp_epoch: now_s,
+        timestamp_iso: ddd.posix.format_epoch_iso(now_s),
+        message: error.clone(),
+    })
+}
+
+/// Can this job be stopped? "open" when it can, "over" when it has ended, "restore" when it never can.
+pub fn cancel_state(kind: str, status: str) -> str {
+    if !["backup", "stack_backup", "backup_job", "offsite_fetch"].to_vec().contains(kind) { return "restore" }
+    if status == "queued" || status == "running" { "open" } else { "over" }
+}
+
+fn is_stopping(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> bool {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool => st.stopping }
+}
+
+/// Hand a job to the workers. A full queue is reported, not silently dropped.
+fn enqueue_job(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    backup_dir: str,
+    job_ch: std.sync.Channel<JobWork>,
+    move work: JobWork,
+    job_id: str,
+    kind: str,
+    target: str,
+    now_s: u64,
+) -> bool needs { std.sys.Fs } {
+    if is_stopping(st_shared) {
+        state_reject_job(st_shared, backup_dir, job_id, kind, target, "DDD is stopping", now_s)
+        return false
+    }
+    match job_ch.try_send(move work) {
+        .Ok(_) => true,
+        .Err(_) => {
+            state_reject_job(st_shared, backup_dir, job_id, kind, target, "Too many jobs are waiting", now_s)
+            false
+        }
+    }
+}
+
+/// Queue a scheduled backup, whether it is due or started by hand. Returns the job id.
+fn enqueue_schedule(
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    scheduled: std.sync.Channel<JobWork>,
+    sch: ddd.state.ScheduleItem,
+    level: u8,
+    actor: str,
+    now_s: u64,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns } {
+    let kind = if sch.target_kind == "stack" { "stack_backup" } else if sch.target_kind == "container" { "backup" } else { "backup_job" }
+    let title = ddd.state.job_title(sch)
+    let jid = state_alloc_job(st_shared, kind, title, now_s)
+    let opts = ddd.orchestrator.BackupOptions.full(level, sch.quiesce_mode)
+    opts.include_image = sch.include_image.clone()
+    opts.exclude = sch.exclude.clone()
+    opts.leave_out = sch.leave_out.clone()
+    opts.style = sch.style.clone()
+    let queued = enqueue_job(st_shared, ctx.backup_dir, scheduled, JobWork.Backup {
+        job_id: jid.clone(),
+        items: [],
+        schedule: .Some(sch.clone()),
+        opts: move opts,
+        service_options: [],
+        keep: ddd.state.Keep.of(sch),
+        actor_ip: actor.clone(),
+        schedule_id: sch.id.clone(),
+    }, jid, kind, title, now_s)
+    if !queued { let _ = state_finish_schedule(st_shared, ctx.backup_dir, sch.id, "failed", "It could not start: too many jobs are waiting", [], .Some(sch.retry_targets.clone()), "", ctx.zone) }
+    jid
+}
+
+fn get_str_vec(v: view std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v.get_view(key) is .Some(lv) {
+        match lv {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let s = items[i].as_str() ?? ""
+                    if !s.is_empty() { out.push(s) }
+                    i = i + 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Parse the optional `service_options` list of a stack backup request. Omitted fields inherit the
+/// stack-wide options. Returns a non-empty error for malformed entries, so a typo never silently
+/// falls back to backing up everything.
+pub fn parse_service_options(
+    val: view std.json.Value,
+    containers: Vec<str>,
+    base: ddd.orchestrator.BackupOptions,
+) -> (Vec<ddd.orchestrator.ServiceBackupOptions>, str) {
+    let out = Vec.new<ddd.orchestrator.ServiceBackupOptions>()
+    let err = ""
+    if val.get_view("service_options") is .Some(sv) {
+        match sv {
+            std.json.Value.Null => ()
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let it = items[i]
+                    let cname = get_jstr(it, "container")
+                    let known = false
+                    for c in containers { if c == cname { known = true } }
+                    if !known && err.is_empty() {
+                        err = "service_options entry '${cname}' does not match any name in containers"
+                    }
+                    out.push(ddd.orchestrator.ServiceBackupOptions {
+                        container: cname,
+                        include_db_dump: match it.get_view("include_db_dump") { .Some(v) => v.as_bool() ?? base.include_db_dump, .None => base.include_db_dump },
+                        include_volumes: match it.get_view("include_volumes") { .Some(v) => v.as_bool() ?? base.include_volumes, .None => base.include_volumes },
+                        include_binds: match it.get_view("include_binds") { .Some(v) => v.as_bool() ?? base.include_binds, .None => base.include_binds },
+                        selected_volumes: match it.get_view("selected_volumes") { .Some(_) => get_str_vec(it, "selected_volumes"), .None => base.selected_volumes.clone() },
+                        selected_binds: match it.get_view("selected_binds") { .Some(_) => get_str_vec(it, "selected_binds"), .None => base.selected_binds.clone() },
+                    })
+                    i = i + 1u64
+                }
+            }
+            _ => { err = "service_options must be a list" }
+        }
+    }
+    (move out, err)
+}
+
+fn parse_backup_options_from_val(val: view std.json.Value, default_level: u8) -> ddd.orchestrator.BackupOptions {
+    let scope = get_jstr(val, "scope")
+    if scope.is_empty() { scope = "full" }
+    let quiesce = get_jstr(val, "quiesce")
+    if quiesce.is_empty() { quiesce = get_jstr(val, "quiesce_mode") }
+    let level = match val.get_view("compression_level") {
+        .Some(v) => {
+            let n = v.as_u64() ?? default_level.to_u64()
+            if n >= 1u64 && n <= 9u64 { n.to_u8() } else { default_level }
+        }
+        .None => default_level,
+    }
+    let inc_db = match val.get_view("include_db_dump") { .Some(v) => v.as_bool() ?? true, .None => scope != "config_only" }
+    let inc_vol = match val.get_view("include_volumes") { .Some(v) => v.as_bool() ?? true, .None => scope != "config_only" }
+    let inc_bind = match val.get_view("include_binds") { .Some(v) => v.as_bool() ?? true, .None => scope != "config_only" }
+    let inc_cfg = match val.get_view("include_config") { .Some(v) => v.as_bool() ?? true, .None => scope != "data_only" }
+    let inc_sec = match val.get_view("include_secrets") { .Some(v) => v.as_bool() ?? true, .None => scope != "data_only" }
+
+    let sel_vols = get_str_vec(val, "selected_volumes")
+    let sel_binds = get_str_vec(val, "selected_binds")
+
+    ddd.orchestrator.with_exclude(ddd.orchestrator.BackupOptions {
+        scope: scope,
+        include_db_dump: inc_db,
+        include_volumes: inc_vol,
+        include_binds: inc_bind,
+        include_config: inc_cfg,
+        include_secrets: inc_sec,
+        selected_volumes: move sel_vols,
+        selected_binds: move sel_binds,
+        quiesce_mode: quiesce,
+        include_image: get_jstr(val, "include_image"),
+        style: get_jstr(val, "style"),
+        leave_out: get_str_vec(val, "leave_out"),
+        compression_level: level,
+    }, get_str_vec(val, "exclude"))
+}
+
+fn state_poll_events_since(
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    after_seq: u64,
+) -> Vec<ddd.state.SseEvent> {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.state.SseEvent> =>
+        let out = Vec.new<ddd.state.SseEvent>()
+        for ev in st.events {
+            if ev.seq > after_seq {
+                out.push(ev.clone())
+            }
+        }
+        out
+    }
+}
+
+fn state_latest_seq(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> u64 {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> u64 =>
+        if st.next_event_seq > 1u64 { st.next_event_seq - 1u64 } else { 0u64 }
+    }
+}
+
+const MAX_EVENT_STREAMS: u64 = 64u64
+
+struct EventClient {
+    raw_fd: i32,
+    full: bool, // may see results, which can hold passwords
+    last_seq: u64,
+    session: str, // of a browser; empty for a token
+}
+
+/// Who may keep listening to events.
+struct Listener {
+    full: bool,
+    session: str,
+}
+
+/// Serves every open event stream from one task, so browser tabs do not use up the request workers.
+/// Sockets are non-blocking: a client that stops reading is dropped instead of holding up the others.
+fn event_stream_loop(
+    sse_ch: std.sync.Channel<EventClient>,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let clients = Vec.new<EventClient>()
+    let ticks: u64 = 0u64
+    while true {
+        while true {
+            let c = match sse_ch.try_recv() { .Ok(r) => move r, .Err(_) => break }
+            let fd = std.os.from_raw(c.raw_fd)
+            let hdr: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
+            // A browser opens its stream again by itself, so the oldest one makes room.
+            if clients.len() >= MAX_EVENT_STREAMS {
+                let old = try { clients.remove(0u64)? } catch { _ => EventClient { raw_fd: -1i32, full: false, last_seq: 0u64, session: "" } }
+                if old.raw_fd >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(old.raw_fd)) }
+            }
+            let ready = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                std.sys.Net.send(fd, hdr)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ready {
+                clients.push(EventClient { raw_fd: std.os.into_raw(move fd), full: c.full, last_seq: state_latest_seq(st_shared), session: c.session.clone() })
+            } else {
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        ticks = ticks + 1u64
+        let oldest = state_latest_seq(st_shared)
+        for c in clients { if c.last_seq < oldest { oldest = c.last_seq } }
+        let events = if clients.is_empty() { Vec.new<ddd.state.SseEvent>() } else { state_poll_events_since(st_shared, oldest) }
+        let kept = Vec.new<EventClient>()
+        let ended = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<str> => st.signed_out.clone() }
+        let now_s = ddd.posix.now_epoch_secs()
+        for c in clients {
+            // Signed out, or signed in too long ago
+            if !c.session.is_empty() && (ended.contains(c.session) || ddd.auth.session_expiry(c.session) < now_s) {
+                std.sys.Net.close_quiet(std.os.from_raw(c.raw_fd))
+                continue
+            }
+            let out = std.bytes.Bytes.new()
+            let seq = c.last_seq
+            for ev in events {
+                if ev.seq > seq {
+                    if c.full {
+                        out.push_str(format_sse_frame(ev))
+                    } else {
+                        let brief = ev.clone()
+                        brief.payload_json = "{}"
+                        out.push_str(format_sse_frame(brief))
+                    }
+                    seq = ev.seq
+                }
+            }
+            if ticks % 50u64 == 0u64 { out.push_str(": keepalive\n\n") }
+            let fd = std.os.from_raw(c.raw_fd)
+            let alive = out.is_empty() || try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
+            if alive {
+                kept.push(EventClient { raw_fd: std.os.into_raw(move fd), full: c.full, last_seq: seq, session: c.session.clone() })
+            } else {
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        clients = move kept
+        std.sys.Clock.sleep(std.time.millis(200i64))
+    }
+}
+
+/// Receive with a deadline on silence. Leaves the socket blocking again.
+fn recv_idle(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64, idle_ms: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let waited: u64 = 0u64
+    let got: u64 = 0u64
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => return 0u64 }
+    while true {
+        let state: u8 = try {
+            got = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+            0u8
+        } catch {
+            e => if e.kind is std.sys.IoKind.WouldBlock { 1u8 } else { 2u8 }
+        }
+        if state != 1u8 || waited >= idle_ms { break }
+        // Short waits first: the next bytes of a request are normally microseconds away.
+        let nap: u64 = if waited < 20u64 { 1u64 } else { 10u64 }
+        std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
+        waited = waited + nap
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, false)? } catch { _ => return 0u64 }
+    got
+}
+
+// ============================================================================
+// HTTP Route Dispatcher
+// ============================================================================
+
+/// End the use of a socket that its raw number's owner will close.
+fn leave_open(move fd: std.os.Fd) {
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Answer one request. Returns true when the connection should be kept as an event stream; the caller owns the socket.
+/// `.Some` keeps the connection for live events: `true` for one that may see results, `false` for a read-only one.
+/// What Prometheus reads.
+fn metrics_page(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, now_s: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let problems = current_problems(ctx, st_shared, now_s)
+    let mounted = folder_problem(ctx, st_shared).is_empty()
+    let items = if mounted { ddd.orchestrator.list_backup_archives(ctx.backup_dir) } else { [] }
+    let read_at = if mounted { ddd.state.load_read_at(ctx.backup_dir) } else { Map.new<str, str>() }
+    let (checks, m, at_home) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Map<str, str>, ddd.offsite.Memory, Vec<str>) => (st.verified.clone(), st.offsite.clone(), ddd.state.left_at_home(st)) }
+    let (good, damaged, copied, oldest): (u64, u64, u64, u64) = (0u64, 0u64, 0u64, 0u64)
+    for it in items {
+        if m.has(it.filename, it.size_bytes) { copied = copied + 1u64 }
+        let at = try { std.num.parse_u64(read_at.get_str(it.filename)?)? } catch { _ => 0u64 }
+        if at > 0u64 && (oldest == 0u64 || at < oldest) { oldest = at }
+        let noted = try { checks.get_str(it.filename)?.clone() } catch { _ => continue }
+        if ddd.state.check_result(noted, ddd.state.check_stamp(ctx.backup_dir, it.filename)) is .Some(ok) { if ok { good = good + 1u64 } else { damaged = damaged + 1u64 } }
+    }
+    let left = if ctx.place.usable() { ddd.offsite.waiting(items, m, at_home) } else { [] }
+    let bytes: u64 = 0u64
+    for it in left { bytes = bytes + it.size_bytes }
+    let free: Option<u64> = if mounted { ddd.posix.free_bytes(ctx.backup_dir) } else { .None }
+    // Not while the server's memory is held: everything else waits for that.
+    let jobs = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.state.ScheduleItem> => st.schedules.clone() }
+    let next = Vec.new<u64>()
+    for s in jobs { next.push(ddd.state.next_run(s, now_s, ctx.zone)) }
+    let (rss, peak) = (ddd.posix.read_current_rss_kb(), ddd.posix.read_peak_rss_kb())
+    let f = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> ddd.metrics.Facts =>
+        let (running, queued): (u64, u64) = (0u64, 0u64)
+        for j in st.jobs { if j.status == "running" { running = running + 1u64 } else if j.status == "queued" { queued = queued + 1u64 } }
+        ddd.metrics.Facts {
+            now_s: now_s, mounted: mounted, ok: problems.is_empty(), problems: problems.len(), encrypted: ddd.crypt.Keys.is_on(),
+            items: items.clone(), free: free, history: st.history.clone(), made: st.made.clone(), jobs: jobs.clone(), next: next.clone(),
+            running: running, queued: queued, good: good, damaged: damaged, oldest_check: oldest, drills: st.drills.clone(),
+            offsite_on: ctx.place.is_set, offsite_ok: ddd.offsite.problem(ctx.place, m).is_empty(), copied: copied, waiting: left.len(), waiting_bytes: bytes,
+            rss_kb: rss, peak_rss_kb: peak,
+        }
+    }
+    ddd.metrics.page(f)
+}
+
+/// Some answers need a container to look at the host. Nobody may start any number of them, so only a few run at a time
+/// and the others wait for their turn. False when that takes too long.
+fn take_turn(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> bool needs { std.sys.Clock } {
+    for _ in 0u64..300u64 {
+        let mine = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+            if st.looking >= 2u64 { return false }
+            st.looking = st.looking + 1u64
+            true
+        }
+        if mine { return true }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+    false
+}
+
+fn end_turn(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, mine: bool) {
+    if mine { std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.looking = st.looking - 1u64 } }
+}
+
+fn handle_connection(
+    raw_fd: i32,
+    data: std.bytes.Bytes,
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    jobs: JobQueues,
+) -> Option<Listener> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Dns } {
+    let peer_ip = ddd.posix.peer_ip_of_fd(raw_fd)
+    let fd = std.os.from_raw(raw_fd)
+    defer leave_open(move fd)
+
+    let (req, leftover, content_len) = match split_request(data) {
+        .Some(tup) => move tup,
+        .None => {
+            send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Malformed HTTP request\"}")
+            return .None
+        }
+    }
+    let now_s = ddd.posix.now_epoch_secs()
+
+    let auth_hdr = try { req.headers.get_str("authorization")? } catch { _ => "" }
+    let cookie_hdr = try { req.headers.get_str("cookie")? } catch { _ => "" }
+    let (role, used_bearer) = ddd.auth.authorize_request(ctx.auth, auth_hdr, cookie_hdr, now_s)
+    if used_bearer && ctx.auth.enabled {
+        // A right token has to wait as well, or the answer would still tell which guess was right.
+        let (open, wait, shut) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, u64, bool) =>
+            let (open, wait) = st.token_limiter.check(peer_ip, now_s)
+            if open && role == ddd.auth.AuthRole.Denied { let _ = st.token_limiter.record_failure(peer_ip, now_s) }
+            (open, wait, open && !st.token_limiter.check(peer_ip, now_s).0)
+        }
+        if shut { state_record_audit(st_shared, ctx.backup_dir, "token_locked", peer_ip, "auth", false, "Too many wrong access tokens", now_s) }
+        if !open {
+            send_json(fd, 429u64, "Too Many Requests", "{\"ok\":false,\"error\":\"Too many wrong access tokens. Try again in ${wait}s.\",\"retry_after\":${wait}}")
+            return .None
+        }
+    }
+    let session = ddd.auth.extract_cookie(cookie_hdr, "ddd_session")
+    if role == ddd.auth.AuthRole.Full && !used_bearer {
+        let ended = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool => st.signed_out.contains(session) }
+        if ended { role = ddd.auth.AuthRole.Denied }
+    }
+    let host_hdr = try { req.headers.get_str("host")? } catch { _ => "" }
+    if !ctx.auth.enabled && !ddd.auth.is_local_host_name(host_hdr, ctx.auth.allowed_hosts) {
+        state_record_audit(st_shared, ctx.backup_dir, "host_blocked", peer_ip, host_hdr, false, "Unknown host name", now_s)
+        send_json(fd, 403u64, "Forbidden", "{\"ok\":false,\"error\":\"DDD runs without a password and does not know this host name. Set DDD_PASSWORD, or list the name in DDD_ALLOWED_HOSTS.\"}")
+        return .None
+    }
+
+    // Enforce CSRF Origin/Referer vs Host check on mutating browser requests.
+    // Valid Bearer API tokens bypass browser CSRF checks (browsers never auto-send Authorization headers).
+    let bearer_bypass_csrf = used_bearer && role != ddd.auth.AuthRole.Denied
+    if !bearer_bypass_csrf {
+        let origin_hdr = try { req.headers.get_str("origin")? } catch { _ => "" }
+        let referer_hdr = try { req.headers.get_str("referer")? } catch { _ => "" }
+        if !ddd.auth.check_csrf_origin(req.method, origin_hdr, referer_hdr, host_hdr) {
+            state_record_audit(st_shared, ctx.backup_dir, "csrf_blocked", peer_ip, req.path, false, "Origin/Host mismatch", now_s)
+            send_json(fd, 403u64, "Forbidden", "{\"ok\":false,\"error\":\"Cross-site request blocked (Origin/Host mismatch)\"}")
+            return .None
+        }
+    }
+
+    // Streaming constant-RAM archive upload (before buffering body in memory)
+    if req.method == "POST" && req.path == "/api/backups/upload" {
+        let up_name = ddd.server.query_param(req.query, "filename")
+        let may = role != ddd.auth.AuthRole.Denied && role != ddd.auth.AuthRole.ReadOnly
+        let unmounted = if may { folder_problem(ctx, st_shared) } else { "" }
+        if !unmounted.is_empty() {
+            send_json(fd, 503u64, "Service Unavailable", "{\"ok\":false,\"error\":${jstr(unmounted)}}")
+            return .None
+        }
+        if may && !start_transfer(st_shared) {
+            send_busy(fd)
+            return .None
+        }
+        let stored = handle_archive_upload(fd, ctx, req, role, leftover, content_len, now_s)
+        if may {
+            end_transfer(st_shared)
+            state_record_audit(st_shared, ctx.backup_dir, "upload", peer_ip, up_name, stored, if stored { "Uploaded archive (${content_len} bytes)" } else { "Upload refused or broken off" }, now_s)
+        }
+        return .None
+    }
+    if content_len > MAX_JSON_BODY {
+        send_json(fd, 413u64, "Payload Too Large", "{\"ok\":false,\"error\":\"Request body is too large\"}")
+        return .None
+    }
+    // Reading a large body keeps a worker busy, so whoever may not send it hears that first.
+    if content_len > SMALL_BODY_BYTES && role == ddd.auth.AuthRole.ReadOnly && !ddd.auth.is_readonly_allowed_route(req.method, req.path) {
+        send_json(fd, 403u64, "Forbidden", "{\"ok\":false,\"error\":\"Read-only token cannot perform mutating operations\"}")
+        return .None
+    }
+    // Without a login only small bodies are taken, and those have already arrived.
+    if content_len > 0u64 && (role != ddd.auth.AuthRole.Denied || content_len <= SMALL_BODY_BYTES) {
+        match finish_read_body_str(fd, leftover, content_len) {
+            .Some(body) => { req.body = body }
+            .None => {
+                send_json(fd, 408u64, "Request Timeout", "{\"ok\":false,\"error\":\"The request did not arrive completely\"}")
+                return .None
+            }
+        }
+    }
+
+    // 1. Public UI & Auth & Health endpoints
+    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        let html = ddd.web_ui.index_html()
+        let hb: [u8] = html
+        send_http(fd, 200u64, "OK", "text/html; charset=utf-8", "", hb)
+        return .None
+    }
+
+    if req.method == "GET" && req.path == "/api/health" && role == ddd.auth.AuthRole.Denied {
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"version\":\"${ddd.version.VERSION}\",\"auth_enabled\":true,\"backups_ok\":${if current_problems(ctx, st_shared, now_s).is_empty() { "true" } else { "false" }}}")
+        return .None
+    }
+    if req.method == "GET" && req.path == "/api/health" {
+        let b = std.bytes.Bytes.with_capacity(512u64)
+        b.push_str("{\"ok\":true,\"version\":\"${ddd.version.VERSION}\",\"docker_version\":")
+        push_jstr(mut b, ctx.self_cfg.docker_version)
+        b.push_str(",\"host_os\":")
+        push_jstr(mut b, ctx.self_cfg.host_os)
+        b.push_str(",\"host_arch\":")
+        push_jstr(mut b, ctx.self_cfg.host_arch)
+        b.push_str(",\"worker_image\":")
+        push_jstr(mut b, ctx.self_cfg.worker_image)
+        b.push_str(",\"worker_mem_limit_bytes\":")
+        b.push_u64(ctx.self_cfg.worker_mem_limit_bytes)
+        b.push_str(",\"worker_threads\":")
+        b.push_u64(ctx.self_cfg.worker_threads)
+        b.push_str(",\"stack_workers\":")
+        b.push_u64(ctx.self_cfg.stack_workers)
+        b.push_str(",\"backup_mount_source\":")
+        push_jstr(mut b, ctx.self_cfg.backup_mount_source)
+        b.push_str(",\"rss_kb\":")
+        b.push_u64(ddd.posix.read_current_rss_kb())
+        b.push_str(",\"peak_rss_kb\":")
+        b.push_u64(ddd.posix.read_peak_rss_kb())
+        b.push_str(",\"auth_enabled\":")
+        b.push_str(if ctx.auth.enabled { "true" } else { "false" })
+        b.push_str(",\"encryption\":${jstr(ddd.crypt.Keys.describe())}")
+        let problems = current_problems(ctx, st_shared, now_s)
+        b.push_str(",\"backups_ok\":${if problems.is_empty() { "true" } else { "false" }},\"problems\":${std.json.encode(problems)}}")
+        let js = try { b.to_str()? } catch { _ => "{\"ok\":true}" }
+        send_json(fd, 200u64, "OK", js)
+        return .None
+    }
+
+    if req.method == "GET" && req.path == "/api/auth/status" {
+        let authed = role != ddd.auth.AuthRole.Denied
+        let js = "{\"auth_enabled\":${if ctx.auth.password_enabled { "true" } else { "false" }},\"token_auth_enabled\":${if !ctx.auth.api_token.is_empty() || !ctx.auth.readonly_token.is_empty() { "true" } else { "false" }},\"authenticated\":${if authed { "true" } else { "false" }},\"read_only\":${if role == ddd.auth.AuthRole.ReadOnly { "true" } else { "false" }}}"
+        send_json(fd, 200u64, "OK", js)
+        return .None
+    }
+
+    if req.method == "POST" && req.path == "/api/auth/login" {
+        let (allowed, retry_after) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, u64) =>
+            let (open, wait) = st.rate_limiter.check(peer_ip, now_s)
+            // Counted before the password is looked at, so many attempts at once do not slip past the limit.
+            if open { let _ = st.rate_limiter.record_failure(peer_ip, now_s) }
+            (open, wait)
+        }
+        if !allowed {
+            state_record_audit(st_shared, ctx.backup_dir, "login_locked", peer_ip, "auth", false, "Rate limited (${retry_after}s left)", now_s)
+            send_json(fd, 429u64, "Too Many Requests", "{\"ok\":false,\"error\":\"Too many failed logins. Try again in ${retry_after}s.\",\"retry_after\":${retry_after}}")
+            return .None
+        }
+        let val = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let pw = get_jstr(val, "password")
+        if ddd.auth.verify_password(ctx.auth, pw) {
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+                st.rate_limiter.record_success(peer_ip)
+            }
+            let tok = ddd.auth.mint_session_token(ctx.auth, now_s)
+            let https = came_over_https(try { req.headers.get_str("x-forwarded-proto")? } catch { _ => "" })
+            let hdr = "Set-Cookie: ddd_session=${tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${if https { "; Secure" } else { "" }}\r\n"
+            send_json_cookie(fd, 200u64, "OK", hdr, "{\"ok\":true}")
+        } else {
+            let (open, retry) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, u64) =>
+                st.rate_limiter.check(peer_ip, now_s)
+            }
+            let locked = !open
+            state_record_audit(st_shared, ctx.backup_dir, "login_failed", peer_ip, "auth", false, if locked { "Locked out for 15 min" } else { "Invalid password" }, now_s)
+            if locked {
+                send_json(fd, 429u64, "Too Many Requests", "{\"ok\":false,\"error\":\"Too many failed logins. Locked out for ${retry}s.\",\"retry_after\":${retry}}")
+            } else {
+                send_json(fd, 401u64, "Unauthorized", "{\"ok\":false,\"error\":\"Invalid password\"}")
+            }
+        }
+        return .None
+    }
+
+    if req.method == "POST" && req.path == "/api/auth/logout" {
+        if role == ddd.auth.AuthRole.Full && !used_bearer {
+            // A copy of the cookie would otherwise stay good until it runs out.
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+                let kept = Vec.new<str>()
+                for t in st.signed_out { if ddd.auth.session_expiry(t) >= now_s { kept.push(t.clone()) } }
+                kept.push(session.clone())
+                st.signed_out = move kept
+            }
+        }
+        let hdr = "Set-Cookie: ddd_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\n"
+        send_json_cookie(fd, 200u64, "OK", hdr, "{\"ok\":true}")
+        return .None
+    }
+
+    // Enforce auth gate (DDD_PASSWORD / DDD_API_TOKEN / DDD_READONLY_TOKEN) on all remaining routes
+    if role == ddd.auth.AuthRole.Denied {
+        send_json(fd, 401u64, "Unauthorized", "{\"ok\":false,\"error\":\"Authentication required\"}")
+        return .None
+    }
+    if role == ddd.auth.AuthRole.ReadOnly && !ddd.auth.is_readonly_allowed_route(req.method, req.path) {
+        send_json(fd, 403u64, "Forbidden", "{\"ok\":false,\"error\":\"Read-only token cannot perform mutating operations\"}")
+        return .None
+    }
+
+    let needs_turn = req.method == "POST" && (req.path == "/api/mount-sizes" || (role == ddd.auth.AuthRole.ReadOnly && req.path != "/api/auth/logout"))
+    let has_turn = needs_turn && take_turn(st_shared)
+    defer end_turn(st_shared, has_turn)
+    if needs_turn && !has_turn {
+        send_json(fd, 429u64, "Too Many Requests", "{\"ok\":false,\"error\":\"DDD is busy with other requests of this kind. Try again in a moment\"}")
+        return .None
+    }
+
+    // Without its backup folder DDD changes nothing. An agent hears the same from each tool.
+    let unmounted = folder_problem(ctx, st_shared)
+    if req.method != "GET" && req.path != "/mcp" && !unmounted.is_empty() {
+        send_json(fd, 503u64, "Service Unavailable", "{\"ok\":false,\"error\":${jstr(unmounted)}}")
+        return .None
+    }
+
+    // 1b. Agent Self-Description (`/llms.txt`)
+    if req.method == "GET" && req.path == "/llms.txt" {
+        let doc = ddd.mcp.llms_txt()
+        let db: [u8] = doc
+        send_http(fd, 200u64, "OK", "text/plain; charset=utf-8", "", db)
+        return .None
+    }
+
+    // For Prometheus. With a password or a token set, it needs one of the tokens like everything else.
+    if req.method == "GET" && req.path == "/metrics" {
+        let text = metrics_page(ctx, st_shared, now_s)
+        let tb: [u8] = text
+        send_http(fd, 200u64, "OK", "text/plain; version=0.0.4; charset=utf-8", "", tb)
+        return .None
+    }
+
+    // 1c. Built-In Streamable HTTP MCP Server (`POST /mcp`)
+    if req.method == "POST" && req.path == "/mcp" {
+        let mcp_ctx = ddd.mcp.McpContext {
+            sock_path: ctx.sock_path.clone(),
+            backup_dir: ctx.backup_dir.clone(),
+            self_cfg: ctx.self_cfg.clone(),
+            role: role,
+            place: ctx.place.clone(),
+            actor: "mcp:${peer_ip}",
+        }
+        let checks = ddd.state.load_checks(ctx.backup_dir)
+        let resp_opt = ddd.mcp.handle_mcp_request(req.body, mcp_ctx, { (c: ddd.state.JobChange) -> (bool, bool) => change_jobs(ctx, st_shared, c) })
+        // The web page shows at once what a tool noted on disk. Memory is never replaced by what is on disk: that can be
+        // older, or missing while the drive is.
+        if folder_problem(ctx, st_shared).is_empty() {
+            state_adopt_notes(st_shared, ctx.backup_dir)
+            let fresh_checks = ddd.state.load_checks(ctx.backup_dir)
+            let fresh_history = ddd.state.load_history(ctx.backup_dir)
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+                ddd.state.adopt_changes(mut st.verified, checks, fresh_checks)
+                ddd.state.adopt_mcp_history(mut st.history, mut st.made, fresh_history)
+                st.audit = ddd.state.load_audit(ctx.backup_dir)
+            }
+        }
+        match resp_opt {
+            .Some(resp_json) => send_json(fd, 200u64, "OK", resp_json),
+            .None => send_http(fd, 202u64, "Accepted", "application/json; charset=utf-8", "", []),
+        }
+        return .None
+    }
+
+    // 2. Live SSE Event Stream
+    if req.method == "GET" && req.path == "/api/events" {
+        return .Some(Listener { full: role != ddd.auth.AuthRole.ReadOnly, session: if used_bearer || !ctx.auth.enabled { "" } else { session.clone() } })
+    }
+
+    // 3. Live Discovery
+    if req.method == "GET" && req.path == "/api/containers" {
+        let snap_opt: Option<ddd.orchestrator.DiscoverySnapshot> = try {
+            .Some(ddd.orchestrator.discover_containers(ctx.sock_path, ctx.self_cfg)?)
+        } catch {
+            _ => .None
+        }
+        match snap_opt {
+            .Some(snap) => send_json(fd, 200u64, "OK", std.json.encode(snap)),
+            .None => send_json(fd, 502u64, "Bad Gateway", "{\"ok\":false,\"error\":\"Cannot reach Docker socket\"}"),
+        }
+        return .None
+    }
+
+    // 3b. Bounded on-demand mount sizes (`POST /api/mount-sizes?target=container:foo`). It starts a container, so it is
+    // no GET: those are open to the read-only token, and any website can make a browser send one.
+    if req.method == "POST" && req.path == "/api/mount-sizes" {
+        let target = url_decode(query_param(req.query, "target"))
+        let refresh = query_param(req.query, "refresh") == "1"
+        if !refresh {
+            let hit = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
+                let raw = try { st.mount_sizes.get_str(target)?.clone() } catch { _ => return "" }
+                let pair = try { raw.split_once("\n")? } catch { _ => return "" }
+                let at = try { std.num.parse_u64(pair.before)? } catch { _ => 0u64 }
+                if at > 0u64 && now_s <= at + 120u64 { pair.after.clone() } else { "" }
+            }
+            if !hit.is_empty() {
+                send_json(fd, 200u64, "OK", hit)
+                return .None
+            }
+        }
+        let res = ddd.orchestrator.measure_mount_sizes(ctx.sock_path, ctx.self_cfg, target)
+        let body = std.json.encode(res)
+        if res.ok {
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+                if st.mount_sizes.len() >= 64u64 { st.mount_sizes = Map.new<str, str>() }
+                st.mount_sizes.insert(target.clone(), "${now_s}\n${body}")
+            }
+        }
+        send_json(fd, if res.ok { 200u64 } else { 400u64 }, if res.ok { "OK" } else { "Bad Request" }, body)
+        return .None
+    }
+
+    // 4. Backup Container (supports full, data_only, config_only, custom BackupOptions!)
+    if req.method == "POST" && req.path == "/api/backup/container" {
+        let val = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let cname = get_jstr(val, "container")
+        if cname.is_empty() {
+            send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Missing container\"}")
+            return .None
+        }
+        let level: u8 = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> u8 =>
+            st.settings.default_compression_level
+        }
+        let opts = parse_backup_options_from_val(val, level)
+        if wants_to_wait(req.query) {
+            let res = ddd.orchestrator.backup_container_with_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, cname, opts)
+            state_record_archive(st_shared, ctx.backup_dir, res.archive_name, res.status, res.backup_scope, "")
+            state_record_audit(st_shared, ctx.backup_dir, "backup", peer_ip, cname, res.ok, "scope=${res.backup_scope} archive=${res.archive_name}", now_s)
+            state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+                id: "bk_${now_s}",
+                kind: "backup",
+                target: cname,
+                ok: res.ok,
+                archive_name: res.archive_name.clone(),
+                size_bytes: res.compressed_bytes,
+                files_count: res.files_count,
+                duration_ms: res.total_wall_ms,
+                timestamp_epoch: now_s,
+                timestamp_iso: ddd.posix.format_epoch_iso(now_s),
+                message: if res.ok { "Backup complete and verified (${res.backup_scope})${warning_text(res.warnings)}" } else { res.error.clone() },
+            })
+            send_json(fd, if res.ok { 200u64 } else { 500u64 }, if res.ok { "OK" } else { "Error" }, std.json.encode(res))
+            return .None
+        }
+        let jid = state_alloc_job(st_shared, "backup", cname.clone(), now_s)
+        let _ = enqueue_job(st_shared, ctx.backup_dir, jobs.now, JobWork.Backup {
+            job_id: jid.clone(),
+            items: [BackupItem { kind: "container", name: cname.clone(), containers: [] }].to_vec(),
+            schedule: .None,
+            opts: move opts,
+            service_options: [],
+            keep: ddd.state.Keep.newest(0u64),
+            actor_ip: peer_ip,
+            schedule_id: "",
+        }, jid, "backup", cname, now_s)
+        send_json(fd, 202u64, "Accepted", "{\"ok\":true,\"job_id\":\"${jid}\",\"status\":\"queued\"}")
+        return .None
+    }
+
+    // 5. Backup Stack (concurrent scope + fork, supports selective services & BackupOptions!)
+    if req.method == "POST" && req.path == "/api/backup/stack" {
+        let val = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let stack = get_jstr(val, "stack")
+        let cnames = Vec.new<str>()
+        if val.get_view("containers") is .Some(cv) {
+            match cv {
+                std.json.Value.List { items } => {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        let s = items[i].as_str() ?? ""
+                        if !s.is_empty() { cnames.push(s) }
+                        i = i + 1u64
+                    }
+                }
+                _ => ()
+            }
+        }
+        if stack.is_empty() || cnames.is_empty() {
+            send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Missing stack or containers\"}")
+            return .None
+        }
+        let level: u8 = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> u8 =>
+            st.settings.default_compression_level
+        }
+        let opts = parse_backup_options_from_val(val, level)
+        let (svc_opts, svc_err) = parse_service_options(val, cnames, opts)
+        if !svc_err.is_empty() {
+            let eb = std.bytes.Bytes.new()
+            eb.push_str("{\"ok\":false,\"error\":")
+            push_jstr(mut eb, svc_err)
+            eb.push_str("}")
+            send_json(fd, 400u64, "Bad Request", try { eb.to_str()? } catch { _ => "{\"ok\":false}" })
+            return .None
+        }
+        if wants_to_wait(req.query) {
+            let res = ddd.orchestrator.backup_stack_with_service_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, stack, cnames, opts, svc_opts)
+            state_record_archive(st_shared, ctx.backup_dir, res.archive_name, res.status, res.backup_scope, "")
+            state_record_audit(st_shared, ctx.backup_dir, "stack_backup", peer_ip, stack, res.ok, "scope=${res.backup_scope} services=${cnames.len()}", now_s)
+            state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+                id: "sbk_${now_s}",
+                kind: "stack_backup",
+                target: stack,
+                ok: res.ok,
+                archive_name: res.archive_name.clone(),
+                size_bytes: res.compressed_bytes,
+                files_count: res.archived_files,
+                duration_ms: res.total_wall_ms,
+                timestamp_epoch: now_s,
+                timestamp_iso: ddd.posix.format_epoch_iso(now_s),
+                message: if res.ok { "Stack backup complete and verified (${res.backup_scope})${warning_text(res.warnings)}" } else { res.error.clone() },
+            })
+            send_json(fd, if res.ok { 200u64 } else { 500u64 }, if res.ok { "OK" } else { "Error" }, std.json.encode(res))
+            return .None
+        }
+        let jid = state_alloc_job(st_shared, "stack_backup", stack.clone(), now_s)
+        let _ = enqueue_job(st_shared, ctx.backup_dir, jobs.now, JobWork.Backup {
+            job_id: jid.clone(),
+            items: [BackupItem { kind: "stack", name: stack.clone(), containers: move cnames }].to_vec(),
+            schedule: .None,
+            opts: move opts,
+            service_options: move svc_opts,
+            keep: ddd.state.Keep.newest(0u64),
+            actor_ip: peer_ip,
+            schedule_id: "",
+        }, jid, "stack_backup", stack, now_s)
+        send_json(fd, 202u64, "Accepted", "{\"ok\":true,\"job_id\":\"${jid}\",\"status\":\"queued\"}")
+        return .None
+    }
+
+    // 6. Backups Catalog (includes verified status & backup scope map)
+    if req.method == "GET" && req.path == "/api/backups" {
+        let items = ddd.orchestrator.list_backup_archives(ctx.backup_dir)
+        state_adopt_notes(st_shared, ctx.backup_dir)
+        let total: u64 = 0u64
+        for it in items { total = total + it.size_bytes }
+        let (made_json, title_json, scope_json) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (str, str, str) =>
+            (notes_json(items, st.made_by), notes_json(items, st.job_titles), notes_json(items, st.scope_cache))
+        }
+        let checks = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Map<str, str> => st.verified.clone() }
+        let ver_json = checks_json(ctx.backup_dir, items, checks)
+        let js = "{\"ok\":true,\"total_bytes\":${total},\"archives\":${std.json.encode(items)},\"verified\":${ver_json},\"scopes\":${scope_json},\"made_by\":${made_json},\"job_titles\":${title_json}}"
+        send_json(fd, 200u64, "OK", js)
+        return .None
+    }
+
+    // 7. Backup Inspect / Download / Delete (`/api/backups/<file>...`)
+    if req.path.starts_with("/api/backups/") {
+        let rest_v: view str = req.path[13..req.path.len()]
+        let rest = rest_v.to_owned()
+        if req.method == "GET" && rest.ends_with("/inspect") {
+            let fv: view str = rest[0..(rest.len() - 8u64)]
+            let fname = url_decode_path(fv.to_owned())
+            if !ddd.posix.is_archive_name(fname) {
+                send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid filename\"}")
+                return .None
+            }
+            let stamp = ddd.state.check_stamp(ctx.backup_dir, fname)
+            let scan = ddd.restore.inspect_archive(ctx.backup_dir, fname)
+            if !scan.locked { state_record_check(st_shared, ctx.backup_dir, fname, stamp, scan.ok) }
+            if role == ddd.auth.AuthRole.ReadOnly { scan = ddd.restore.without_secrets(scan) }
+            let (comp, envf) = if !scan.golden_record_json.is_empty() {
+                ddd.golden_record.generate_compose_and_env(scan.golden_record_json, "", "")
+            } else {
+                ("", "")
+            }
+            let b = std.bytes.Bytes.with_capacity(4096u64)
+            b.push_str("{\"ok\":true,\"scan\":")
+            b.push_str(std.json.encode(scan))
+            b.push_str(",\"compose_yml\":")
+            push_jstr(mut b, comp)
+            b.push_str(",\"env_file\":")
+            push_jstr(mut b, envf)
+            b.push_str("}")
+            let js = try { b.to_str()? } catch { _ => "{\"ok\":false}" }
+            send_json(fd, 200u64, "OK", js)
+            return .None
+        }
+        if req.method == "GET" && (rest.ends_with("/files") || rest.ends_with("/files/download")) {
+            let getting = rest.ends_with("/download")
+            let fv: view str = rest[0..(rest.len() - if getting { 15u64 } else { 6u64 })]
+            let fname = url_decode_path(fv.to_owned())
+            let service = url_decode(query_param(req.query, "service"))
+            if !getting {
+                let v = ddd.browse.look(ctx.backup_dir, fname, service, url_decode(query_param(req.query, "folder")), url_decode(query_param(req.query, "search")))
+                let (code, word) = if v.ok { (200u64, "OK") } else if v.error == "Invalid filename" { (400u64, "Bad Request") } else { (404u64, "Not Found") }
+                send_json(fd, code, word, std.json.encode(v))
+                return .None
+            }
+            if !start_transfer(st_shared) {
+                send_busy(fd)
+                return .None
+            }
+            let work = ddd.restore.begin_work(ctx.backup_dir)
+            defer ddd.restore.end_turn(work)
+            let t = ddd.browse.take(ctx.backup_dir, fname, service, url_decode(query_param(req.query, "path")))
+            if t.error.is_empty() { send_taken_file(fd, t.file, t.name) } else { send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":${jstr(t.error)}}") }
+            let _ = try { std.sys.Fs.remove_tree(t.stage)? } catch { std.sys.IoError { .. } => () }
+            end_transfer(st_shared)
+            state_record_audit(st_shared, ctx.backup_dir, "file_download", peer_ip, fname, t.error.is_empty(), url_decode(query_param(req.query, "path")), now_s)
+            return .None
+        }
+        if req.method == "GET" && rest.ends_with("/download") {
+            let fv: view str = rest[0..(rest.len() - 9u64)]
+            let fname = url_decode_path(fv.to_owned())
+            if !ddd.posix.is_archive_name(fname) {
+                send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid filename\"}")
+                return .None
+            }
+            if start_transfer(st_shared) {
+                send_file_stream(fd, "${ctx.backup_dir}/${fname}", fname)
+                end_transfer(st_shared)
+            } else {
+                send_busy(fd)
+            }
+            return .None
+        }
+        if req.method == "DELETE" && !rest.contains("/") {
+            let fname = url_decode_path(rest)
+            if !ddd.posix.is_archive_name(fname) {
+                send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid filename\"}")
+                return .None
+            }
+            let d = ddd.state.delete_backup(ctx.backup_dir, fname, query_param(req.query, "dependents") == "1")
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.forget(d.deleted) }
+            state_record_audit(st_shared, ctx.backup_dir, "delete", peer_ip, fname, d.ok, if d.ok { if d.deleted.len() > 1u64 { "Deleted ${std.text.join(d.deleted, ", ")}" } else { "Deleted archive" } } else { d.error.clone() }, now_s)
+            let (code, word) = if d.ok { (200u64, "OK") } else if !d.needed_by.is_empty() { (409u64, "Conflict") } else { (404u64, "Not Found") }
+            send_json(fd, code, word, "{\"ok\":${if d.ok { "true" } else { "false" }},\"deleted\":${std.json.encode(d.deleted)},\"needed_by\":${std.json.encode(d.needed_by)},\"error\":${jstr(d.error)}}")
+            return .None
+        }
+    }
+
+    // 7b. Offsite copies
+    if req.method == "GET" && req.path == "/api/offsite" {
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"offsite\":${offsite_json(ctx, st_shared)}}")
+        return .None
+    }
+    if req.method == "GET" && req.path == "/api/offsite/archives" {
+        let (all, err) = ddd.offsite.show(ctx.place)
+        send_json(fd, if err.is_empty() { 200u64 } else { 502u64 }, if err.is_empty() { "OK" } else { "Bad Gateway" }, "{\"ok\":${if err.is_empty() { "true" } else { "false" }},\"archives\":${std.json.encode(all)},\"error\":${jstr(err)}}")
+        return .None
+    }
+    if req.method == "POST" && req.path == "/api/offsite/check" {
+        let (all, err) = ddd.offsite.show(ctx.place)
+        std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+            st.offsite.next_try = 0u64
+            st.offsite.looked = 0u64
+            st.offsite_wake = true
+        }
+        send_json(fd, if err.is_empty() { 200u64 } else { 502u64 }, if err.is_empty() { "OK" } else { "Bad Gateway" }, "{\"ok\":${if err.is_empty() { "true" } else { "false" }},\"archives\":${all.len()},\"error\":${jstr(err)}}")
+        return .None
+    }
+    if req.method == "POST" && req.path == "/api/offsite/fetch" {
+        let body = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let name = get_jstr(body, "archive_filename")
+        if !ddd.posix.is_archive_name(name) || !ctx.place.usable() {
+            send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":${jstr(if ctx.place.usable() { "Invalid filename" } else { "No offsite storage is set" })}}")
+            return .None
+        }
+        let jid = state_alloc_job(st_shared, "offsite_fetch", name, now_s)
+        let queued = enqueue_job(st_shared, ctx.backup_dir, jobs.now, JobWork.Fetch { job_id: jid.clone(), name: name.clone(), actor_ip: peer_ip.clone() }, jid, "offsite_fetch", name, now_s)
+        send_json(fd, if queued { 202u64 } else { 503u64 }, if queued { "Accepted" } else { "Service Unavailable" }, "{\"ok\":${if queued { "true" } else { "false" }},\"job_id\":${jstr(jid)}${if queued { "" } else { ",\"error\":\"Too many jobs are waiting\"" }}}")
+        return .None
+    }
+
+    // 7d. The jobs and settings as a file. What is secret only comes out over POST, which a read-only token cannot use.
+    if req.method == "GET" && req.path == "/api/config/export" {
+        let packed = ddd.config.pack(config_now(ctx, st_shared, false), now_s)
+        send_http(fd, 200u64, "OK", "application/json; charset=utf-8", "Content-Disposition: attachment; filename=\"${packed.name}\"\r\n", packed.text)
+        return .None
+    }
+    if req.method == "POST" && req.path == "/api/config/export" {
+        let body = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let with_secrets = match body.get_view("secrets") { .Some(v) => v.as_bool() ?? false, .None => false }
+        let packed = ddd.config.pack(config_now(ctx, st_shared, with_secrets), now_s)
+        if !packed.error.is_empty() {
+            send_json(fd, 500u64, "Internal Server Error", ddd.config.error_json(packed.error))
+            return .None
+        }
+        state_record_audit(st_shared, ctx.backup_dir, "config_export", peer_ip, packed.name, true, if with_secrets { if packed.encrypted { "With addresses and logins, encrypted" } else { "With addresses and logins, readable" } } else { "Without addresses and logins" }, now_s)
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"name\":${jstr(packed.name)},\"encrypted\":${if packed.encrypted { "true" } else { "false" }},\"content\":${jstr(packed.text)}}")
+        return .None
+    }
+    if req.method == "POST" && req.path == "/api/config/import" {
+        let body = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let from = get_jstr(body, "offsite")
+        let (text, why) = if from.is_empty() { (get_jstr(body, "content"), "") } else {
+            match ddd.offsite.read_config(ctx.place, from) { .Ok(t) => (t, ""), .Err(e) => ("", e) }
+        }
+        let only_look = match body.get_view("dry_run") { .Some(v) => v.as_bool() ?? false, .None => false }
+        let said = if !why.is_empty() { ddd.config.error_json(why) } else { load_config(ctx, st_shared, if from.is_empty() { get_jstr(body, "name") } else { from }, text, only_look, peer_ip) }
+        let good = said.starts_with("{\"ok\":true")
+        send_json(fd, if good { 200u64 } else { 400u64 }, if good { "OK" } else { "Bad Request" }, said)
+        return .None
+    }
+
+    // 7c. Restore drills
+    if req.method == "GET" && req.path == "/api/drills" {
+        let all = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.state.DrillRecord> => st.drills.clone() }
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"drills\":${std.json.encode(all)}}")
+        return .None
+    }
+    if req.method == "POST" && req.path == "/api/drills" {
+        let body = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let name = get_jstr(body, "archive_filename")
+        let scope = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str => try { st.scope_cache.get_str(name)?.clone() } catch { _ => "" } }
+        let err = if !ddd.posix.is_archive_name(name) { "Invalid filename" }
+            else if !(try { std.sys.Fs.exists("${ctx.backup_dir}/${name}")? } catch { _ => false }) { "Archive not found: ${name}" }
+            else if !ddd.care.can_drill(scope) { "This backup is not complete, so nothing can start from it alone" }
+            else { "" }
+        if !err.is_empty() {
+            send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":${jstr(err)}}")
+            return .None
+        }
+        let jid = state_alloc_job(st_shared, "drill", name, now_s)
+        let queued = enqueue_job(st_shared, ctx.backup_dir, jobs.scheduled, JobWork.Drill { job_id: jid.clone(), name: name.clone(), actor_ip: peer_ip.clone() }, jid, "drill", name, now_s)
+        send_json(fd, if queued { 202u64 } else { 503u64 }, if queued { "Accepted" } else { "Service Unavailable" }, "{\"ok\":${if queued { "true" } else { "false" }},\"job_id\":${jstr(jid)}${if queued { "" } else { ",\"error\":\"Too many jobs are waiting\"" }}}")
+        return .None
+    }
+
+    // 7d. Remove a DDD-managed sandbox clone (`POST /api/sandbox/remove`)
+    if req.method == "POST" && req.path == "/api/sandbox/remove" {
+        let body = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let sid = get_jstr(body, "sandbox_id")
+        let target = get_jstr(body, "name")
+        let res = ddd.restore.remove_sandbox(ctx.sock_path, sid)
+        let detail = if res.ok {
+            "Removed ${res.removed_containers} container(s), ${res.removed_volumes} volume(s), ${res.removed_networks} network(s)"
+        } else {
+            res.error.clone()
+        }
+        state_record_audit(st_shared, ctx.backup_dir, "remove_clone", peer_ip, if target.is_empty() { sid } else { target }, res.ok, detail, now_s)
+        send_json(fd, if res.ok { 200u64 } else { 400u64 }, if res.ok { "OK" } else { "Bad Request" }, std.json.encode(res))
+        return .None
+    }
+
+    // 8a. Stack Restore Pre-Flight (`POST /api/restore/stack/preflight`)
+    if req.method == "POST" && req.path == "/api/restore/stack/preflight" {
+        let val = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let fname = get_jstr(val, "archive_filename")
+        let stamp = if ddd.posix.is_archive_name(fname) { ddd.state.check_stamp(ctx.backup_dir, fname) } else { "" }
+        let pf = ddd.restore.preflight_stack_archive(ctx.sock_path, ctx.self_cfg, fname)
+        if pf.ok { state_record_check(st_shared, ctx.backup_dir, fname, stamp, pf.all_verified) }
+        if role == ddd.auth.AuthRole.ReadOnly {
+            pf.compose_yml = ""
+            pf.env_file = ""
+        }
+        send_json(fd, if pf.ok { 200u64 } else { 400u64 }, if pf.ok { "OK" } else { "Bad Request" }, std.json.encode(pf))
+        return .None
+    }
+
+    // 8b. Stack Restore Execute (`POST /api/restore/stack/execute`)
+    if req.method == "POST" && req.path == "/api/restore/stack/execute" {
+        let sreq_opt: Option<ddd.restore.StackRestoreRequest> = try {
+            .Some(std.json.decode<ddd.restore.StackRestoreRequest>(req.body)?)
+        } catch {
+            _ => .None
+        }
+        let sreq = match sreq_opt {
+            .Some(r) => move r,
+            .None => {
+                send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid StackRestoreRequest JSON\"}")
+                return .None
+            }
+        }
+        sreq.drill = ""
+        // A big stack takes longer than a proxy waits for an answer, so only who asks for it gets the result at once.
+        if !wants_to_wait(req.query) {
+            let target = sreq.archive_filename.clone()
+            let jid = state_alloc_job(st_shared, "stack_restore", target, now_s)
+            let _ = enqueue_job(st_shared, ctx.backup_dir, jobs.now, JobWork.StackRestore { job_id: jid.clone(), req: move sreq, actor_ip: peer_ip }, jid, "stack_restore", target, now_s)
+            send_json(fd, 202u64, "Accepted", "{\"ok\":true,\"job_id\":\"${jid}\",\"status\":\"queued\"}")
+            return .None
+        }
+        let res = ddd.restore.restore_stack_archive(ctx.sock_path, ctx.self_cfg, sreq)
+        record_stack_restore(ctx, st_shared, "srs_${now_s}", res, peer_ip, now_s)
+        let st_code = if res.ok { 200u64 } else if res.error.starts_with("Invalid ") { 400u64 } else { 409u64 }
+        let st_msg = if res.ok { "OK" } else if st_code == 400u64 { "Bad Request" } else { "Conflict" }
+        send_json(fd, st_code, st_msg, std.json.encode(res))
+        return .None
+    }
+
+    // 8c. Single-Container Restore Pre-Flight
+    if req.method == "POST" && req.path == "/api/restore/preflight" {
+        let val = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+        let fname = get_jstr(val, "archive_filename")
+        let target_override = get_jstr(val, "target_name")
+        if !ddd.posix.is_archive_name(fname) {
+            send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid archive filename\"}")
+            return .None
+        }
+        let stamp = ddd.state.check_stamp(ctx.backup_dir, fname)
+        let scan = ddd.restore.look_at_backup(ctx.backup_dir, fname, false)
+        if scan.locked {
+            send_json(fd, 409u64, "Conflict", "{\"ok\":false,\"error\":${jstr(scan.error)}}")
+            return .None
+        }
+        state_record_check(st_shared, ctx.backup_dir, fname, stamp, scan.ok)
+        let pf = ddd.restore.run_live_preflight(ctx.sock_path, ctx.self_cfg, scan.golden_record_json, target_override)
+        let (comp, envf) = ddd.golden_record.generate_compose_and_env(scan.golden_record_json, target_override, "")
+        let guide = ddd.folders.build_guide(ctx.sock_path, ctx.self_cfg, [ddd.restore.guide_part(pf.original_name, scan)].to_vec())
+        if role == ddd.auth.AuthRole.ReadOnly {
+            scan = ddd.restore.without_secrets(scan)
+            comp = ""
+            envf = ""
+        }
+        let b = std.bytes.Bytes.with_capacity(4096u64)
+        b.push_str("{\"ok\":true,\"verify\":")
+        b.push_str(std.json.encode(scan))
+        b.push_str(",\"preflight\":")
+        b.push_str(std.json.encode(pf))
+        b.push_str(",\"guide\":")
+        b.push_str(std.json.encode(guide))
+        b.push_str(",\"compose_yml\":")
+        push_jstr(mut b, comp)
+        b.push_str(",\"env_file\":")
+        push_jstr(mut b, envf)
+        b.push_str("}")
+        let js = try { b.to_str()? } catch { _ => "{\"ok\":false}" }
+        send_json(fd, 200u64, "OK", js)
+        return .None
+    }
+
+    // 9. Restore Execute
+    if req.method == "POST" && req.path == "/api/restore/execute" {
+        let rreq_opt: Option<ddd.restore.RestoreRequest> = try {
+            .Some(std.json.decode<ddd.restore.RestoreRequest>(req.body)?)
+        } catch {
+            _ => .None
+        }
+        let rreq = match rreq_opt {
+            .Some(r) => move r,
+            .None => {
+                send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid RestoreRequest JSON\"}")
+                return .None
+            }
+        }
+        rreq.drill = ""
+        rreq.sandbox_id = ""
+        if wants_to_wait(req.query) {
+            let res = ddd.restore.restore_archive(ctx.sock_path, ctx.self_cfg, rreq)
+            state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+                id: "rs_${now_s}",
+                kind: "restore",
+                target: res.restored_container_name.clone(),
+                ok: res.ok,
+                archive_name: res.archive_filename.clone(),
+                size_bytes: res.extracted_bytes,
+                files_count: res.extracted_files,
+                duration_ms: res.total_wall_ms,
+                timestamp_epoch: now_s,
+                timestamp_iso: ddd.posix.format_epoch_iso(now_s),
+                message: if res.ok { "Restored (${res.mode})${warning_text(res.warnings)}" } else { res.error.clone() },
+            })
+            state_record_audit(st_shared, ctx.backup_dir, "restore", peer_ip, res.restored_container_name, res.ok, "mode=${res.mode} archive=${res.archive_filename}", now_s)
+            let st_code = if res.ok { 200u64 } else if res.error.starts_with("Invalid ") { 400u64 } else { 409u64 }
+        let st_msg = if res.ok { "OK" } else if st_code == 400u64 { "Bad Request" } else { "Conflict" }
+        send_json(fd, st_code, st_msg, std.json.encode(res))
+            return .None
+        }
+        let jid = state_alloc_job(st_shared, "restore", rreq.archive_filename.clone(), now_s)
+        let target = rreq.archive_filename.clone()
+        let _ = enqueue_job(st_shared, ctx.backup_dir, jobs.now, JobWork.Restore { job_id: jid.clone(), req: move rreq, actor_ip: peer_ip }, jid, "restore", target, now_s)
+        send_json(fd, 202u64, "Accepted", "{\"ok\":true,\"job_id\":\"${jid}\",\"status\":\"queued\"}")
+        return .None
+    }
+
+    if req.method == "POST" && req.path == "/api/restore/files" {
+        let freq: Option<ddd.browse.FilesRequest> = try { .Some(std.json.decode<ddd.browse.FilesRequest>(req.body)?) } catch { _ => .None }
+        let .Some(rreq) = freq else {
+            send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid request JSON\"}")
+            return .None
+        }
+        if wants_to_wait(req.query) {
+            let res = ddd.browse.put_back(ctx.sock_path, ctx.self_cfg, rreq)
+            record_files_restore(ctx, st_shared, "rf_${now_s}", res, peer_ip, now_s)
+            send_json(fd, if res.ok { 200u64 } else { 409u64 }, if res.ok { "OK" } else { "Conflict" }, std.json.encode(res))
+            return .None
+        }
+        let target = rreq.archive_filename.clone()
+        let jid = state_alloc_job(st_shared, "files_restore", target, now_s)
+        let _ = enqueue_job(st_shared, ctx.backup_dir, jobs.now, JobWork.Files { job_id: jid.clone(), req: rreq, actor_ip: peer_ip }, jid, "files_restore", target, now_s)
+        send_json(fd, 202u64, "Accepted", "{\"ok\":true,\"job_id\":\"${jid}\",\"status\":\"queued\"}")
+        return .None
+    }
+
+    // 10. Jobs (list all or fetch single job by ID)
+    if req.method == "GET" && req.path == "/api/jobs" {
+        let js = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
+            let jobs = st.jobs.clone()
+            if role == ddd.auth.AuthRole.ReadOnly { for j in mut jobs { j.result_json = "" } }
+            "{\"ok\":true,\"jobs\":${std.json.encode(jobs)}}"
+        }
+        send_json(fd, 200u64, "OK", js)
+        return .None
+    }
+    if req.method == "GET" && req.path.starts_with("/api/jobs/") {
+        let jid_v: view str = req.path[10..req.path.len()]
+        let jid = url_decode_path(jid_v.to_owned())
+        let found: Option<ddd.state.JobRecord> = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<ddd.state.JobRecord> =>
+            for j in st.jobs {
+                if j.id == jid { return .Some(j.clone()) }
+            }
+            .None
+        }
+        match found {
+            .Some(job) => {
+                if role == ddd.auth.AuthRole.ReadOnly { job.result_json = "" }
+                send_json(fd, 200u64, "OK", "{\"ok\":true,\"job\":${std.json.encode(job)}}")
+            }
+            .None => send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":${jstr("Job not found: ${jid}")}}"),
+        }
+        return .None
+    }
+
+    if req.method == "POST" && req.path.starts_with("/api/jobs/") && req.path.ends_with("/cancel") && req.path.len() > 17u64 {
+        let jv: view str = req.path[10u64..(req.path.len() - 7u64)]
+        let jid = url_decode_path(jv.to_owned())
+        let state = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
+            for j in st.jobs {
+                if j.id != jid { continue }
+                return cancel_state(j.kind, j.status)
+            }
+            ""
+        }
+        if state != "open" {
+            let why = if state == "restore" { "A restore cannot be cancelled: it would leave half of the data behind" } else if state == "over" { "This job is already over" } else { "Job not found" }
+            send_json(fd, if state.is_empty() { 404u64 } else { 409u64 }, if state.is_empty() { "Not Found" } else { "Conflict" }, "{\"ok\":false,\"error\":${jstr(why)}}")
+            return .None
+        }
+        let ok = ddd.orchestrator.cancel_backup(ctx.sock_path, ctx.backup_dir, jid)
+        state_record_audit(st_shared, ctx.backup_dir, "cancel", peer_ip, jid, ok, "Backup cancelled", now_s)
+        send_json(fd, if ok { 202u64 } else { 500u64 }, if ok { "Accepted" } else { "Error" }, "{\"ok\":${if ok { "true" } else { "false" }}}")
+        return .None
+    }
+
+    // 11. Schedules CRUD + Run Now
+    if req.method == "GET" && req.path == "/api/schedules" {
+        let items = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.state.ScheduleItem> => st.schedules.clone() }
+        if role == ddd.auth.AuthRole.ReadOnly { items = ddd.state.schedules_without_secrets(items) }
+        let next = Map.new<str, u64>()
+        for i in items { next.insert(i.id.clone(), ddd.state.next_run(i, now_s, ctx.zone)) }
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"timezone\":${jstr(ctx.zone.name)},\"timezone_error\":${jstr(ctx.zone_error)},\"utc_offset_min\":${ctx.zone.offset_at(now_s.to_i64()) / 60i64},\"schedules\":${std.json.encode(items)},\"next_runs\":${std.json.encode(next)},\"problems\":${std.json.encode(ddd.state.schedule_problems(items, now_s))}}")
+        return .None
+    }
+    if req.method == "POST" && req.path == "/api/schedules" {
+        let item_opt: Option<ddd.state.ScheduleItem> = try {
+            .Some(std.json.decode<ddd.state.ScheduleItem>(req.body)?)
+        } catch {
+            _ => .None
+        }
+        let item = match item_opt {
+            .Some(s) => move s,
+            .None => {
+                send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid schedule JSON\"}")
+                return .None
+            }
+        }
+        let sch_err = ddd.state.schedule_error(item)
+        if !sch_err.is_empty() {
+            let eb = std.bytes.Bytes.new()
+            eb.push_str("{\"ok\":false,\"error\":")
+            push_jstr(mut eb, sch_err)
+            eb.push_str("}")
+            send_json(fd, 400u64, "Bad Request", try { eb.to_str()? } catch { _ => "{\"ok\":false}" })
+            return .None
+        }
+        ddd.state.forget_runs(mut item)
+        if item.id.is_empty() {
+            item.id = "sch_${now_s}_${std.perf.now_ns() % 10000u64}"
+        }
+        let saved = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+            let before = st.schedules.clone()
+            let replaced = false
+            let i: u64 = 0u64
+            while i < st.schedules.len() {
+                if st.schedules[i].id == item.id {
+                    ddd.state.carry_runs(mut item, st.schedules[i])
+                    st.schedules[i] = item.clone()
+                    replaced = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !replaced { st.schedules.push(item.clone()) }
+            let done = st.can_save(ctx.backup_dir) && ddd.state.save_schedules(ctx.backup_dir, st.schedules)
+            if !done { st.schedules = before }
+            done
+        }
+        if !saved { send_not_saved(fd); return .None }
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"schedule\":${std.json.encode(item)},\"warning\":${jstr(target_warning(ctx, item))}}")
+        return .None
+    }
+    if req.path.starts_with("/api/schedules/") {
+        let rest_v: view str = req.path[15..req.path.len()]
+        let rest = rest_v.to_owned()
+        if req.method == "DELETE" && !rest.contains("/") {
+            let sid = url_decode_path(rest)
+            let saved = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+                let before = st.schedules.clone()
+                let kept = Vec.new<ddd.state.ScheduleItem>()
+                for s in st.schedules {
+                    if s.id != sid { kept.push(s.clone()) }
+                }
+                st.schedules = move kept
+                let done = st.can_save(ctx.backup_dir) && ddd.state.save_schedules(ctx.backup_dir, st.schedules)
+                if !done { st.schedules = before }
+                done
+            }
+            if !saved { send_not_saved(fd); return .None }
+            send_json(fd, 200u64, "OK", "{\"ok\":true}")
+            return .None
+        }
+        if req.method == "POST" && rest.ends_with("/run") {
+            let sv: view str = rest[0..(rest.len() - 4u64)]
+            let sid = url_decode_path(sv.to_owned())
+            let busy = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+                for s in st.schedules { if s.id == sid && s.last_status == "queued" { return true } }
+                false
+            }
+            if busy {
+                send_json(fd, 409u64, "Conflict", "{\"ok\":false,\"error\":\"This job is already waiting or running\"}")
+                return .None
+            }
+            let found_opt = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<ddd.state.ScheduleItem> =>
+                let hit = ddd.state.mark_schedule_run(mut st.schedules, sid, now_s)
+                if hit is .Some(_) { let _ = st.can_save(ctx.backup_dir) && ddd.state.save_schedules(ctx.backup_dir, st.schedules) }
+                hit
+            }
+            match found_opt {
+                .Some(sch) => {
+                    let level: u8 = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> u8 =>
+                        st.settings.default_compression_level
+                    }
+                    let jid = enqueue_schedule(ctx, st_shared, jobs.scheduled, sch, level, peer_ip, now_s)
+                    send_json(fd, 202u64, "Accepted", "{\"ok\":true,\"job_id\":\"${jid}\"}")
+                }
+                .None => send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":\"Schedule not found\"}"),
+            }
+            return .None
+        }
+    }
+
+    if req.method == "GET" && req.path == "/api/container-settings" {
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"settings\":${std.json.encode(if role == ddd.auth.AuthRole.ReadOnly { ddd.state.containers_without_secrets(ddd.state.load_container_settings(ctx.backup_dir)) } else { ddd.state.load_container_settings(ctx.backup_dir) })}}")
+        return .None
+    }
+    if req.method == "POST" && req.path == "/api/container-settings" {
+        let item: Option<ddd.state.ContainerSettings> = try { .Some(std.json.decode<ddd.state.ContainerSettings>(req.body)?) } catch { _ => .None }
+        let (target, err) = match item {
+            .Some(i) => (i.target.clone(), std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str => ddd.state.save_container_settings(ctx.backup_dir, i) }),
+            .None => ("", "Invalid settings JSON"),
+        }
+        state_record_audit(st_shared, ctx.backup_dir, "container_settings", peer_ip, target, err.is_empty(), if err.is_empty() { "Backup settings changed" } else { err.clone() }, now_s)
+        send_json(fd, if err.is_empty() { 200u64 } else { 400u64 }, if err.is_empty() { "OK" } else { "Bad Request" }, "{\"ok\":${if err.is_empty() { "true" } else { "false" }},\"error\":${jstr(err)}}")
+        return .None
+    }
+
+    // 12. History, Audit Trail & Settings
+    if req.method == "GET" && req.path == "/api/history" {
+        let fresh = ddd.state.load_history(ctx.backup_dir)
+        let js = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
+            ddd.state.adopt_mcp_history(mut st.history, mut st.made, fresh)
+            "{\"ok\":true,\"history\":${std.json.encode(st.history)}}"
+        }
+        send_json(fd, 200u64, "OK", js)
+        return .None
+    }
+
+    if req.method == "GET" && req.path == "/api/audit" {
+        let js = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
+            "{\"ok\":true,\"audit\":${std.json.encode(st.audit)}}"
+        }
+        send_json(fd, 200u64, "OK", js)
+        return .None
+    }
+
+    if req.method == "GET" && req.path == "/api/settings" {
+        let items = ddd.orchestrator.list_backup_archives(ctx.backup_dir)
+        let total_b: u64 = 0u64
+        for it in items { total_b = total_b + it.size_bytes }
+        let (set_json, sch_cnt, hist_cnt) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (str, u64, u64) =>
+            let shown = st.settings.clone()
+            // The address can carry a token.
+            if role == ddd.auth.AuthRole.ReadOnly { shown.notify_url = "" }
+            if !shown.notify_auth.is_empty() { shown.notify_auth = ddd.notify.KEPT }
+            (std.json.encode(shown), st.schedules.len(), st.history.len())
+        }
+        let disk = ddd.state.DiskSummary {
+            backup_dir: ctx.backup_dir.clone(),
+            archive_count: items.len(),
+            total_bytes: total_b,
+            schedules_count: sch_cnt,
+            history_count: hist_cnt,
+            rss_kb: ddd.posix.read_current_rss_kb(),
+            peak_rss_kb: ddd.posix.read_peak_rss_kb(),
+        }
+        send_json(fd, 200u64, "OK", "{\"ok\":true,\"settings\":${set_json},\"disk\":${std.json.encode(disk)}}")
+        return .None
+    }
+
+    if req.method == "POST" && req.path == "/api/settings" {
+        let s_opt: Option<ddd.state.AppSettings> = try {
+            .Some(std.json.decode<ddd.state.AppSettings>(req.body)?)
+        } catch {
+            _ => .None
+        }
+        match s_opt {
+            .Some(s) => {
+                // A client that knows nothing of messages must not switch them off.
+                let sent = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+                let old = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> ddd.state.AppSettings => st.settings.clone() }
+                ddd.state.keep_unmentioned(mut s, sent, old)
+                // A saved login goes to no other server than the one it was entered for.
+                if s.notify_auth == ddd.notify.KEPT { s.notify_auth = if ddd.notify.same_server(s.notify_url, old.notify_url) { old.notify_auth.clone() } else { "" } }
+                let bad = ddd.state.settings_error(s)
+                if !bad.is_empty() {
+                    send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":${jstr(bad)}}")
+                    return .None
+                }
+                let saved = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+                    let done = st.can_save(ctx.backup_dir) && ddd.state.save_settings(ctx.backup_dir, s)
+                    if done { st.settings = s.clone() }
+                    done
+                }
+                if !saved { send_not_saved(fd); return .None }
+                send_json(fd, 200u64, "OK", "{\"ok\":true,\"notify_login\":${if s.notify_auth.is_empty() { "false" } else { "true" }}}")
+            }
+            .None => send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid settings JSON\"}"),
+        }
+        return .None
+    }
+
+    if req.method == "POST" && req.path == "/api/settings/test-notify" {
+        let to = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> ddd.state.AppSettings => st.settings.clone() }
+        let err = if to.notify_url.is_empty() { "No address is set" } else {
+            ddd.notify.send(ddd.notify.Outgoing { kind: "message", job: "", url: to.notify_url.clone(), auth: to.notify_auth.clone(), title: "DDD test", text: "This is a test message from DDD. Messages about your backups arrive here.", tries: 0u64, not_before: 0u64 }, ctx.self_cfg.ca_file).0
+        }
+        send_json(fd, if err.is_empty() { 200u64 } else { 502u64 }, if err.is_empty() { "OK" } else { "Bad Gateway" }, "{\"ok\":${if err.is_empty() { "true" } else { "false" }},\"error\":${jstr(err)}}")
+        return .None
+    }
+
+    send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":\"Not found\"}")
+    .None
+}
+
+fn resolve_stack_containers(
+    sock_path: str,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+    stack_name: str,
+) -> Vec<str> needs { std.sys.Net } {
+    let out = Vec.new<str>()
+    let snap_opt: Option<ddd.orchestrator.DiscoverySnapshot> = try {
+        .Some(ddd.orchestrator.discover_containers(sock_path, self_cfg)?)
+    } catch {
+        _ => .None
+    }
+    if snap_opt is .Some(snap) {
+        for st in snap.stacks {
+            if st.name == stack_name {
+                for c in st.containers { out.push(c.name.clone()) }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Background Workers (HTTP pool, Job Executor, Scheduler Loop)
+// ============================================================================
+
+fn http_worker_loop(
+    conn_ch: std.sync.Channel<Arrived>,
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    jobs: JobQueues,
+    sse_ch: std.sync.Channel<EventClient>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Dns } {
+    while true {
+        let arrived = try { conn_ch.recv()? } catch { _ => break }
+        let raw_fd = arrived.raw_fd
+        let keep = handle_connection(raw_fd, arrived.data, ctx, st_shared, jobs)
+        let handed_over = match keep {
+            .Some(who) => match sse_ch.try_send(EventClient { raw_fd: raw_fd, full: who.full, last_seq: 0u64, session: who.session.clone() }) { .Ok(_) => true, .Err(_) => false },
+            .None => false,
+        }
+        if !handed_over { std.sys.Net.close_quiet(std.os.from_raw(raw_fd)) }
+    }
+}
+
+fn for_job(opts: ddd.orchestrator.BackupOptions, job_id: str) -> ddd.orchestrator.BackupOptions {
+    let o = opts.clone()
+    o.job_id = job_id.clone()
+    o
+}
+
+fn job_status(ok: bool, error: str) -> str {
+    if ok { "done" } else if error == ddd.orchestrator.CANCELLED { "cancelled" } else { "failed" }
+}
+
+/// What a job covers right now. A container that comes along with its stack is not backed up twice, and DDD itself is
+/// not part of "everything": it is what restores the rest.
+pub fn items_of(sch: ddd.state.ScheduleItem, snap: ddd.orchestrator.DiscoverySnapshot) -> Vec<BackupItem> {
+    let out = Vec.new<BackupItem>()
+    if sch.target_kind == "all" {
+        for st in snap.stacks {
+            if sch.skip.contains("stack:${st.name}") { continue }
+            let names = Vec.new<str>()
+            for c in st.containers { if !c.is_self && c.sandbox_id.is_empty() && !sch.skip.contains("container:${c.name}") { names.push(c.name.clone()) } }
+            if !names.is_empty() { out.push(BackupItem { kind: "stack", name: st.name.clone(), containers: names }) }
+        }
+        for c in snap.standalone {
+            if !c.is_self && c.sandbox_id.is_empty() && !sch.skip.contains("container:${c.name}") { out.push(BackupItem { kind: "container", name: c.name.clone(), containers: [] }) }
+        }
+        return out
+    }
+    let targets = if sch.target_kind == "list" { sch.targets.clone() } else { ["${sch.target_kind}:${sch.target_name}"].to_vec() }
+    for t in targets {
+        let (kind, name) = ddd.state.split_target(t)
+        let covered = false
+        if kind == "container" {
+            for st in snap.stacks {
+                if !targets.contains("stack:${st.name}") { continue }
+                for c in st.containers { if c.name == name { covered = true } }
+            }
+        }
+        for o in out { if o.kind == kind && o.name == name { covered = true } }
+        if !covered { out.push(BackupItem { kind: kind, name: name, containers: [] }) }
+    }
+    out
+}
+
+/// One word and one sentence for a job, from how its parts ended.
+pub fn job_outcome(results: Vec<ItemResult>) -> (str, str) {
+    if results.is_empty() { return ("failed", "There was nothing to back up") }
+    if results.len() == 1u64 { return if results[0u64].status == "complete" && !results[0u64].after_error.is_empty() { ("partial", "The backup itself is fine. ${results[0u64].after_error}") } else { (results[0u64].status.clone(), results[0u64].error.clone()) } }
+    let good: u64 = 0u64
+    let any = false
+    let why = Vec.new<str>()
+    for r in results {
+        if r.error == ddd.orchestrator.CANCELLED { return ("cancelled", ddd.orchestrator.CANCELLED) }
+        if !r.archive.is_empty() { any = true }
+        if r.status == "complete" && !r.after_error.is_empty() { why.push(r.after_error.clone()); good = good + 1u64; continue }
+        if r.status == "complete" { good = good + 1u64; continue }
+        let what = if !r.error.is_empty() { r.error.clone() } else if !r.warnings.is_empty() { r.warnings[r.warnings.len() - 1u64].clone() } else { "incomplete" }
+        why.push("${r.name}: ${what}")
+    }
+    if why.is_empty() { return ("complete", "") }
+    let n = why.len()
+    if n > 3u64 { why.truncate(3u64); why.push("and ${n - 3u64} more") }
+    (if any { "partial" } else { "failed" }, "${good} of ${results.len()} are complete. ${std.text.join(why, "; ")}")
+}
+
+/// What another try of a job is about: only what failed the last time.
+pub fn only_failed(items: Vec<BackupItem>, failed: Vec<str>) -> Vec<BackupItem> {
+    if failed.is_empty() { return items.clone() }
+    let out = Vec.new<BackupItem>()
+    for i in items { if failed.contains("${i.kind}:${i.name}") { out.push(i.clone()) } }
+    out
+}
+
+/// What another try could mend, and in words what it could not: a backup that was made and lacks something would lack it
+/// again. When nothing was backed up at all, everything `asked` for is worth another try.
+pub fn worth_retrying(results: Vec<ItemResult>, asked: Vec<str>) -> (Option<Vec<str>>, str) {
+    if results.is_empty() { return (.Some(asked.clone()), "") }
+    let failed = Vec.new<str>()
+    let lacking = Vec.new<str>()
+    for r in results {
+        if r.status == "complete" {
+            if !r.after_error.is_empty() { lacking.push(r.after_error.clone()) }
+            continue
+        }
+        if !r.ok { failed.push("${if r.kind == "stack_backup" { "stack" } else { "container" }}:${r.name}") }
+        else { lacking.push("${r.name}: ${if r.warnings.is_empty() { "incomplete" } else { r.warnings[r.warnings.len() - 1u64].clone() }}") }
+    }
+    (if failed.is_empty() { .None } else { .Some(move failed) }, std.text.join(lacking, "; "))
+}
+
+/// How the backup of one container or stack ended.
+pub struct ItemResult {
+    name: str,
+    kind: str, // "backup" | "stack_backup"
+    ok: bool,
+    status: str,
+    error: str,
+    warnings: Vec<str>,
+    after_error: str = "",
+    scope: str,
+    archive: str,
+    bytes: u64,
+    files: u64,
+    ms: u64,
+    json: str,
+}
+
+pub fn container_item(name: str, r: ddd.orchestrator.ContainerBackupResult) -> ItemResult {
+    ItemResult { name: name.clone(), kind: "backup", ok: r.ok, status: r.status.clone(), error: r.error.clone(), after_error: r.after_error.clone(), warnings: r.warnings.clone(), scope: r.backup_scope.clone(), archive: r.archive_name.clone(), bytes: r.compressed_bytes, files: r.files_count, ms: r.total_wall_ms, json: std.json.encode(r) }
+}
+
+pub fn stack_item(name: str, r: ddd.orchestrator.StackBackupResult) -> ItemResult {
+    ItemResult { name: name.clone(), kind: "stack_backup", ok: r.ok, status: r.status.clone(), error: r.error.clone(), after_error: r.after_error.clone(), warnings: r.warnings.clone(), scope: r.backup_scope.clone(), archive: r.archive_name.clone(), bytes: r.compressed_bytes, files: r.archived_files, ms: r.total_wall_ms, json: std.json.encode(r) }
+}
+
+fn back_up_item(
+    ctx: ServerContext,
+    item: BackupItem,
+    opts: ddd.orchestrator.BackupOptions,
+    service_options: Vec<ddd.orchestrator.ServiceBackupOptions>,
+) -> ItemResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    if item.kind != "stack" {
+        let r = ddd.orchestrator.backup_container_with_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, opts)
+        return container_item(item.name, r)
+    }
+    let containers = if item.containers.is_empty() { resolve_stack_containers(ctx.sock_path, ctx.self_cfg, item.name) } else { item.containers.clone() }
+    if containers.is_empty() {
+        return ItemResult { name: item.name.clone(), kind: "stack_backup", ok: false, status: "failed", error: "There is no stack named '${item.name}', or Docker did not answer", warnings: [], scope: opts.scope.clone(), archive: "", bytes: 0u64, files: 0u64, ms: 0u64, json: "" }
+    }
+    let r = ddd.orchestrator.backup_stack_with_service_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, containers, opts, service_options)
+    stack_item(item.name, r)
+}
+
+/// Run a backup job: everything it covers, one after the other. What fails does not keep the rest from its backup.
+fn run_backup(
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    job_id: str,
+    given: Vec<BackupItem>,
+    schedule: Option<ddd.state.ScheduleItem>,
+    opts: ddd.orchestrator.BackupOptions,
+    service_options: Vec<ddd.orchestrator.ServiceBackupOptions>,
+    keep: ddd.state.Keep,
+    actor_ip: str,
+    schedule_id: str,
+    now_s: u64,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc, std.sys.Dns } {
+    let items = given.clone()
+    let title = ""
+    let trouble = ""
+    let whole = false // a job that can cover more than one target
+    let mended = false // what failed before is gone by now
+    if schedule is .Some(sch) {
+        title = ddd.state.job_title(sch)
+        whole = sch.target_kind == "all" || sch.target_kind == "list"
+        // Another try belongs to the run that has already been announced.
+        if sch.retry_error.is_empty() {
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+                ddd.notify.queue(mut st.outbox, ddd.notify.Outgoing { kind: "start", job: title.clone(), url: sch.ping_url.clone(), auth: "", title: "", text: "", tries: 0u64, not_before: 0u64 })
+            }
+        }
+        let snap: Option<ddd.orchestrator.DiscoverySnapshot> = try { .Some(ddd.orchestrator.discover_containers(ctx.sock_path, ctx.self_cfg)?) } catch { _ => .None }
+        match snap {
+            .Some(s) => {
+                items = only_failed(items_of(sch, s), sch.retry_targets)
+                mended = items.is_empty() && !sch.retry_targets.is_empty()
+            }
+            .None => { trouble = "Docker did not answer" }
+        }
+    } else if !items.is_empty() { title = items[0u64].name.clone() }
+    let kind = if whole { "backup_job" } else if !items.is_empty() && items[0u64].kind == "stack" { "stack_backup" } else { "backup" }
+
+    let results = Vec.new<ItemResult>()
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let at = if whole { "${i + 1u64} of ${items.len()}: ${item.name}" } else if item.kind == "stack" { "Backing up the services of the stack (${opts.scope})…" } else { "Extracting Golden Record & streaming archive (${opts.scope}) via sister worker…" }
+        state_update_job(st_shared, ddd.state.JobRecord {
+            id: job_id.clone(),
+            kind: kind.clone(),
+            target: title.clone(),
+            status: "running",
+            progress_pct: if whole { 5u64 + 90u64 * i / items.len() } else { 30u64 },
+            stage: at,
+            started_epoch: now_s,
+        }, "job_update", "Backing up ${item.name}…", now_s)
+
+        let res = back_up_item(ctx, item, opts, service_options)
+        let end_s = ddd.posix.now_epoch_secs()
+        state_record_archive(st_shared, ctx.backup_dir, res.archive, res.status, res.scope, schedule_id)
+        if !keep.is_all() && !res.archive.is_empty() {
+            let gone = ddd.state.apply_retention(ctx.backup_dir, item.kind, item.name, keep, ctx.zone, schedule_id)
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.forget(gone) }
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+                if st.settings.offsite_delete == "follow" { for f in gone { st.offsite.to_delete.push(f.clone()) } }
+            }
+        }
+        state_record_audit(st_shared, ctx.backup_dir, res.kind, actor_ip, item.name, res.ok, "scope=${res.scope} archive=${res.archive}", end_s)
+        state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+            id: job_id.clone(),
+            kind: res.kind.clone(),
+            target: item.name.clone(),
+            ok: res.ok,
+            archive_name: res.archive.clone(),
+            size_bytes: res.bytes,
+            files_count: res.files,
+            duration_ms: res.ms,
+            timestamp_epoch: end_s,
+            timestamp_iso: ddd.posix.format_epoch_iso(end_s),
+            message: item_message(item.name, res),
+        })
+        let stop = res.error == ddd.orchestrator.CANCELLED
+        results.push(move res)
+        if stop { break }
+    }
+
+    let end_s = ddd.posix.now_epoch_secs()
+    let earlier: Vec<str> = match schedule { .Some(sch) => sch.retry_targets.clone(), .None => [] }
+    let (status, error) = if !trouble.is_empty() { ("failed", trouble) } else if mended { ("complete", "") } else { job_outcome(results) }
+    // Another try is only about a part of the job, so say which.
+    if whole && !error.is_empty() && status != "cancelled" && !earlier.is_empty() && !results.is_empty() {
+        error = if results.len() == 1u64 { "${results[0u64].name}: ${error}" } else { "Of what had failed before, ${error}" }
+    }
+    let ok = status == "complete" || (results.len() == 1u64 && results[0u64].ok)
+    let (again, unsettled) = worth_retrying(results, earlier)
+    let retry_at = state_finish_schedule(st_shared, ctx.backup_dir, schedule_id, status, error, if results.len() == 1u64 { results[0u64].warnings.clone() } else { [] }, again, unsettled, ctx.zone)
+    ddd.orchestrator.clear_cancel(ctx.backup_dir, job_id)
+    let one = !whole && results.len() == 1u64
+    let msg = if one { item_message(title, results[0u64]) } else if ok { "Backup job '${title}' complete: ${results.len()} backed up and verified" } else if status == "cancelled" { "Cancelled" } else { "Backup job '${title}': ${error}" }
+    if retry_at > 0u64 { msg = "${msg}. It is tried again in ${(retry_at - end_s + 59u64) / 60u64} minutes" }
+    state_update_job(st_shared, ddd.state.JobRecord {
+        id: job_id.clone(),
+        kind: kind,
+        target: title,
+        status: job_status(ok, error),
+        progress_pct: 100u64,
+        stage: if ok { "Complete" } else if status == "cancelled" || error == ddd.orchestrator.CANCELLED { "Cancelled" } else { "Failed" },
+        started_epoch: now_s,
+        finished_epoch: end_s,
+        archive_name: if one { results[0u64].archive.clone() } else { "" },
+        error: error,
+        result_json: if one { results[0u64].json.clone() } else { results_json(results) },
+    }, if ok { "backup_done" } else { "job_failed" }, msg, end_s)
+}
+
+pub fn item_message(name: str, res: ItemResult) -> str {
+    if res.ok { return "Backup complete and verified (${res.scope}): ${res.archive} (${res.files} files, ${res.ms} ms)${warning_text(res.warnings)}" }
+    if res.error == ddd.orchestrator.CANCELLED { "Cancelled" } else { "Backup failed for ${name}: ${res.error}" }
+}
+
+fn results_json(results: Vec<ItemResult>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"targets\":[")
+    for i in 0u64..results.len() {
+        let r = results[i]
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"name\":${jstr(r.name)},\"kind\":${jstr(r.kind)},\"status\":${jstr(r.status)},\"error\":${jstr(r.error)},\"archive_name\":${jstr(r.archive)},\"size_bytes\":${r.bytes}}")
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn stack_restore_message(res: ddd.restore.StackRestoreResult) -> str {
+    if res.ok { "Stack restored (${res.mode}, ${res.restored_services.len()} services)${warning_text(res.warnings)}" } else { res.error.clone() }
+}
+
+pub fn files_message(res: ddd.browse.FilesResult) -> str {
+    if res.ok { "Put ${res.files} file(s) back into ${std.text.join(res.restored_to, ", ")}${warning_text(res.warnings)}" } else { res.error.clone() }
+}
+
+fn record_files_restore(
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    id: str,
+    res: ddd.browse.FilesResult,
+    actor: str,
+    now_s: u64,
+) needs { std.sys.Fs } {
+    let target = if res.container.is_empty() { res.archive_filename.clone() } else { res.container.clone() }
+    state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+        id: id.clone(),
+        kind: "files_restore",
+        target: target.clone(),
+        ok: res.ok,
+        archive_name: res.archive_filename.clone(),
+        size_bytes: res.bytes,
+        files_count: res.files,
+        duration_ms: res.total_wall_ms,
+        timestamp_epoch: now_s,
+        timestamp_iso: ddd.posix.format_epoch_iso(now_s),
+        message: files_message(res),
+    })
+    state_record_audit(st_shared, ctx.backup_dir, "files_restore", actor, target, res.ok, if res.ok { "${res.files} file(s) into ${std.text.join(res.restored_to, ", ")}" } else { res.error.clone() }, now_s)
+}
+
+fn record_stack_restore(
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    id: str,
+    res: ddd.restore.StackRestoreResult,
+    actor: str,
+    now_s: u64,
+) needs { std.sys.Fs } {
+    state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+        id: id.clone(),
+        kind: "stack_restore",
+        target: res.stack_name.clone(),
+        ok: res.ok,
+        archive_name: res.archive_filename.clone(),
+        files_count: res.restored_services.len(),
+        duration_ms: res.total_wall_ms,
+        timestamp_epoch: now_s,
+        timestamp_iso: ddd.posix.format_epoch_iso(now_s),
+        message: stack_restore_message(res),
+    })
+    state_record_audit(st_shared, ctx.backup_dir, "stack_restore", actor, res.stack_name, res.ok, "mode=${res.mode} services=${res.restored_services.len()}", now_s)
+}
+
+/// The job as it stands once a stack restore is over.
+pub fn stack_restore_job(job_id: str, res: ddd.restore.StackRestoreResult, started: u64, ended: u64) -> ddd.state.JobRecord {
+    ddd.state.JobRecord {
+        id: job_id.clone(),
+        kind: "stack_restore",
+        // It can fail before the name of the stack is known.
+        target: if res.stack_name.is_empty() { res.archive_filename.clone() } else { res.stack_name.clone() },
+        status: job_status(res.ok, res.error),
+        progress_pct: 100u64,
+        stage: if res.ok { "Complete" } else { "Failed" },
+        started_epoch: started,
+        finished_epoch: ended,
+        archive_name: res.archive_filename.clone(),
+        error: res.error.clone(),
+        result_json: std.json.encode(res),
+    }
+}
+
+fn run_stack_restore(
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    job_id: str,
+    req: ddd.restore.StackRestoreRequest,
+    actor: str,
+    now_s: u64,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    let archive = req.archive_filename.clone()
+    let res = ddd.restore.restore_stack_and_tell(ctx.sock_path, ctx.self_cfg, req) { (pct: u64, stage: str) -> () =>
+        state_update_job(st_shared, ddd.state.JobRecord {
+            id: job_id.clone(),
+            kind: "stack_restore",
+            target: archive.clone(),
+            status: "running",
+            progress_pct: pct,
+            stage: stage.clone(),
+            started_epoch: now_s,
+        }, "job_update", "Restoring ${archive}: ${stage}", now_s)
+    }
+    let end_s = ddd.posix.now_epoch_secs()
+    let job = stack_restore_job(job_id, res, now_s, end_s)
+    let msg = if res.ok { stack_restore_message(res) } else { "Restore failed: ${res.error}" }
+    state_update_job(st_shared, move job, if res.ok { "restore_done" } else { "job_failed" }, msg, end_s)
+    record_stack_restore(ctx, st_shared, job_id, res, actor, end_s)
+}
+
+fn job_worker_loop(
+    job_ch: std.sync.Channel<JobWork>,
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc, std.sys.Dns } {
+    while true {
+        let work = try { job_ch.recv()? } catch { _ => break }
+        if is_stopping(st_shared) { continue }
+        let now_s = ddd.posix.now_epoch_secs()
+        match work {
+            JobWork.Backup { job_id, items, schedule, opts, service_options, keep, actor_ip, schedule_id } => {
+                run_backup(ctx, st_shared, job_id, items, schedule, for_job(opts, job_id), service_options, keep, actor_ip, schedule_id, now_s)
+            }
+            JobWork.Fetch { job_id, name, actor_ip } => run_fetch(ctx, st_shared, job_id, name, actor_ip, now_s),
+            JobWork.Files { job_id, req, actor_ip } => {
+                let job = ddd.state.JobRecord { id: job_id.clone(), kind: "files_restore", target: req.archive_filename.clone(), status: "running", progress_pct: 35u64, stage: "Unpacking and checking", started_epoch: now_s }
+                state_update_job(st_shared, job.clone(), "job_update", "Putting files back from ${req.archive_filename}", now_s)
+                let res = ddd.browse.put_back(ctx.sock_path, ctx.self_cfg, req)
+                let end_s = ddd.posix.now_epoch_secs()
+                job.status = job_status(res.ok, res.error)
+                job.progress_pct = 100u64
+                job.stage = if res.ok { "Complete" } else { "Failed" }
+                job.finished_epoch = end_s
+                job.archive_name = res.archive_filename.clone()
+                job.error = res.error.clone()
+                job.result_json = std.json.encode(res)
+                state_update_job(st_shared, job, if res.ok { "restore_done" } else { "job_failed" }, files_message(res), end_s)
+                record_files_restore(ctx, st_shared, job_id, res, actor_ip, end_s)
+            }
+            JobWork.Drill { job_id, name, actor_ip } => run_drill_job(ctx, st_shared, job_id, name, actor_ip, now_s),
+            JobWork.StackRestore { job_id, req, actor_ip } => run_stack_restore(ctx, st_shared, job_id, req, actor_ip, now_s),
+            JobWork.Restore { job_id, req, actor_ip } => {
+                let target_lbl = req.archive_filename.clone()
+                state_update_job(st_shared, ddd.state.JobRecord {
+                    id: job_id.clone(),
+                    kind: "restore",
+                    target: target_lbl.clone(),
+                    status: "running",
+                    progress_pct: 35u64,
+                    stage: "Verifying SHA-256 & restoring via sister worker…",
+                    started_epoch: now_s,
+                }, "job_update", "Restoring ${target_lbl}…", now_s)
+
+                let res = ddd.restore.restore_archive(ctx.sock_path, ctx.self_cfg, req)
+                let end_s = ddd.posix.now_epoch_secs()
+                let ev_type = if res.ok { "restore_done" } else { "job_failed" }
+                let msg = if res.ok {
+                    "Restore complete: ${res.restored_container_name} (${res.extracted_files} files, ${res.total_wall_ms} ms)${warning_text(res.warnings)}"
+                } else {
+                    "Restore failed: ${res.error}"
+                }
+                state_update_job(st_shared, ddd.state.JobRecord {
+                    id: job_id.clone(),
+                    kind: "restore",
+                    target: res.restored_container_name.clone(),
+                    status: job_status(res.ok, res.error),
+                    progress_pct: 100u64,
+                    stage: if res.ok { "Complete" } else if res.error == ddd.orchestrator.CANCELLED { "Cancelled" } else { "Failed" },
+                    started_epoch: now_s,
+                    finished_epoch: end_s,
+                    archive_name: res.archive_filename.clone(),
+                    error: res.error.clone(),
+                    result_json: std.json.encode(res),
+                }, ev_type, msg.clone(), end_s)
+
+                state_record_audit(st_shared, ctx.backup_dir, "restore", actor_ip, res.restored_container_name, res.ok, "mode=${res.mode}", end_s)
+                state_record_history(st_shared, ctx.backup_dir, ddd.state.HistoryEntry {
+                    id: job_id,
+                    kind: "restore",
+                    target: res.restored_container_name,
+                    ok: res.ok,
+                    archive_name: res.archive_filename,
+                    size_bytes: res.extracted_bytes,
+                    files_count: res.extracted_files,
+                    duration_ms: res.total_wall_ms,
+                    timestamp_epoch: end_s,
+                    timestamp_iso: ddd.posix.format_epoch_iso(end_s),
+                    message: msg,
+                })
+            }
+        }
+    }
+}
+
+fn scheduler_loop(
+    ctx: ServerContext,
+    st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
+    scheduled: std.sync.Channel<JobWork>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, ddd.crypt.Keys } {
+    // What a start catches up on is known only once the folder is there.
+    let first_pass = true
+    let (begun, mounted) = (false, false)
+    while true {
+        if begun {
+            for _ in 0u64..30u64 {
+                std.sys.Clock.sleep(std.time.seconds(1i64))
+                if mounted { take_handed_over(ctx, st_shared) }
+            }
+        }
+        begun = true
+        if is_stopping(st_shared) { return }
+        let now_s = ddd.posix.now_epoch_secs()
+        mounted = folder_problem(ctx, st_shared).is_empty()
+        let (due_items, comp_level) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Vec<ddd.state.ScheduleItem>, u8) =>
+            let due = ddd.state.take_due(mut st.schedules, now_s, ctx.zone, first_pass)
+            if !due.is_empty() { let _ = st.can_save(ctx.backup_dir) && ddd.state.save_schedules(ctx.backup_dir, st.schedules) }
+            (move due, st.settings.default_compression_level)
+        }
+        // Without the folder a job that is due still runs: it fails, and says so to whoever wants to hear of failures.
+        if mounted { first_pass = false }
+        // A small backup that is due together with a full one builds on that.
+        due_items.sort_by { (a: ddd.state.ScheduleItem, b: ddd.state.ScheduleItem) -> std.Ordering => (a.style == "changes").cmp(b.style == "changes") }
+        if !due_items.is_empty() {
+            for sch in due_items {
+                let _ = enqueue_schedule(ctx, st_shared, scheduled, sch, comp_level, "scheduler", now_s)
+            }
+        }
+    }
+}
+
+/// Run the commands that backups still owe which were cut off.
+fn make_up_for(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.crypt.Keys, ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    // In turns: one that stays down must not keep the others in their maintenance mode.
+    let open = Vec.new<ddd.hooks.Owed>()
+    let since = Vec.new<u64>()
+    while true {
+        catch_up(ctx, st_shared)
+        let now_s = ddd.posix.now_epoch_secs()
+        let new = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.hooks.Owed> => std.mem.take(mut st.owed) }
+        for o in new {
+            open.push(o.clone())
+            since.push(now_s)
+        }
+        let later = Vec.new<ddd.hooks.Owed>()
+        let later_since = Vec.new<u64>()
+        for i in 0u64..open.len() {
+            let o = open[i].clone()
+            match ddd.hooks.make_up(ctx.sock_path, ctx.backup_dir, mut o, now_s >= since[i] + 300u64) {
+                .Some(bad) => state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", open[i].name, bad.is_empty(), if bad.is_empty() { "Ran the command after a backup that was cut off" } else { bad.clone() }, ddd.posix.now_epoch_secs())
+                .None => {
+                    later.push(open[i].clone())
+                    later_since.push(since[i])
+                }
+            }
+        }
+        open = move later
+        since = move later_since
+        std.sys.Clock.sleep(std.time.seconds(if open.is_empty() { 2i64 } else { 5i64 }))
+    }
+}
+
+fn accept_loop(listener: view std.os.Fd, new_ch: std.sync.Channel<i32>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    while true {
+        let client_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+        match client_opt {
+            .Some(cfd) => {
+                let raw = std.os.into_raw(move cfd)
+                ddd.posix.set_send_patience(raw, SEND_PATIENCE_MS)
+                match new_ch.try_send(raw) {
+                    .Ok(_) => (),
+                    .Err(_) => {
+                        let drop_fd = std.os.from_raw(raw)
+                        std.sys.Net.close_quiet(move drop_fd)
+                    }
+                }
+            }
+            // Usually too many open files. Trying again at once would only burn the processor.
+            .None => std.sys.Clock.sleep(std.time.millis(20i64)),
+        }
+    }
+}
+
+/// Returns when somebody wants DDD to stop, as `docker stop` does.
+fn wait_for_end(signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Clock } {
+    while true {
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.wait(signals, .None)? } catch { std.sys.IoError { .. } => {
+            std.sys.Clock.sleep(std.time.seconds(1i64))
+            .None
+        } }
+        if got is .Some(_) { return }
+    }
+}
+
+/// Docker waits ten seconds before it kills. In that time a backup can let go of its container and clean up after itself.
+/// A restore cannot be cancelled: it gets the time that is left, and what then remains is mended at the next start.
+fn stop_jobs(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.crypt.Keys, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("DDD is stopping\n").view_of())? } catch { _ => () }
+    let running = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<(str, str)> =>
+        st.stopping = true
+        let out = Vec.new<(str, str)>()
+        for j in st.jobs { if j.status == "running" { out.push((j.id.clone(), j.kind.clone())) } }
+        out
+    }
+    for (id, kind) in running {
+        if cancel_state(kind, "running") == "open" && folder_problem(ctx, st_shared).is_empty() { let _ = ddd.orchestrator.cancel_backup(ctx.sock_path, ctx.backup_dir, id) }
+    }
+    for _ in 0u64..80u64 {
+        let left = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+            for j in st.jobs { if j.status == "running" { return true } }
+            false
+        }
+        if !left { break }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+}
+
+pub fn run_server(
+    sock_path: str,
+    backup_dir: str,
+    worker_image: str,
+    backup_source: str,
+    port: u16,
+) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Dns } {
+    // Before the first task starts, because tasks take over what is watched. As the first process of a container, DDD would
+    // otherwise never notice these signals.
+    let watching: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int].to_vec())?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(signals) = move watching else {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("DDD fatal: signals cannot be watched\n").view_of())? } catch { _ => () }
+        return 1u8
+    }
+    defer { let _ = try { std.sys.Signals.close(move signals)? } catch { std.sys.IoError { .. } => () } }
+    let _ = try { std.sys.Fs.make_dir_all(backup_dir)? } catch { _ => () }
+    let self_cfg = ddd.docker_api.discover_self_config(sock_path, backup_dir, worker_image, backup_source)
+    // Workers go first: one that is still copying must not see its target start to run again.
+    let cleaned_c = ddd.docker_api.cleanup_orphans(sock_path, self_cfg.self_container_id)
+
+    // A drill that was cut off
+    let _ = ddd.care.clear_drill(sock_path, self_cfg.self_container_id)
+
+    let auth_cfg = ddd.auth.AuthConfig.from_env()
+    let init_state = ddd.state.AppState.empty()
+    // A marker in a folder of the container itself would say that all is well.
+    let marked = self_cfg.no_mount || ddd.mount_guard.claim(backup_dir, ddd.mount_guard.MEMORY, self_cfg.expect_marker)
+    self_cfg.expect_marker = self_cfg.expect_marker || marked
+    let unmounted = ddd.mount_guard.problem(self_cfg)
+    init_state.expect_marker = self_cfg.expect_marker
+    if unmounted.is_empty() {
+        recover(sock_path, self_cfg, backup_dir, mut init_state)
+    } else {
+        init_state.not_loaded = true
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${unmounted}\n").view_of())? } catch { _ => () }
+    }
+    let st_shared = std.sync.Shared.new_mutex(move init_state)
+
+    let tz = std.sys.Env.var("TZ") ?? ""
+    let (zone, zone_error) = match ddd.zones.find(tz) {
+        .Some(z) => (move z, ""),
+        .None => (ddd.zones.Zone.utc(), "DDD does not know the time zone '${tz}' in TZ, so cron times are UTC. Use a name such as Europe/Berlin"),
+    }
+    if !zone_error.is_empty() { let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${zone_error}\n").view_of())? } catch { _ => () } }
+
+    let ctx = ServerContext {
+        sock_path: sock_path.clone(),
+        backup_dir: backup_dir.clone(),
+        self_cfg: self_cfg,
+        auth: auth_cfg,
+        zone: zone,
+        zone_error: zone_error,
+        place: ddd.offsite.Place.from_env(self_cfg.ca_file),
+    }
+
+    let listen_addr = std.sys.SocketAddr.unspecified(port)
+    let listen_opt = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 }
+    let listener = try { std.sys.Net.listen(listen_addr, listen_opt)? } catch {
+        _ => {
+            let msg = "DDD fatal: failed to bind TCP port ${port}\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+            std.sync.Shared.release_mutex(move st_shared)
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let banner = "DDD ${ddd.version.label()} listening on http://0.0.0.0:${port} | worker=${ctx.self_cfg.worker_image} | backup_mount=${ctx.self_cfg.backup_mount_source} | cleaned=${cleaned_c} workers | timezone=${ctx.zone.name} | encryption=${if ddd.crypt.Keys.is_on() { ddd.crypt.Keys.describe() } else { "off" }} | offsite=${if ctx.place.usable() { ctx.place.label() } else if ctx.place.is_set { ctx.place.error.clone() } else { "off" }} | auth=${if ctx.auth.enabled { "enabled" } else { "off" }}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())? } catch { _ => () }
+
+    let new_ch = std.sync.Channel.new<i32>(256u64)
+    let conn_ch = std.sync.Channel.new<Arrived>(256u64)
+    let jobs = JobQueues { now: std.sync.Channel.new<JobWork>(64u64), scheduled: std.sync.Channel.new<JobWork>(64u64) }
+    let sse_ch = std.sync.Channel.new<EventClient>(64u64)
+
+    let bg_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+    scope {
+        // Spawn 12 concurrent HTTP worker tasks, one for requests still arriving, and one for all event streams
+        bg_tasks.push(fork { arrivals_loop(new_ch, conn_ch) })
+        bg_tasks.push(fork { event_stream_loop(sse_ch, st_shared) })
+        let wi: u64 = 0u64
+        while wi < 12u64 {
+            bg_tasks.push(fork { http_worker_loop(conn_ch, ctx, st_shared, jobs, sse_ch) })
+            wi = wi + 1u64
+        }
+        // Two workers for backups and restores someone started, and one for scheduled backups
+        bg_tasks.push(fork { job_worker_loop(jobs.scheduled, ctx, st_shared) })
+        bg_tasks.push(fork { job_worker_loop(jobs.now, ctx, st_shared) })
+        bg_tasks.push(fork { job_worker_loop(jobs.now, ctx, st_shared) })
+        // Spawn background schedule evaluator
+        bg_tasks.push(fork { scheduler_loop(ctx, st_shared, jobs.scheduled) })
+        bg_tasks.push(fork { care_loop(ctx, st_shared, jobs.scheduled) })
+        bg_tasks.push(fork { outbox_loop(ctx, st_shared) })
+        bg_tasks.push(fork { offsite_loop(ctx, st_shared) })
+        bg_tasks.push(fork { make_up_for(ctx, st_shared) })
+
+        bg_tasks.push(fork { accept_loop(listener, new_ch) })
+
+        wait_for_end(signals)
+        stop_jobs(ctx, st_shared)
+        // The other tasks have nothing that could be cut off, and most of them never end.
+        std.sys.Process.exit(0u8)
+        for t in move bg_tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    std.sync.Channel.release(move new_ch)
+    std.sync.Channel.release(move conn_ch)
+    let JobQueues { now, scheduled } = move jobs
+    std.sync.Channel.release(move now)
+    std.sync.Channel.release(move scheduled)
+    std.sync.Channel.release(move sse_ch)
+    std.sync.Shared.release_mutex(move st_shared)
+    0u8
+}

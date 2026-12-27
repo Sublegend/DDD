@@ -1,0 +1,196 @@
+namespace ddd.notify;
+
+// Tells someone how the scheduled backups went: messages for people, and heartbeats for a monitor that raises the alarm
+// when they stop coming.
+
+/// Something that is to be sent. The outbox of the server keeps it until it has gone out.
+pub struct Outgoing {
+    kind: str,  // "message" | "start" | "ok" | "fail"
+    job: str,
+    url: str,
+    auth: str,
+    title: str,
+    text: str,
+    tries: u64,
+    not_before: u64, // seconds since 1970
+}
+
+/// Shown instead of a saved Authorization, and taken as "leave it as it is" when it comes back.
+pub const KEPT: str = "********"
+
+/// Why an address cannot be used, empty when it can. No address at all is fine: then nothing is sent.
+pub fn url_error(url: str) -> str {
+    let u = url.trim()
+    if u.is_empty() { return "" }
+    for c in ["\r", "\n", " ", "\t"] { if u.contains(c) { return "The address must not contain spaces" } }
+    let a = match ddd.outbound.parse_address(u) { .Some(x) => move x, .None => return "This is not a usable http:// or https:// address" }
+    if service_of(a) == "telegram" && field_of(a.path, "chat_id").is_empty() {
+        return "Telegram needs to know the chat: https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>"
+    }
+    ""
+}
+
+/// Do both addresses lead to the same server? Only then a saved login still belongs to it.
+pub fn same_server(a: str, b: str) -> bool {
+    let x = match ddd.outbound.parse_address(a) { .Some(v) => move v, .None => return false }
+    let y = match ddd.outbound.parse_address(b) { .Some(v) => move v, .None => return false }
+    x.secure == y.secure && x.port == y.port && ddd.golden_record.ascii_lower(x.host) == ddd.golden_record.ascii_lower(y.host)
+}
+
+pub fn auth_error(auth: str) -> str {
+    if ddd.outbound.is_header_text(auth) { "" } else { "The login for messages must be a single line" }
+}
+
+/// ntfy and Home Assistant take plain text. The others each want JSON of their own.
+pub fn service_of(a: ddd.outbound.Address) -> str {
+    let host = ddd.golden_record.ascii_lower(a.host)
+    let path = a.path.split("?")[0u64].clone()
+    if (host == "discord.com" || host.ends_with(".discord.com") || host == "discordapp.com") && path.contains("/webhooks/") { return "discord" }
+    if host == "api.telegram.org" { return "telegram" }
+    // Slack, Mattermost and Google Chat share one shape.
+    if host == "hooks.slack.com" || host == "chat.googleapis.com" || path.starts_with("/hooks/") { return "slack" }
+    if path.ends_with("/message") || path.starts_with("/notify") { return "json" }
+    ""
+}
+
+/// The parts of a query, decoded.
+fn fields_of(path: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let query = try { path.split_once("?")?.after } catch { _ => return out }
+    for part in query.split("&") {
+        let pair = try { let p = part.split_once("=")?; (p.before, p.after) } catch { _ => (part.clone(), "") }
+        if pair.0.is_empty() { continue }
+        let v = ""
+        let _ = try { std.url.decode_component(pair.1, mut v)? } catch { _ => { v = pair.1.clone() } }
+        out.push((pair.0.clone(), v))
+    }
+    out
+}
+
+fn field_of(path: str, name: str) -> str {
+    for (k, v) in fields_of(path) { if k == name { return v.clone() } }
+    ""
+}
+
+/// "user:password", "Bearer <token>" or a token alone, as the header wants it.
+pub fn auth_header(auth: str) -> str {
+    let a = auth.trim()
+    if a.is_empty() || a.contains(" ") { return a }
+    if a.contains(":") {
+        let bytes: [u8] = a
+        return "Basic ${std.enc.base64_str(bytes, std.enc.Base64.Standard)}"
+    }
+    "Bearer ${a}"
+}
+
+fn post(address: ddd.outbound.Address, kind: str, auth: str, body: str) -> ddd.outbound.Call {
+    let headers = [("Content-Type", kind.clone()), ("User-Agent", "DDD")].to_vec()
+    if !auth.trim().is_empty() { headers.push(("Authorization", auth_header(auth))) }
+    ddd.outbound.Call { method: "POST", address: address.clone(), headers: headers, body: body.clone(), file: .None, into: "", into_at: 0u64 }
+}
+
+/// The call that brings a message to a person.
+pub fn message_call(a: ddd.outbound.Address, login: str, title: str, text: str) -> ddd.outbound.Call {
+    let service = service_of(a)
+    // These have their login in the address, and one for another service is none of their business.
+    let auth = if service == "discord" || service == "slack" || service == "telegram" { "" } else { login.clone() }
+    let both = std.json.encode("${title}\n${text}")
+    let json = "application/json"
+    if service == "discord" { return post(a, json, auth, "{\"content\":${both},\"allowed_mentions\":{\"parse\":[]}}") }
+    if service == "slack" { return post(a, json, auth, "{\"text\":${both}}") }
+    if service == "telegram" {
+        let body = "{\"text\":${both}"
+        for (k, v) in fields_of(a.path) { if k != "text" { body = "${body},${std.json.encode(k)}:${std.json.encode(v)}" } }
+        let to = a.clone()
+        to.path = a.path.split("?")[0u64].clone()
+        return post(to, json, auth, "${body}}")
+    }
+    if service == "json" {
+        return post(a, json, auth, "{\"title\":${std.json.encode(title)},\"message\":${std.json.encode(text)},\"body\":${std.json.encode(text)}}")
+    }
+    let c = post(a, "text/plain; charset=utf-8", auth, text)
+    c.headers.push(("Title", title.clone()))
+    c
+}
+
+/// The call that tells a monitor how a job is doing. Uptime Kuma wants everything in the query. Healthchecks.io and those
+/// like it want a word at the end of the path. None when this monitor does not care about `event`.
+pub fn heartbeat_call(a: ddd.outbound.Address, event: str, text: str) -> Option<ddd.outbound.Call> {
+    let to = a.clone()
+    let path = a.path.split("?")[0u64].clone()
+    if path.contains("/api/push/") {
+        if event == "start" { return .None }
+        let msg = ""
+        std.url.encode_component(mut msg, if event == "ok" { "OK" } else { ddd.posix.clip(text, 200u64) })
+        to.path = "${path}?status=${if event == "ok" { "up" } else { "down" }}&msg=${msg}&ping="
+        let c = post(to, "text/plain; charset=utf-8", "", "")
+        c.method = "GET"
+        return .Some(move c)
+    }
+    let query = if a.path.len() > path.len() { let q: view str = a.path[path.len()..a.path.len()]; q.to_owned() } else { "" }
+    while path.ends_with("/") { let p: view str = path[0u64..(path.len() - 1u64)]; path = p.to_owned() }
+    if path.is_empty() && event == "ok" { path = "/" }
+    to.path = "${path}${if event == "start" { "/start" } else if event == "fail" { "/fail" } else { "" }}${query}"
+    .Some(post(to, "text/plain; charset=utf-8", "", text))
+}
+
+/// Send it once. Returns an error text, and whether another try may help.
+pub fn send(o: Outgoing, ca_file: str) -> (str, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let bad = url_error(o.url)
+    if !bad.is_empty() { return (bad, false) }
+    let a = match ddd.outbound.parse_address(o.url) { .Some(x) => move x, .None => return ("No address is set", false) }
+    let c = if o.kind == "message" { message_call(a, o.auth, o.title, o.text) } else {
+        match heartbeat_call(a, o.kind, o.text) { .Some(x) => move x, .None => return ("", false) }
+    }
+    let (roots, why) = if a.secure { ddd.outbound.load_roots(ca_file) } else { (tls.TrustStore.new(), "") }
+    if !why.is_empty() { return (why, false) }
+    let r = ddd.outbound.call(c, roots) { (_: u64) -> bool => true }
+    if r.status == 0u64 { return (r.error, true) }
+    (answer_error(a.host, r), r.status == 408u64 || r.status == 429u64 || r.status >= 500u64)
+}
+
+/// What is wrong with an answer, empty when nothing is.
+pub fn answer_error(host: str, r: ddd.outbound.Answer) -> str {
+    if r.is_ok() { return "" }
+    if r.status == 401u64 || r.status == 403u64 { return "${host} refused the login (${r.status})" }
+    let to = r.header("location")
+    if r.status >= 300u64 && r.status < 400u64 && !to.is_empty() {
+        // The rest of the address can be a secret, and everybody who may look sees this.
+        let new = match ddd.outbound.parse_address(to) { .Some(n) => " to ${if n.secure { "https" } else { "http" }}://${n.host_header()}", .None => "" }
+        return "${host} has moved${new}. Look up the new address there"
+    }
+    "${host} answered ${r.status}"
+}
+
+/// How long to wait after try number `n` before the next one, 0 to give up. The network can be away for a while.
+pub fn wait_after(n: u64) -> u64 { if n == 1u64 { 10u64 } else if n == 2u64 { 60u64 } else if n == 3u64 { 300u64 } else if n == 4u64 { 1800u64 } else { 0u64 } }
+
+const MOST_WAITING: u64 = 100u64
+
+/// Put something in the outbox. A "start" that is still waiting there is outdated by the end of the same job.
+pub fn queue(mut box: Vec<Outgoing>, move o: Outgoing) {
+    if o.url.trim().is_empty() { return }
+    if o.kind != "message" { box.retain { (x: Outgoing) -> bool => x.kind == "message" || x.url != o.url } }
+    if box.len() >= MOST_WAITING { let _: Option<Outgoing> = try { .Some(box.remove(0u64)?) } catch { _ => .None } }
+    box.push(move o)
+}
+
+/// Take out what is due now.
+pub fn take_due(mut box: Vec<Outgoing>, now_epoch: u64) -> Option<Outgoing> {
+    for i in 0u64..box.len() { if box[i].not_before <= now_epoch { return try { .Some(box.remove(i)?) } catch { _ => .None } } }
+    .None
+}
+
+/// After a try that failed: wait and try again, or give up. Returns whether it is over.
+pub fn put_back(mut box: Vec<Outgoing>, move o: Outgoing, may_help: bool, now_epoch: u64) -> bool {
+    let tries = o.tries + 1u64
+    // When a job started matters only while it runs.
+    let pause = if may_help && o.kind != "start" { wait_after(tries) } else { 0u64 }
+    if pause == 0u64 { return true }
+    // The same job has ended once more since.
+    if o.kind != "message" { for x in box { if x.kind != "message" && x.url == o.url { return true } } }
+    o.tries = tries
+    o.not_before = now_epoch + pause
+    box.push(move o)
+    false
+}

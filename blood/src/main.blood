@@ -1,0 +1,113 @@
+namespace ddd;
+
+fn write_line(s: str) needs { std.sys.Stdio } {
+    let msg = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm } {
+        let args = std.os.args()
+        if args.len() >= 1u64 && (args[0] == "--version" || args[0] == "-V" || args[0] == "version") {
+            write_line("ddd ${ddd.version.VERSION} (pure Blood)")
+            return 0u8
+        }
+
+        // Archives hold passwords and private data: what DDD writes is for its own user only, unless told otherwise.
+        // A restore sets the mode of every file itself.
+        let restoring = args.len() >= 2u64 && args[0] == "worker" && (args[1] == "restore" || args[1] == "files")
+        if !restoring {
+            let _ = ddd.posix.PosixPerm.umask(ddd.posix.parse_umask(std.sys.Env.var("DDD_UMASK") ?? ""))
+        }
+
+        if args.len() >= 1u64 && args[0] == "keygen" {
+            write_line(ddd.crypt.keygen())
+            return 0u8
+        }
+        let keys = ddd.crypt.KeySet.from_env()
+        provide { ddd.crypt.Keys.Held(move keys) } { run(args) }
+    }
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Dns, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    // Default to `serve` if invoked with no arguments
+    let cmd = if args.is_empty() { "serve" } else { args[0].clone() }
+
+    // Multi-call sister worker dispatch: `/ddd worker backup|restore|verify <path>`
+    if cmd == "worker" {
+        if args.len() < 3u64 {
+            write_line("usage: ddd worker <backup|restore|verify> <job.json|archive.tar.gz>")
+            return 2u8
+        }
+        let sub = args[1]
+        let target = args[2]
+        if sub == "backup" {
+            let res = ddd.worker.run_backup_job(target)
+            write_line(std.json.encode(res))
+            return if res.ok { 0u8 } else { 1u8 }
+        } else if sub == "restore" {
+            let res = ddd.worker.run_restore_job(target)
+            write_line(std.json.encode(res))
+            return if res.ok { 0u8 } else { 1u8 }
+        } else if sub == "files" {
+            let res = ddd.browse.run_files_job(target)
+            write_line(std.json.encode(res))
+            return if res.ok { 0u8 } else { 1u8 }
+        } else if sub == "probe" {
+            write_line(std.json.encode(ddd.worker.run_probe_job(target)))
+            return 0u8
+        } else if sub == "sizes" {
+            write_line(std.json.encode(ddd.worker.run_sizes_job(target)))
+            return 0u8
+        } else if sub == "verify" {
+            let res = ddd.worker.run_verify_job(target)
+            write_line(std.json.encode(res))
+            return if res.ok { 0u8 } else { 1u8 }
+        }
+        write_line("unknown worker subcommand: ${sub}")
+        return 2u8
+    }
+
+    let a = ddd.cli.parse(args)
+    let known = ["serve", "mcp", "list", "backup", "stack", "verify", "restore", "config", "health"].to_vec()
+    if a.help {
+        write_line(ddd.cli.help_text(a.cmd))
+        return 0u8
+    }
+    if !known.contains(a.cmd) {
+        ddd.cli.complain("ddd has no command '${a.cmd}'\n\n${ddd.cli.help_text("")}")
+        return 2u8
+    }
+    if !a.error.is_empty() {
+        ddd.cli.complain("${a.error}\n\n${ddd.cli.help_text(a.cmd)}")
+        return 2u8
+    }
+
+    let sock_path = given(a.sock_path, "DOCKER_SOCK", "/var/run/docker.sock")
+    let backup_dir = given(a.backup_dir, "DDD_BACKUP_DIR", "/backups")
+    let worker_image = given(a.worker_image, "DDD_WORKER_IMAGE", "")
+    let backup_source = given(a.backup_source, "DDD_BACKUP_SOURCE", "")
+    if cmd == "serve" || cmd == "health" {
+        let port = port_of(a.port)
+        if port == 0u16 {
+            ddd.cli.complain("DDD_PORT must be a number from 1 to 65535")
+            return 2u8
+        }
+        if cmd == "health" { return ddd.cli.health(port) }
+        return ddd.server.run_server(sock_path, backup_dir, worker_image, backup_source, port)
+    }
+    if cmd == "mcp" { return ddd.mcp.run_mcp_stdio(sock_path, backup_dir, worker_image, backup_source) }
+    ddd.cli.run(a, sock_path, backup_dir, worker_image, backup_source)
+}
+
+/// The port from the command line, or else from `DDD_PORT`. 0 when that is none.
+fn port_of(option: u64) -> u16 needs { std.sys.Env } {
+    let set = (std.sys.Env.var("DDD_PORT") ?? "").trim()
+    let n = if option > 0u64 { option } else if set.is_empty() { 8080u64 } else { try { std.num.parse_u64(set)? } catch { _ => 0u64 } }
+    if n > 65535u64 { 0u16 } else { n.to_u16() }
+}
+
+/// An option of the command line, or else the variable, or else the default.
+fn given(option: str, variable: str, fallback: str) -> str needs { std.sys.Env } {
+    if option.is_empty() { std.sys.Env.var(variable) ?? fallback } else { option.clone() }
+}

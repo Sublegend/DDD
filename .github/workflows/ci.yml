@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      run_full_drills:
+        description: "Also run every restore, chaos and edge drill"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.what.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Docs only, or code too?
+        id: what
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [[ "$EVENT" == pull_request ]]; then
+            # HEAD is the merge commit, so HEAD^1 is the base. --no-renames: a source file moved to docs/ is code.
+            git diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+            grep -qvE '^(docs/|[^/]+\.md$|LICENSE$|\.github/ISSUE_TEMPLATE/|\.github/PULL_REQUEST_TEMPLATE\.md$)' "$RUNNER_TEMP/changed" || code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Embedded Web UI JavaScript, and links between the docs
+        run: |
+          node -e '
+            const fs = require("fs");
+            const s = fs.readFileSync("blood/src/web_ui.blood", "utf8");
+            const a = s.indexOf("<script>") + 8, b = s.lastIndexOf("</script>");
+            if (a < 8 || b <= a) throw new Error("embedded <script> not found");
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/web_ui.js", s.slice(a, b));
+          '
+          node --check "$RUNNER_TEMP/web_ui.js"
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+          bad = []
+          for f in subprocess.check_output(["git", "ls-files", "*.md"], text=True).split("\n")[:-1]:
+              for m in re.finditer(r"\]\((?!https?:|mailto:|#)([^)#\s]+)", open(f, encoding="utf8").read()):
+                  if not os.path.exists(os.path.join(os.path.dirname(f), m[1])):
+                      bad.append(f"{f}: {m[1]}")
+          print(*bad, sep="\n")
+          sys.exit(bool(bad))
+          PY
+
+  unit:
+    needs: lint
+    if: needs.lint.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/setup-blood
+      - run: bash blood/build.sh check
+      - run: bash blood/build.sh test
+
+  amd64:
+    needs: lint
+    if: needs.lint.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/setup-blood
+        with:
+          cache-name: amd64
+      - run: bash blood/build.sh build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ddd-amd64
+          path: blood/bin/amd64/ddd
+          retention-days: 1
+          if-no-files-found: error
+      - name: Keep the compiler cache small
+        if: github.ref == 'refs/heads/main'
+        run: ~/.blood/toolchains/v0.0.25/blood cache prune --max-gb 1
+      - name: Save the compiler cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-0.0.25-ubuntu26-amd64-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
+
+  arm64:
+    needs: lint
+    if: needs.lint.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/setup-blood
+        with:
+          cache-name: arm64
+      - run: bash blood/build.sh build-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ddd-arm64
+          path: blood/bin/arm64/ddd
+          retention-days: 1
+          if-no-files-found: error
+      - name: Keep the compiler cache small
+        if: github.ref == 'refs/heads/main'
+        run: ~/.blood/toolchains/v0.0.25/blood cache prune --max-gb 1
+      - name: Save the compiler cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-0.0.25-ubuntu26-arm64-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
+
+  attack-checks:
+    needs: amd64
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ddd-amd64
+          path: blood/bin/amd64
+      - &image
+        name: Build the image
+        run: |
+          chmod +x blood/bin/amd64/ddd
+          docker build -q -t ddd:drill -f blood/Dockerfile blood
+          docker run --rm ddd:drill version
+      - run: python3 -u blood/drill/attack_checks.py ddd:drill
+
+  ui-e2e:
+    needs: amd64
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *download
+      - *image
+      - run: node blood/drill/ui_e2e.mjs
+
+  restore-smoke:
+    needs: amd64
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      DDD_DRILL_TARGETS: "2"
+    steps:
+      - *checkout
+      - *download
+      - *image
+      - run: python3 -u blood/drill/restore_drill.py run direct encrypted
+
+  full-drills:
+    needs: [amd64, arm64]
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_full_drills)
+    uses: ./.github/workflows/drills.yml
+
+  ci-ok:
+    if: always()
+    needs: [lint, unit, amd64, arm64, attack-checks, ui-e2e, restore-smoke]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          CODE: ${{ needs.lint.outputs.code }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "code=$CODE results=$RESULTS"
+          [[ " $RESULTS " != *" failure "* && " $RESULTS " != *" cancelled "* ]]
+          [[ "$CODE" == false || " $RESULTS " != *" skipped "* ]]

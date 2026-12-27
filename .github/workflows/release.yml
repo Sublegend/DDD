@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry run: build the selected branch as this version, test it, publish nothing"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+      image: ${{ steps.ver.outputs.image }}
+      tags: ${{ steps.ver.outputs.tags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag and work out the image tags
+        id: ver
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          # No "+build": a Docker tag cannot hold it.
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::Invalid tag: $TAG"; exit 1; }
+          src="$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' blood/src/version.blood)"
+          if [[ "$EVENT" == push ]]; then
+            [[ "${ver%%-*}" == "$src" ]] || { echo "::error::Tag $TAG, but version.blood says $src"; exit 1; }
+            git merge-base --is-ancestor HEAD origin/main || { echo "::error::$TAG is not on main"; exit 1; }
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          pre=false; [[ "$ver" == *-* ]] && pre=true
+          {
+            echo "version=$ver"
+            echo "prerelease=$pre"
+            echo "image=$image"
+            echo "tags<<END"
+            echo "$image:v$ver"
+            if [[ "$pre" == false ]]; then echo "$image:v${ver%.*}"; echo "$image:latest"; fi
+            echo "END"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      # No compiler cache here: a release is always built cold.
+      - uses: ./.github/actions/setup-blood
+
+      - name: Check, test and build
+        env:
+          DDD_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          bash blood/build.sh all
+          [[ "$(blood/bin/amd64/ddd version)" == "ddd $DDD_VERSION "* ]]
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: ddd-amd64, path: blood/bin/amd64/ddd, if-no-files-found: error }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: ddd-arm64, path: blood/bin/arm64/ddd, if-no-files-found: error }
+
+  drills:
+    needs: build
+    uses: ./.github/workflows/drills.yml
+
+  publish:
+    needs: [build, drills]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: ddd-amd64, path: blood/bin/amd64 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: ddd-arm64, path: blood/bin/arm64 }
+
+      - name: Package binaries and checksums
+        run: |
+          set -euo pipefail
+          chmod +x blood/bin/*/ddd
+          mkdir dist
+          cp blood/bin/amd64/ddd dist/ddd-linux-amd64
+          cp blood/bin/arm64/ddd dist/ddd-linux-arm64
+          (cd dist && sha256sum ddd-linux-* | tee SHA256SUMS.txt)
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: blood
+          file: blood/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ needs.build.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.build.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+
+      # GitHub offers attestations for a private repository only with Enterprise Cloud.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-path: dist/ddd-linux-*
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-name: ${{ needs.build.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          prerelease: ${{ needs.build.outputs.prerelease }}
+          make_latest: ${{ needs.build.outputs.prerelease == 'false' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*

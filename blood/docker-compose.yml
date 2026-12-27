@@ -1,0 +1,41 @@
+services:
+  ddd:
+    image: ghcr.io/sublegend/ddd:v0.1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ddd
+    restart: unless-stopped
+    # DDD needs no more rights than it starts with.
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # This computer only. Set DDD_PASSWORD before you change this to "8080:8080" for your network.
+      - "127.0.0.1:8080:8080"
+    environment:
+      DDD_PORT: "8080"
+      # Your time zone, for jobs at a fixed time. Without it they run in UTC:
+      # TZ: "Europe/Berlin"
+      # Encrypt new backups. Make a key with `docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen`, and keep a copy of it somewhere else:
+      # DDD_ENCRYPTION_KEY: "AGE-SECRET-KEY-1..."
+      # Copy every backup to an S3-compatible bucket (tested with MinIO, see docs/known-limits.md):
+      # DDD_S3_ENDPOINT: "https://s3.eu-central-003.backblazeb2.com"
+      # DDD_S3_BUCKET: "my-backups"
+      # DDD_S3_ACCESS_KEY: "..."
+      # DDD_S3_SECRET_KEY: "..."
+      # Or to a folder on a WebDAV server, such as Nextcloud:
+      # DDD_WEBDAV_URL: "https://cloud.example.com/remote.php/dav/files/user/backups/nas"
+      # DDD_WEBDAV_USER: "user"
+      # DDD_WEBDAV_PASSWORD: "..."
+      # Uncomment to enable signed-cookie Web UI authentication:
+      # DDD_PASSWORD: "change-me"
+      # Optional worker performance & memory overrides (unset = auto defaults):
+      # DDD_THREADS: "8"           # 1-32 compression & I/O threads per worker (default: 4 compress, 8 I/O)
+      # DDD_STACK_WORKERS: "4"     # 1-8 parallel services per stack (default: 1 gentle / 2 auto / 3 fast)
+      # DDD_WORKER_MEM_LIMIT: "1g" # per-worker memory cap (default: 512m)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ddd-backups:/backups
+
+volumes:
+  ddd-backups:

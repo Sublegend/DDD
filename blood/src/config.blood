@@ -1,0 +1,195 @@
+namespace ddd.config;
+
+// The jobs, the settings of containers and the general settings as one file, to keep it somewhere else or to take it to
+// another computer. How the jobs went stays out of it: that belongs to this computer.
+//
+// Addresses and logins that work like a password are only in it when somebody asks for them. When DDD encrypts, such a
+// file is encrypted too, in the text form of `age`, so `age -d` opens it.
+
+const FORMAT: u64 = 1u64
+const MAX_ITEMS: u64 = 2000u64
+
+@derive(std.Json)
+pub struct Document {
+    ddd_config: u64 = 0u64, // the version of this format
+    made_at: str = "",
+    with_secrets: bool = false,
+    jobs: Vec<ddd.state.ScheduleItem> = [],
+    container_settings: Vec<ddd.state.ContainerSettings> = [],
+    settings: ddd.state.AppSettings = ddd.state.AppSettings {},
+}
+
+/// Everything as it is now. A secret that stays out leaves a mark, so that whoever loads the file hears of it.
+pub fn make(jobs: Vec<ddd.state.ScheduleItem>, containers: Vec<ddd.state.ContainerSettings>, settings: ddd.state.AppSettings, with_secrets: bool, made_at: str) -> Document {
+    let d = Document { ddd_config: FORMAT, made_at: made_at.clone(), with_secrets: with_secrets, jobs: [], container_settings: if with_secrets { containers.clone() } else { ddd.state.containers_without_secrets(containers) }, settings: settings.clone() }
+    for j in jobs {
+        let c = j.clone()
+        ddd.state.forget_runs(mut c)
+        if !with_secrets && !c.ping_url.is_empty() { c.ping_url = ddd.notify.KEPT }
+        d.jobs.push(c)
+    }
+    if !with_secrets {
+        if !d.settings.notify_url.is_empty() { d.settings.notify_url = ddd.notify.KEPT }
+        if !d.settings.notify_auth.is_empty() { d.settings.notify_auth = ddd.notify.KEPT }
+    }
+    d
+}
+
+/// Is there anything in it that somebody chose? A computer that was just set up has nothing worth keeping.
+pub fn Document.is_worth_keeping(d: Document) -> bool { !d.jobs.is_empty() || !d.container_settings.is_empty() }
+
+/// What loading a file would do, or did.
+pub struct Plan {
+    jobs: Vec<ddd.state.ScheduleItem>, // all of them afterwards
+    containers: Vec<ddd.state.ContainerSettings>,
+    settings: ddd.state.AppSettings,
+    has_settings: bool,
+    added: Vec<str>,    // names of jobs
+    replaced: Vec<str>,
+    targets: Vec<str>,  // whose own settings come along
+    notes: Vec<str>,
+    made_at: str,
+}
+
+fn is_plain_id(id: str) -> bool {
+    let b: [u8] = id
+    if b.len() == 0u64 || b.len() > 80u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if !((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8) { return false }
+    }
+    true
+}
+
+/// Read a file and put it together with what is here. Nothing is changed yet, and one mistake refuses the whole file.
+/// Jobs that are here and not in the file stay.
+pub fn plan(text: str, jobs: Vec<ddd.state.ScheduleItem>, containers: Vec<ddd.state.ContainerSettings>, settings: ddd.state.AppSettings, now_s: u64) -> Result<Plan, str> {
+    let raw = try { std.json.Value.parse(text)? } catch { _ => return .Err("This is not a file with jobs and settings of DDD") }
+    let version = match raw.get_view("ddd_config") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    if version == 0u64 { return .Err("This is not a file with jobs and settings of DDD") }
+    if version > FORMAT { return .Err("This file comes from a newer version of DDD") }
+    let d = try { std.json.decode<Document>(text)? } catch { _ => return .Err("This file is damaged: something in it is not what DDD writes") }
+    if d.jobs.len() > MAX_ITEMS || d.container_settings.len() > MAX_ITEMS { return .Err("This file holds too many jobs or containers") }
+
+    let p = Plan { jobs: jobs.clone(), containers: containers.clone(), settings: settings.clone(), has_settings: raw.get_view("settings") is .Some(_), added: [], replaced: [], targets: [], notes: [], made_at: d.made_at.clone() }
+    let seen = Vec.new<str>()
+    for j in d.jobs {
+        let n = j.clone()
+        if !is_plain_id(n.id) || seen.contains(n.id) { return .Err("A job in this file has no name of its own (id)") }
+        seen.push(n.id.clone())
+        let at: Option<u64> = .None
+        for i in 0u64..p.jobs.len() { if p.jobs[i].id == n.id { at = .Some(i) } }
+        let title = ddd.state.job_title(n)
+        if n.ping_url == ddd.notify.KEPT {
+            n.ping_url = match at { .Some(i) => p.jobs[i].ping_url.clone(), .None => "" }
+            if n.ping_url.is_empty() { p.notes.push("The monitor address of the job '${title}' is not in the file. Enter it again") }
+        }
+        let bad = ddd.state.schedule_error(n)
+        if !bad.is_empty() { return .Err("The job '${ddd.posix.clip(title, 80u64)}' cannot be used: ${bad}") }
+        ddd.state.forget_runs(mut n)
+        match at {
+            .Some(i) => {
+                ddd.state.carry_runs(mut n, p.jobs[i])
+                p.jobs[i] = n.clone()
+                p.replaced.push(title)
+            }
+            .None => {
+                // Its time counts from now. Otherwise every job would start at once, before anything is restored.
+                n.last_run_epoch = now_s
+                p.jobs.push(n.clone())
+                p.added.push(title)
+            }
+        }
+    }
+    for given in d.container_settings {
+        let c = ddd.state.with_kept_commands(given, containers)
+        let name = ddd.state.split_target(c.target).1
+        if (given.pre_exec == ddd.notify.KEPT && c.pre_exec.is_empty()) || (given.post_exec == ddd.notify.KEPT && c.post_exec.is_empty()) { p.notes.push("The commands around the backup of '${name}' are not in the file. Enter them again") }
+        else if !c.pre_exec.is_empty() || !c.post_exec.is_empty() { p.notes.push("Each backup of '${name}' runs commands inside that container. Load only files that you trust") }
+        let bad = ddd.state.container_settings_error(c)
+        if !bad.is_empty() { return .Err("The settings of '${ddd.posix.clip(c.target, 80u64)}' cannot be used: ${bad}") }
+        p.containers.retain { (x: ddd.state.ContainerSettings) -> bool => x.target != c.target }
+        p.containers.push(c.clone())
+        if !p.targets.contains(c.target) { p.targets.push(c.target.clone()) }
+    }
+    if p.has_settings {
+        let s = d.settings.clone()
+        if raw.get_view("settings") is .Some(sent) { ddd.state.keep_unmentioned(mut s, sent, settings) }
+        if s.notify_url == ddd.notify.KEPT {
+            s.notify_url = settings.notify_url.clone()
+            if s.notify_url.is_empty() { p.notes.push("The address for messages is not in the file. Enter it again under Messages") }
+        }
+        if s.notify_auth == ddd.notify.KEPT {
+            s.notify_auth = if ddd.notify.same_server(s.notify_url, settings.notify_url) { settings.notify_auth.clone() } else { "" }
+            if s.notify_auth.is_empty() { p.notes.push("The login for messages is not in the file. Enter it again under Messages") }
+        }
+        let bad = ddd.state.settings_error(s)
+        if !bad.is_empty() { return .Err("The general settings cannot be used: ${bad}") }
+        p.settings = s
+    }
+    .Ok(move p)
+}
+
+/// The plan in words, for the web page, the API and the command line.
+pub fn Plan.json(p: Plan, done: bool) -> str {
+    "{\"ok\":true,\"loaded\":${if done { "true" } else { "false" }},\"made_at\":${std.json.encode(p.made_at)},\"added\":${std.json.encode(p.added)},\"replaced\":${std.json.encode(p.replaced)},\"container_settings\":${std.json.encode(p.targets)},\"settings\":${if p.has_settings { "true" } else { "false" }},\"notes\":${std.json.encode(p.notes)}}"
+}
+
+pub fn error_json(why: str) -> str { "{\"ok\":false,\"error\":${std.json.encode(why)}}" }
+
+pub struct Packed {
+    name: str,
+    text: str,
+    encrypted: bool,
+    error: str,
+}
+
+/// The document as a file. With secrets in it, it is encrypted whenever DDD has a key.
+pub fn pack(d: Document, now_s: u64) -> Packed needs { std.sys.Random, ddd.crypt.Keys } {
+    let name = "ddd-config_${now_s}.json"
+    let text = "${std.json.encode(d)}\n"
+    if !d.with_secrets || !ddd.crypt.Keys.is_on() { return Packed { name: name, text: text, encrypted: false, error: "" } }
+    match ddd.crypt.seal_text(text) {
+        .Ok(t) => Packed { name: "${name}.age", text: t, encrypted: true, error: "" },
+        .Err(why) => Packed { name: "", text: "", encrypted: true, error: why },
+    }
+}
+
+/// `name`: of the file, as far as it is known.
+pub fn unpack(name: str, text: str) -> Result<str, str> needs { ddd.crypt.Keys } {
+    let replaced = ddd.crypt.not_as_named(name, ddd.crypt.is_sealed_text(text))
+    if !replaced.is_empty() { return .Err(replaced) }
+    if ddd.crypt.is_sealed_text(text) { ddd.crypt.open_text(text) } else { .Ok(text.clone()) }
+}
+
+/// When the copy of the settings with this name was made, 0 when it is not the name of one.
+pub fn made_at(name: str) -> u64 {
+    let end = if name.ends_with(".json.age") { ".json.age" } else { ".json" }
+    if !name.starts_with("ddd-config_") || !name.ends_with(end) || name.len() < 12u64 + end.len() { return 0u64 }
+    let v: view str = name[11u64..(name.len() - end.len())]
+    if v.to_owned().len() > 11u64 { return 0u64 }
+    try { std.num.parse_u64(v.to_owned())? } catch { _ => 0u64 }
+}
+
+/// Changes when the content does, and not with the time.
+pub fn fingerprint(d: Document) -> str {
+    let c = d.clone()
+    c.made_at = ""
+    let h = std.crypto.Sha256.new()
+    let t = std.json.encode(c)
+    let tb: [u8] = t
+    h.update(tb)
+    ddd.posix.hex_encode_32(h.finish())
+}
+
+// ---------------------------------------------------------------- from the command line to the server
+
+/// The server keeps the jobs in memory, so a command hands a file over instead of writing below its feet.
+pub fn hand_over_path(backup_dir: str) -> str { "${backup_dir}/.ddd/config_import.json" }
+pub fn answer_path(backup_dir: str) -> str { "${backup_dir}/.ddd/config_import.result" }
+
+/// Save all three. Returns an error text.
+pub fn save(backup_dir: str, p: Plan) -> str needs { std.sys.Fs } {
+    let ok = ddd.state.save_all_container_settings(backup_dir, p.containers) && (!p.has_settings || ddd.state.save_settings(backup_dir, p.settings)) && ddd.state.save_schedules(backup_dir, p.jobs)
+    if ok { "" } else { "The backup folder is not writable" }
+}

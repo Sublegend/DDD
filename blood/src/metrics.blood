@@ -1,0 +1,146 @@
+namespace ddd.metrics;
+
+// What Prometheus reads at `/metrics`, in its text format 0.0.4: numbers, and the names of containers, stacks and jobs.
+// No messages, addresses, commands or paths, because monitoring systems keep and show everything they get.
+
+/// Everything the page is made of, collected by the server.
+pub struct Facts {
+    now_s: u64,
+    mounted: bool, // without the backup folder nothing about archives is known
+    ok: bool,
+    problems: u64,
+    encrypted: bool,
+    items: Vec<ddd.orchestrator.BackupArchiveItem>, // the newest first
+    free: Option<u64>,
+    history: Vec<ddd.state.HistoryEntry>, // the oldest first
+    made: ddd.state.Tally,
+    jobs: Vec<ddd.state.ScheduleItem>,
+    next: Vec<u64>, // when each of them runs next, 0 for never
+    running: u64,
+    queued: u64,
+    good: u64,    // archives whose last check found nothing wrong
+    damaged: u64,
+    oldest_check: u64, // when the archive was read that waits longest for the next check
+    drills: Vec<ddd.state.DrillRecord>,
+    offsite_on: bool,
+    offsite_ok: bool,
+    copied: u64,
+    waiting: u64,
+    waiting_bytes: u64,
+    rss_kb: u64,
+    peak_rss_kb: u64,
+}
+
+fn family(mut b: std.bytes.Bytes, name: str, kind: str, help: str) { b.push_str("# HELP ${name} ${help}\n# TYPE ${name} ${kind}\n") }
+
+/// A value of a label, which may be anything that a user calls a job.
+fn quoted(s: str) -> str { "\"${std.text.replace(std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n")}\"" }
+
+fn line(mut b: std.bytes.Bytes, name: str, labels: Vec<(str, str)>, value: u64) {
+    let parts = Vec.new<str>()
+    for (k, v) in labels { parts.push("${k}=${quoted(v)}") }
+    b.push_str(if parts.is_empty() { "${name} ${value}\n" } else { "${name}{${std.text.join(parts, ",")}} ${value}\n" })
+}
+
+fn one(mut b: std.bytes.Bytes, name: str, help: str, value: u64) {
+    family(mut b, name, "gauge", help)
+    line(mut b, name, [], value)
+}
+
+fn bit(yes: bool) -> u64 { if yes { 1u64 } else { 0u64 } }
+
+/// How the last run of a job ended, or nothing when it never ran to an end.
+pub fn job_went_well(s: ddd.state.ScheduleItem) -> Option<bool> {
+    if s.last_status == "partial" || !s.last_error.is_empty() { return .Some(false) }
+    if s.last_success_epoch > 0u64 { .Some(true) } else { .None }
+}
+
+pub fn page(f: Facts) -> str {
+    let b = std.bytes.Bytes.with_capacity(8192u64)
+    family(mut b, "ddd_info", "gauge", "The version of DDD.")
+    line(mut b, "ddd_info", [("version", ddd.version.VERSION)], 1u64)
+    one(mut b, "ddd_backups_ok", "1 while nothing about the backups needs attention, as backups_ok in /api/health.", bit(f.ok))
+    one(mut b, "ddd_problems", "How many things need attention. DDD's first page names them.", f.problems)
+    one(mut b, "ddd_backup_folder_mounted", "0 when the backup folder is missing. DDD makes no backups then.", bit(f.mounted))
+    one(mut b, "ddd_encryption_enabled", "1 when new backups are encrypted.", bit(f.encrypted))
+
+    family(mut b, "ddd_backups_total", "counter", "Backups of containers and stacks since DDD started, by how they ended.")
+    line(mut b, "ddd_backups_total", [("result", "ok")], f.made.ok)
+    line(mut b, "ddd_backups_total", [("result", "failed")], f.made.failed)
+    line(mut b, "ddd_backups_total", [("result", "cancelled")], f.made.cancelled)
+
+    if f.mounted {
+        let total: u64 = 0u64
+        let newest = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+        let seen = Map.new<str, bool>()
+        for it in f.items {
+            total = total + it.size_bytes
+            let key = "${it.kind}:${it.target_name}"
+            if seen.contains_str(key) { continue }
+            seen.insert(key, true)
+            newest.push(it.clone())
+        }
+        one(mut b, "ddd_archives", "Archives in the backup folder.", f.items.len())
+        one(mut b, "ddd_archives_bytes", "What they take on the disk.", total)
+        if f.free is .Some(n) { one(mut b, "ddd_backup_folder_free_bytes", "Free space on the disk with the backup folder.", n) }
+        family(mut b, "ddd_last_backup_timestamp_seconds", "gauge", "When the newest archive of a container or stack was made.")
+        for it in newest { line(mut b, "ddd_last_backup_timestamp_seconds", [("kind", it.kind.clone()), ("target", it.target_name.clone())], it.modified_epoch) }
+        family(mut b, "ddd_last_backup_size_bytes", "gauge", "The size of that archive.")
+        for it in newest { line(mut b, "ddd_last_backup_size_bytes", [("kind", it.kind.clone()), ("target", it.target_name.clone())], it.size_bytes) }
+
+        family(mut b, "ddd_last_backup_success", "gauge", "1 when the last try to back up a container or stack worked.")
+        let tried = Map.new<str, bool>()
+        for i in 0u64..f.history.len() {
+            let e = f.history[f.history.len() - 1u64 - i]
+            if (e.kind != "backup" && e.kind != "stack_backup") || (!e.ok && e.message == ddd.orchestrator.CANCELLED) { continue }
+            let kind = if e.kind == "backup" { "container" } else { "stack" }
+            let key = "${kind}:${e.target}"
+            if tried.contains_str(key) { continue }
+            tried.insert(key, true)
+            line(mut b, "ddd_last_backup_success", [("kind", kind), ("target", e.target.clone())], bit(e.ok))
+        }
+
+        family(mut b, "ddd_archive_checks", "gauge", "Archives by what their last check against their checksums found.")
+        line(mut b, "ddd_archive_checks", [("result", "good")], f.good)
+        line(mut b, "ddd_archive_checks", [("result", "damaged")], f.damaged)
+        let known = f.good + f.damaged
+        line(mut b, "ddd_archive_checks", [("result", "unknown")], if f.items.len() > known { f.items.len() - known } else { 0u64 })
+        if f.oldest_check > 0u64 { one(mut b, "ddd_oldest_check_timestamp_seconds", "When the archive was read that has not been checked for the longest time.", f.oldest_check) }
+
+        // Two jobs can have the same name, but not the same id.
+        let who = Vec.new<Vec<(str, str)>>()
+        for j in f.jobs { who.push([("id", j.id.clone()), ("job", ddd.state.job_title(j))].to_vec()) }
+        family(mut b, "ddd_job_enabled", "gauge", "1 when a backup job is switched on.")
+        for i in 0u64..f.jobs.len() { line(mut b, "ddd_job_enabled", who[i], bit(f.jobs[i].enabled)) }
+        family(mut b, "ddd_job_ok", "gauge", "1 when the last run of a job was complete, 0 when it failed or was incomplete.")
+        for i in 0u64..f.jobs.len() { if job_went_well(f.jobs[i]) is .Some(good) { line(mut b, "ddd_job_ok", who[i], bit(good)) } }
+        family(mut b, "ddd_job_last_run_timestamp_seconds", "gauge", "When a job last started.")
+        for i in 0u64..f.jobs.len() { if !f.jobs[i].last_status.is_empty() && f.jobs[i].last_run_epoch > 0u64 { line(mut b, "ddd_job_last_run_timestamp_seconds", who[i], f.jobs[i].last_run_epoch) } }
+        family(mut b, "ddd_job_last_success_timestamp_seconds", "gauge", "When a job was last complete.")
+        for i in 0u64..f.jobs.len() { if f.jobs[i].last_success_epoch > 0u64 { line(mut b, "ddd_job_last_success_timestamp_seconds", who[i], f.jobs[i].last_success_epoch) } }
+        family(mut b, "ddd_job_next_run_timestamp_seconds", "gauge", "When a job runs next.")
+        for i in 0u64..f.jobs.len() { if f.jobs[i].enabled && f.next[i] > 0u64 { line(mut b, "ddd_job_next_run_timestamp_seconds", who[i], f.next[i]) } }
+
+        family(mut b, "ddd_drill_ok", "gauge", "1 when the last test restore of a container or stack worked.")
+        for d in f.drills { line(mut b, "ddd_drill_ok", [("kind", d.kind.clone()), ("target", d.target.clone())], bit(d.ok)) }
+        family(mut b, "ddd_drill_timestamp_seconds", "gauge", "When that test was.")
+        for d in f.drills { line(mut b, "ddd_drill_timestamp_seconds", [("kind", d.kind.clone()), ("target", d.target.clone())], d.at_epoch) }
+    }
+
+    family(mut b, "ddd_work", "gauge", "Backups, restores and other work under way.")
+    line(mut b, "ddd_work", [("state", "running")], f.running)
+    line(mut b, "ddd_work", [("state", "queued")], f.queued)
+
+    one(mut b, "ddd_offsite_enabled", "1 when a place for offsite copies is set.", bit(f.offsite_on))
+    if f.offsite_on {
+        one(mut b, "ddd_offsite_ok", "0 while copying offsite does not work.", bit(f.offsite_ok))
+        if f.mounted {
+            one(mut b, "ddd_offsite_copied_archives", "Archives here that also have a copy there.", f.copied)
+            one(mut b, "ddd_offsite_waiting_archives", "Archives that still have to be copied.", f.waiting)
+            one(mut b, "ddd_offsite_waiting_bytes", "The size of those.", f.waiting_bytes)
+        }
+    }
+    one(mut b, "process_resident_memory_bytes", "Memory that DDD uses.", f.rss_kb * 1024u64)
+    one(mut b, "ddd_memory_peak_bytes", "The most memory DDD has used since it started.", f.peak_rss_kb * 1024u64)
+    try { b.to_str()? } catch { _ => "" }
+}

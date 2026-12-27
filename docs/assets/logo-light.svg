@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 284 76" width="284" height="76" role="img" aria-label="DDD">
+  <g transform="translate(2,2)">
+    <rect x="2" y="4" width="44" height="17" rx="4" fill="#181B20"/>
+    <rect x="51" y="4" width="19" height="17" rx="4" fill="#2DA46E"/>
+    <rect x="2" y="27" width="68" height="18" rx="4" fill="#6E7681"/>
+    <rect x="2" y="51" width="68" height="17" rx="4" fill="#A0A7B1"/>
+  </g>
+  <g transform="translate(92,2)" fill="#181B20" fill-rule="evenodd">
+    <path d="M0 0h22c20 0 32 13 32 36S42 72 22 72H0V0zm16 15v42h6c10 0 16-7 16-21s-6-21-16-21h-6z"/>
+    <path transform="translate(64,0)" d="M0 0h22c20 0 32 13 32 36S42 72 22 72H0V0zm16 15v42h6c10 0 16-7 16-21s-6-21-16-21h-6z"/>
+    <path transform="translate(128,0)" d="M0 0h22c20 0 32 13 32 36S42 72 22 72H0V0zm16 15v42h6c10 0 16-7 16-21s-6-21-16-21h-6z"/>
+  </g>
+</svg>

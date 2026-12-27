@@ -1,0 +1,612 @@
+namespace ddd.folders;
+
+// Host folders of a restore: where each one goes, what is there now, and whether it may be filled.
+
+/// Where one bind mount of a backup ends up.
+pub struct Place {
+    host: str,   // empty: a Docker volume
+    as_is: bool, // the container uses what this host has there; nothing is written
+    note: str,   // what the user should know
+}
+
+/// A copy never goes to the original folders by itself: the original may still be using them.
+pub fn use_originals(folders: str, mode: str, clone: bool) -> bool {
+    folders == "original" || (folders == "auto" && mode == "direct" && !clone)
+}
+
+/// Returns an error text.
+pub fn folders_error(folders: str, clone: bool) -> str {
+    if folders != "auto" && folders != "original" && folders != "volumes" { return "Invalid folders '${folders}': use auto, original or volumes" }
+    if folders == "original" && clone {
+        return "Invalid folders 'original' for a copy: the original container may still use them. Name other folders with bind_path_overrides, or use volumes"
+    }
+    ""
+}
+
+/// Docker Desktop shows the drives of Windows here.
+const DRIVES: str = "/run/desktop/mnt/host"
+
+/// Would files at this path be gone after a restart? Docker Desktop keeps everything but the drives of Windows in the
+/// memory of its virtual machine. A computer with Linux has no such drives, only a folder in memory above them.
+pub fn forgets(self_cfg: ddd.docker_api.SelfMountConfig, host: str) -> bool {
+    let on_drive = ddd.posix.is_within(host, DRIVES)
+    if self_cfg.windows { !on_drive } else { on_drive && !self_cfg.desktop }
+}
+
+/// The same for a path that somebody chose. Returns an error text.
+pub fn chosen_forgets(self_cfg: ddd.docker_api.SelfMountConfig, chosen: str) -> str {
+    let c = chosen.trim()
+    if c.is_empty() || c == ddd.golden_record.VOLUME_TARGET { return "" }
+    let host = ddd.golden_record.convert_windows_path_to_docker_desktop(c)
+    if !host.starts_with("/") { return "'${c}' is not the full path of a folder, such as ${if self_cfg.windows { "C:\\Docker\\app" } else { "/srv/app" }}" }
+    if !forgets(self_cfg, ddd.posix.plain_path(host)) { return "" }
+    "Nothing can be restored into ${c}. ${why_forgotten(self_cfg)}"
+}
+
+fn why_forgotten(self_cfg: ddd.docker_api.SelfMountConfig) -> str {
+    if self_cfg.windows { "Docker on Windows keeps such a path in memory only, and it would be gone after a restart. Use a folder on a drive, such as C:\\Docker, or \"volume\"" }
+    else { "This computer does not run Windows and has no such drive. Use a folder of this computer, or \"volume\"" }
+}
+
+pub fn place_bind(
+    m: ddd.golden_record.MountInfo,
+    has_data: bool,
+    is_file: bool,
+    clone: bool,
+    originals: bool,
+    overrides: Vec<ddd.golden_record.BindPathOverride>,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+) -> Place {
+    let chosen = ddd.golden_record.find_bind_override(overrides, m.destination, m.source)
+    let to_volume = chosen == ddd.golden_record.VOLUME_TARGET
+    if to_volume { chosen = "" }
+    let raw = ddd.golden_record.convert_windows_path_to_docker_desktop(if chosen.is_empty() { m.source.clone() } else { chosen.clone() })
+    let host = ddd.posix.plain_path(raw)
+    // With ".." in it, the path stays as it is, and the checks that follow refuse it.
+    if host.is_empty() { host = raw }
+    let machine = ddd.posix.is_machine_file(host) || !ddd.posix.machine_path_reason(host, self_cfg.docker_root).is_empty()
+    if to_volume && (has_data || !machine) { return Place { host: "", as_is: false, note: "" } }
+    if chosen.is_empty() && originals && !machine && forgets(self_cfg, host) {
+        let was = if self_cfg.windows { "is not on a drive of Windows" } else { "is on a drive of Windows, which this computer does not have" }
+        return Place { host: "", as_is: false, note: "${m.source} ${was}. ${m.destination} is in a Docker volume now" }
+    }
+    if !has_data && (!clone || !chosen.is_empty()) {
+        return Place { host: host.clone(), as_is: true, note: "${m.destination} is not in this backup. It uses ${host} on this host as it is" }
+    }
+    if !chosen.is_empty() { return Place { host: host, as_is: false, note: "" } }
+    if !originals { return Place { host: "", as_is: false, note: "" } }
+    if machine {
+        return Place { host: host.clone(), as_is: true, note: "${m.destination} uses this host's own ${host}, not the one in the backup" }
+    }
+    let (parent, _) = ddd.golden_record.split_posix_parent_and_name(host)
+    if ddd.posix.is_sensitive_host_path(host) || (is_file && ddd.posix.is_sensitive_host_path(parent)) {
+        return Place { host: "", as_is: false, note: "${host} belongs to the system, so nothing is written there. The files of ${m.destination} are in a Docker volume now" }
+    }
+    Place { host: host, as_is: false, note: "" }
+}
+
+/// One bind mount of one service, with its place.
+pub struct Planned {
+    service: str,
+    source: str,
+    destination: str,
+    is_file: bool,
+    has_data: bool,
+    place: Place,
+}
+
+/// Where the bind mounts of a service go. `dump_dest` is the mount that a database dump will fill, if any.
+pub fn plan_binds(
+    service: str,
+    gr: view std.json.Value,
+    dir_mounts: Vec<str>,
+    file_mounts: Vec<str>,
+    dump_dest: str,
+    clone: bool,
+    originals: bool,
+    overrides: Vec<ddd.golden_record.BindPathOverride>,
+    self_cfg: ddd.docker_api.SelfMountConfig,
+) -> Vec<Planned> {
+    let out = Vec.new<Planned>()
+    let mounts = ddd.golden_record.read_mounts(gr)
+    let safe = ddd.orchestrator.mount_safe_names(mounts)
+    for i in 0u64..mounts.len() {
+        let m = mounts[i]
+        if m.mount_type == "volume" || ddd.orchestrator.is_docker_socket(m) { continue }
+        let root = "data/binds/${safe[i]}"
+        let is_file = file_mounts.contains(root)
+        let has_data = is_file || dir_mounts.contains(root) || (!dump_dest.is_empty() && dump_dest == m.destination)
+        out.push(Planned {
+            service: service.clone(),
+            source: m.source.clone(),
+            destination: m.destination.clone(),
+            is_file: is_file,
+            has_data: has_data,
+            place: place_bind(m, has_data, is_file, clone, originals, overrides, self_cfg),
+        })
+    }
+    out
+}
+
+/// What is at these host paths now. Only the host can say, so a worker looks. Paths it could not check are missing.
+pub fn probe(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, paths: Vec<str>) -> Vec<ddd.worker.PathState> needs { std.sys.Net, std.sys.Fs } {
+    let out = Vec.new<ddd.worker.PathState>()
+    if paths.is_empty() { return out }
+    let job = "${ddd.state.ensure_meta_dir(self_cfg.backup_dir)}/probe_${std.perf.now_ns()}.json"
+    if !ddd.orchestrator.write_file(job, std.json.encode(paths)) { return out }
+    let body = std.bytes.Bytes.with_capacity(1024u64)
+    ddd.orchestrator.push_worker_container(mut body, self_cfg, "probe", job, "host folders", [ddd.orchestrator.build_backup_mount_entry(self_cfg), "/:/host:ro"].to_vec(), [], "", "fast", "")
+    let (id, _) = ddd.docker_api.create_container_checked(sock_path, "ddd-worker-probe-${std.perf.now_ns()}", try { body.to_str()? } catch { _ => "{}" })
+    if !id.is_empty() {
+        let (started, _) = ddd.docker_api.start_container_checked(sock_path, id)
+        if started {
+            let _ = try { ddd.docker_api.wait_container(sock_path, id)? } catch { _ => -1i64 }
+            let (text, _) = try { ddd.docker_api.container_logs(sock_path, id)? } catch { _ => ("", "") }
+            out = try { std.json.decode<Vec<ddd.worker.PathState>>(text.trim())? } catch { _ => Vec.new<ddd.worker.PathState>() }
+        }
+        ddd.docker_api.remove_helper(sock_path, id)
+    }
+    let _ = try { std.sys.Fs.remove(job)? } catch { std.sys.IoError { .. } => () }
+    out
+}
+
+fn state_of(states: Vec<ddd.worker.PathState>, path: str) -> str {
+    for s in states { if s.path == path { return s.state.clone() } }
+    "unknown"
+}
+
+fn is_lost(states: Vec<ddd.worker.PathState>, path: str) -> bool {
+    for s in states { if s.path == path { return s.lost } }
+    false
+}
+
+/// A path as the user knows it: with the letter of its drive on Windows.
+pub fn shown(host: str) -> str {
+    if !host.starts_with("${DRIVES}/") { return host.clone() }
+    let parts = host.split("/")
+    if parts[5u64].len() != 1u64 { return host.clone() }
+    "${ddd.golden_record.ascii_upper(parts[5u64])}:\\${std.text.join(parts[6u64..parts.len()].to_vec(), "\\")}"
+}
+
+fn real_of(states: Vec<ddd.worker.PathState>, path: str) -> str {
+    for s in states { if s.path == path && !s.real.is_empty() { return s.real.clone() } }
+    path.clone()
+}
+
+/// What will be written: `below` in a folder of the host.
+pub struct Goal {
+    folder: str,
+    below: str,
+    whole: bool, // see `no_go`
+}
+
+/// The folders that `leads_astray` has to know about, besides those of the goals.
+fn own_places(self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<str> {
+    let out = [docker_folder(self_cfg)].to_vec()
+    if !own_folder(self_cfg).is_empty() { out.push(own_folder(self_cfg)) }
+    out
+}
+
+/// A link on the host can lead from a harmless path to one where nothing may be written. Returns why this one does,
+/// empty when it does not.
+pub fn leads_astray(self_cfg: ddd.docker_api.SelfMountConfig, states: Vec<ddd.worker.PathState>, g: Goal) -> str {
+    let real = real_of(states, g.folder)
+    let cfg = self_cfg.clone()
+    cfg.docker_root = real_of(states, docker_folder(self_cfg))
+    if !own_folder(self_cfg).is_empty() { cfg.backup_mount_source = real_of(states, own_folder(self_cfg)) }
+    if !no_go(cfg, if g.below.is_empty() { real.clone() } else { "${real}/${g.below}" }, g.whole) { return "" }
+    "Security error: refusing to write into ${shown(g.folder)}, which leads to ${shown(real)} on this host"
+}
+
+/// Look at the host and check where all of these lead.
+pub fn check_goals(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, goals: Vec<Goal>) -> str needs { std.sys.Net, std.sys.Fs } {
+    if goals.is_empty() { return "" }
+    let paths = own_places(self_cfg)
+    for g in goals { if !paths.contains(g.folder) { paths.push(g.folder.clone()) } }
+    let states = probe(sock_path, self_cfg, paths)
+    for g in goals {
+        if state_of(states, g.folder) == "unknown" { return "The folder ${shown(g.folder)} could not be checked on this host" }
+        let why = leads_astray(self_cfg, states, g)
+        if !why.is_empty() { return why }
+        if is_lost(states, g.folder) { return "${shown(g.folder)} is not on a drive that this computer has, so its files would be lost" }
+    }
+    ""
+}
+
+fn planned_paths(planned: Vec<Planned>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in planned { if !p.place.host.is_empty() && !out.contains(p.place.host) { out.push(p.place.host.clone()) } }
+    out
+}
+
+/// Host paths that running containers use, with the container's name.
+pub struct InUse {
+    path: str,
+    name: str, // the running container
+    writes: bool,
+}
+
+/// Why a folder must not be written to while containers run; empty when it may. One that holds nothing yet disturbs
+/// nobody, and a container that has the whole computer, as some for managing it do, would stand in the way of all.
+pub fn in_use(busy: Vec<InUse>, host: str, holds_files: bool) -> str {
+    for b in busy {
+        if b.path.is_empty() { continue }
+        if ddd.posix.is_within(b.path, host) { return "The running container '${b.name}' uses ${shown(b.path)}. Stop it first" }
+        if b.writes && holds_files && b.path != "/" && ddd.posix.is_within(host, b.path) { return "The running container '${b.name}' uses ${shown(b.path)}, and ${shown(host)} is in it. Stop it first" }
+    }
+    ""
+}
+
+/// Where the backup folder is on the host, empty when it is a volume.
+fn own_folder(self_cfg: ddd.docker_api.SelfMountConfig) -> str {
+    if self_cfg.backup_mount_type == "bind" { ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(self_cfg.backup_mount_source)) } else { "" }
+}
+
+/// Would writing to this host path reach DDD's own backup folder? It holds commands that DDD runs, so nothing from an
+/// archive may get there. `whole`: also when the backup folder is somewhere below the path.
+pub fn meets_own(self_cfg: ddd.docker_api.SelfMountConfig, host: str, whole: bool) -> bool {
+    let own = own_folder(self_cfg)
+    !own.is_empty() && (ddd.posix.is_within(host, own) || (whole && ddd.posix.is_within(own, host)))
+}
+
+fn docker_folder(self_cfg: ddd.docker_api.SelfMountConfig) -> str {
+    if self_cfg.docker_root.is_empty() { "/var/lib/docker" } else { ddd.posix.plain_path(self_cfg.docker_root) }
+}
+
+/// The one rule for where nothing from an archive may be written on the host: what belongs to the system, to Docker or to
+/// DDD. `whole`: a folder with all that is in it, not a single file.
+pub fn no_go(self_cfg: ddd.docker_api.SelfMountConfig, host: str, whole: bool) -> bool {
+    let p = ddd.posix.plain_path(host)
+    if p.is_empty() || ddd.posix.is_sensitive_host_path(p) || !ddd.posix.machine_path_reason(p, self_cfg.docker_root).is_empty() || meets_own(self_cfg, p, whole) { return true }
+    if whole { ddd.posix.is_within(docker_folder(self_cfg), p) } else { ddd.posix.is_sensitive_host_path(ddd.golden_record.split_posix_parent_and_name(p).0) }
+}
+
+pub const NO_LIST: str = "Docker does not say which folders running containers use, so nothing was changed. Try again"
+
+/// None when Docker does not say. That is not the same as none at all: files in use would be replaced.
+pub fn running_binds(sock_path: str) -> Option<Vec<InUse>> needs { std.sys.Net } {
+    let out = Vec.new<InUse>()
+    let list = try { ddd.docker_api.get_json(sock_path, "/containers/json")? } catch { _ => return .None }
+    // An error comes as a message in place of the list.
+    match list { std.json.Value.List { .. } => (), _ => return .None }
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(c) {
+            let names = ddd.golden_record.read_str_array(c, "Names")
+            let name = if names.is_empty() { "?" } else { ddd.golden_record.strip_leading_slash(names[0u64]) }
+            if c.get_view("Mounts") is .Some(mv) {
+                for k in 0u64..mv.len() {
+                    if mv.at_view(k) is .Some(m) {
+                        if ddd.orchestrator.get_jstr(m, "Type") != "bind" { continue }
+                        let writes = match m.get_view("RW") { .Some(w) => w.as_bool() ?? true, .None => true }
+                        out.push(InUse { path: ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(ddd.orchestrator.get_jstr(m, "Source"))), name: name.clone(), writes: writes })
+                    }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn no_drive(p: Planned) -> str { "${shown(p.place.host)} is not on a drive that this computer has, so its files would be lost. Choose another folder for ${p.destination}, or \"volume\"" }
+
+/// The folders of the host that are used as they are, and that a restore of a folder above them must leave alone. What
+/// another service has in the backup is not among them. The second is why this cannot be done.
+pub fn left_alone(planned: Vec<Planned>, replace: bool) -> (Vec<str>, str) {
+    let filled = Vec.new<str>()
+    for p in planned { if !p.place.as_is && !p.place.host.is_empty() { filled.push(p.place.host.clone()) } }
+    let out = Vec.new<str>()
+    for p in planned {
+        let a = p.place.host
+        if !p.place.as_is || a.is_empty() || filled.contains(a) || out.contains(a) { continue }
+        // Then the folder in the middle would have to stay and to be replaced.
+        for f in filled { for o in filled {
+            if replace && f != a && ddd.posix.is_within(f, a) && a != o && ddd.posix.is_within(a, o) {
+                return ([], "${shown(a)} is not in this backup, but ${shown(o)} above it and ${shown(f)} inside it are. Choose another folder for one of them")
+            }
+        } }
+        out.push(a.clone())
+    }
+    (out, "")
+}
+
+/// Refuse a restore that would write where it must not, before it changes anything. Returns an error text.
+pub fn check(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, planned: Vec<Planned>, replace: bool) -> str needs { std.sys.Net, std.sys.Fs } {
+    let filled = Vec.new<Planned>()
+    let used_as_is = Vec.new<Planned>()
+    for p in planned {
+        if p.place.host.is_empty() { continue }
+        let host = p.place.host
+        if host.contains(":") || ddd.posix.plain_path(host) != host { return "Security error: '${shown(host)}' is not a usable path on the host" }
+        if p.place.as_is {
+            if ddd.posix.is_within(host, DRIVES) { used_as_is.push(p.clone()) }
+            continue
+        }
+        if meets_own(self_cfg, host, !p.is_file) { return "${shown(host)} and DDD's backup folder ${shown(own_folder(self_cfg))} overlap. Choose another folder for ${p.destination}" }
+        if no_go(self_cfg, host, !p.is_file) { return "Security error: refusing to write into ${shown(host)}" }
+        for f in filled {
+            if f.place.host == host && f.source != p.source {
+                return "${shown(f.source)} and ${shown(p.source)} would both be restored into ${shown(host)}. Choose a folder for each one"
+            }
+        }
+        filled.push(Planned { service: p.service.clone(), source: p.source.clone(), destination: p.destination.clone(), is_file: p.is_file, has_data: true, place: Place { host: host.clone(), as_is: false, note: "" } })
+    }
+    if filled.is_empty() && used_as_is.is_empty() { return "" }
+
+    let .Some(busy) = running_binds(sock_path) else { return NO_LIST.clone() }
+    let paths = planned_paths(filled)
+    for p in planned_paths(used_as_is) { if !paths.contains(p) { paths.push(p.clone()) } }
+    for p in own_places(self_cfg) { if !paths.contains(p) { paths.push(p.clone()) } }
+    let states = probe(sock_path, self_cfg, paths)
+    let used = Vec.new<str>()
+    for p in used_as_is { if is_lost(states, p.place.host) { return no_drive(p) } }
+    for p in filled {
+        let host = p.place.host
+        let why = leads_astray(self_cfg, states, Goal { folder: host.clone(), below: "", whole: !p.is_file })
+        if !why.is_empty() { return why }
+        if is_lost(states, host) { return no_drive(p) }
+        let st = state_of(states, host)
+        let taken = in_use(busy, host, st == "used" || st == "file" || st == "unknown")
+        if !taken.is_empty() { return "${taken}, or choose another folder for ${p.destination}" }
+        if !p.is_file && st == "file" { return "${shown(host)} is a file on this host, but ${p.destination} needs a folder. Remove it or choose another folder" }
+        if p.is_file && (st == "used" || st == "empty") { return "${shown(host)} is a folder on this host, but the backup has a file for ${p.destination}. Remove it or choose another path" }
+        if (st == "used" || st == "file" || st == "unknown") && !used.contains(shown(host)) { used.push(shown(host)) }
+    }
+    if used.is_empty() || replace { return "" }
+    "These already hold files on this host, or could not be checked: ${std.text.join(used, ", ")}. Allow replacing them (replace_folders), or choose other folders"
+}
+
+// ---------------------------------------------------------------- the guide
+
+@derive(std.Json)
+pub struct GuideFolder {
+    source: str,          // on the computer the backup came from
+    host: str,            // the same path as this host writes it
+    used_by: Vec<str>,    // "service:/path"
+    is_file: bool,
+    archived: bool,       // the backup has its contents
+    state: str,           // "missing" | "empty" | "used" | "file" | "unknown"
+    plan: str,            // in-place restore: "restore" | "as_is" | "volume"
+    note: str,
+    lost: bool = false,     // nothing would last there: another kind of computer, or a drive that is not here
+    in_app: bool = false,   // in the folder of the app, so it moves with that
+    needs_volume: bool = false, // a database that could not use a folder of this computer
+    machine: bool = false,  // it belongs to the computer, not to the app
+}
+
+@derive(std.Json)
+pub struct GuideImage {
+    image: str,
+    // "here" | "differs": another build has the name here | "saved": in the backup | "registry"
+    // | "newer": the registry has the name, but not this build any more | "missing" | "unknown"
+    state: str,
+    can_get_exact: bool = false, // for "differs"
+}
+
+/// A database of the backup and what this computer would run it with.
+@derive(std.Json)
+pub struct GuideDatabase {
+    service: str,
+    engine: str,
+    title: str,
+    version: str = "",
+    here_version: str = "",
+    change: str = "", // "" | "upgrade" | "refuses": what the version here does with the files
+    has_dump: bool = false,
+}
+
+/// A Docker volume that the backup has nothing of.
+@derive(std.Json)
+pub struct GuideVolume {
+    name: str,
+    used_by: Vec<str>,
+    here: bool, // one of this name exists and is used as it is
+}
+
+/// Everything a person needs to know to bring a backup back on this computer.
+@derive(std.Json)
+pub struct RestoreGuide {
+    same_host: str = "unknown", // "yes" | "no" | "reinstalled" | "unknown"
+    source_host: str = "",
+    this_host: str = "",
+    folders: Vec<GuideFolder> = [],
+    images: Vec<GuideImage> = [],
+    databases: Vec<GuideDatabase> = [],
+    compose_dir: str = "",
+    compose_files: Vec<str> = [],
+    missing_secrets: Vec<str> = [], // "service: NAME"
+    windows: bool = false,    // this computer
+    app_folder: str = "",     // which folder the app was in, as this host writes it; empty: none of its own
+    app_suggested: str = "",  // where it can go here; the same folder when that works
+    app_lost: bool = false,   // it cannot go where it was
+    app_state: str = "",      // what is at `app_suggested` now, as `GuideFolder.state`
+    drives: Vec<ddd.netdrives.Drive> = [],
+    not_saved: Vec<GuideVolume> = [],
+}
+
+/// One container of the backup.
+pub struct GuidePart {
+    service: str,
+    golden_record_json: str,
+    dir_mounts: Vec<str>,
+    file_mounts: Vec<str>,
+    has_image: bool,
+    db_dumps: Vec<str>,
+}
+
+/// Is the backup from this computer? Docker's id survives restarts, and a new installation gets a new one.
+pub fn compare_hosts(from_id: str, from_name: str, id: str, name: str) -> str {
+    if from_id.is_empty() || id.is_empty() { return "unknown" }
+    if from_id == id { return "yes" }
+    if !from_name.is_empty() && from_name == name { "reinstalled" } else { "no" }
+}
+
+fn image_state(sock_path: str, image: str, digest: str, fingerprint: str, saved: bool, offline: bool) -> GuideImage needs { std.sys.Net, std.sys.Fs } {
+    let g = GuideImage { image: image.clone(), state: "unknown" }
+    let here = ddd.images.facts(sock_path, image)
+    let own = ddd.images.own_digest(image, [digest.clone()].to_vec())
+    if !here.id.is_empty() {
+        let same = if fingerprint.is_empty() { digest.is_empty() || here.digests.contains(digest) } else { here.fingerprint == fingerprint }
+        g.state = if same { "here" } else { "differs" }
+        g.can_get_exact = !same && (saved || !own.is_empty())
+        return g
+    }
+    if saved {
+        g.state = "saved"
+        return g
+    }
+    if offline { return g }
+    if !own.is_empty() {
+        let exact = ddd.images.in_registry(sock_path, own)
+        if exact != "no" {
+            g.state = if exact == "yes" { "registry" } else { "unknown" }
+            return g
+        }
+    }
+    let by_name = ddd.images.in_registry(sock_path, image)
+    // Anything but a clear no, such as no internet or too many requests, says nothing about the image.
+    g.state = if by_name == "no" { "missing" } else if by_name == "yes" { if digest.is_empty() { "registry" } else { "newer" } } else { "unknown" }
+    g
+}
+
+/// The folder and the names of the compose files, from the labels Compose gives its containers.
+pub fn project_of(gr: view std.json.Value) -> (str, Vec<str>) {
+    let none = Vec.new<str>()
+    if gr.get_view("config") is .Some(cfg) {
+        if cfg.get_view("labels") is .Some(l) {
+            let (dir, names, _) = ddd.golden_record.compose_project(ddd.orchestrator.get_jstr(l, "com.docker.compose.project.config_files"))
+            return (dir, move names)
+        }
+    }
+    ("", move none)
+}
+
+fn add_not_saved(sock_path: str, mut out: Vec<GuideVolume>, p: GuidePart, gr: view std.json.Value) needs { std.sys.Net } {
+    let mounts = ddd.golden_record.read_mounts(gr)
+    let safe = ddd.orchestrator.mount_safe_names(mounts)
+    let engine = match gr.get_view("database") { .Some(d) => ddd.orchestrator.get_jstr(d, "type"), .None => "" }
+    let env = match gr.get_view("config") { .Some(cfg) => ddd.golden_record.read_str_array(cfg, "env"), .None => [] }
+    let dumped = !engine.is_empty() && p.db_dumps.contains("db_dumps/${ddd.databases.dump_file(engine)}")
+    for i in 0u64..mounts.len() {
+        let m = mounts[i]
+        let root = "data/volumes/${safe[i]}"
+        if m.mount_type != "volume" || ddd.netdrives.is_one(m) || p.dir_mounts.contains(root) || p.file_mounts.contains(root) { continue }
+        if dumped && ddd.databases.data_place(engine, env, mounts) is .Some(d) { if d.0 == i { continue } }
+        let label = "${p.service}:${m.destination}"
+        let seen = false
+        for v in mut out { if v.name == m.source { seen = true; v.used_by.push(label.clone()) } }
+        if !seen { out.push(GuideVolume { name: m.source.clone(), used_by: [label].to_vec(), here: !(ddd.netdrives.here(sock_path, m.source) is .None) }) }
+    }
+}
+
+pub fn build_guide(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, parts: Vec<GuidePart>) -> RestoreGuide needs { std.sys.Net, std.sys.Fs } {
+    let g = RestoreGuide { this_host: self_cfg.host_name.clone(), windows: self_cfg.windows }
+    let strict = Vec.new<str>()
+    let all = Vec.new<Planned>()
+    let offline = false
+    let saved_prints = Vec.new<str>()
+    for p in parts {
+        if !p.has_image { continue }
+        let gr = try { std.json.Value.parse(p.golden_record_json)? } catch { _ => continue }
+        if gr.get_view("image") is .Some(iv) { saved_prints.push(ddd.orchestrator.get_jstr(iv, "fingerprint")) }
+    }
+    for p in parts {
+        let gr = try { std.json.Value.parse(p.golden_record_json)? } catch { _ => continue }
+        if gr.get_view("source_host") is .Some(h) {
+            if g.same_host == "unknown" {
+                g.source_host = ddd.orchestrator.get_jstr(h, "name")
+                g.same_host = compare_hosts(ddd.orchestrator.get_jstr(h, "id"), g.source_host, self_cfg.host_id, self_cfg.host_name)
+            }
+        }
+        let planned = plan_binds(p.service, gr, p.dir_mounts, p.file_mounts, "", false, true, [], self_cfg)
+        for one in move planned {
+            if ddd.moving.needs_volume(self_cfg, gr, one.source) { strict.push(one.source.clone()) }
+            all.push(move one)
+        }
+        if g.app_folder.is_empty() { g.app_folder = ddd.moving.home_of(gr) }
+        ddd.netdrives.add_drives(sock_path, mut g.drives, p.service, gr)
+        add_not_saved(sock_path, mut g.not_saved, p, gr)
+        let (dir, files) = project_of(gr)
+        if g.compose_dir.is_empty() && !dir.is_empty() {
+            g.compose_dir = dir
+            g.compose_files = move files
+        }
+        for n in ddd.golden_record.redacted_env_names(gr) { g.missing_secrets.push("${p.service}: ${n}") }
+        let image = ""
+        let digest = ""
+        let print = ""
+        if gr.get_view("image") is .Some(iv) {
+            image = ddd.orchestrator.get_jstr(iv, "name")
+            digest = ddd.orchestrator.get_jstr(iv, "digest")
+            print = ddd.orchestrator.get_jstr(iv, "fingerprint")
+        }
+        let (engine, version) = ddd.databases.recorded(gr)
+        if !engine.is_empty() && engine != "sqlite" {
+            let here_version = ddd.databases.version_in_env(engine, ddd.images.facts(sock_path, image).env)
+            g.databases.push(GuideDatabase {
+                service: p.service.clone(),
+                engine: engine.clone(),
+                title: ddd.databases.title(engine),
+                version: version.clone(),
+                here_version: here_version.clone(),
+                change: ddd.databases.files_in_other_version(engine, version, here_version),
+                has_dump: p.db_dumps.contains("db_dumps/${ddd.databases.dump_file(engine)}"),
+            })
+        }
+        let known = image.is_empty()
+        for i in g.images { if i.image == image { known = true } }
+        if known { continue }
+        let saved = p.has_image || (!print.is_empty() && saved_prints.contains(print))
+        let st = image_state(sock_path, image, digest, print, saved, offline)
+        if st.state == "unknown" { offline = true }
+        g.images.push(move st)
+    }
+    let hosts = Vec.new<str>()
+    for one in all {
+        let path = ddd.golden_record.convert_windows_path_to_docker_desktop(one.source)
+        if !hosts.contains(path) { hosts.push(path) }
+    }
+    if g.app_folder.is_empty() {
+        let own = Vec.new<str>()
+        for p in parts { for f in try { ddd.moving.own_folders(std.json.Value.parse(p.golden_record_json)?) } catch { _ => Vec.new<str>() } { own.push(f.clone()) } }
+        g.app_folder = ddd.moving.common_home(own)
+    }
+    let near = ddd.moving.suggest(self_cfg, g.app_folder, true)
+    let other = ddd.moving.suggest(self_cfg, g.app_folder, false)
+    for h in [g.app_folder.clone(), near.clone(), other.clone()] { if !h.is_empty() && !hosts.contains(h) { hosts.push(h.clone()) } }
+    let states = probe(sock_path, self_cfg, hosts)
+    g.app_lost = !g.app_folder.is_empty() && (forgets(self_cfg, g.app_folder) || is_lost(states, g.app_folder))
+    g.app_suggested = if g.app_lost { other } else { near }
+    g.app_state = if g.app_folder.is_empty() { "" } else { state_of(states, g.app_suggested) }
+    for one in all {
+        let label = "${one.service}:${one.destination}"
+        let seen = false
+        for f in mut g.folders {
+            if f.source != one.source { continue }
+            seen = true
+            f.used_by.push(label.clone())
+            if one.has_data && !f.archived {
+                f.archived = true
+                f.plan = if one.place.as_is { "as_is" } else if one.place.host.is_empty() { "volume" } else { "restore" }
+                f.note = one.place.note.clone()
+            }
+        }
+        if seen { continue }
+        let host = ddd.golden_record.convert_windows_path_to_docker_desktop(one.source)
+        let machine = ddd.posix.is_machine_file(host) || !ddd.posix.machine_path_reason(host, self_cfg.docker_root).is_empty()
+        g.folders.push(GuideFolder {
+            source: one.source.clone(),
+            host: host.clone(),
+            used_by: [label].to_vec(),
+            is_file: one.is_file,
+            archived: one.has_data,
+            state: state_of(states, host),
+            plan: if one.place.as_is { "as_is" } else if one.place.host.is_empty() { "volume" } else { "restore" },
+            note: one.place.note.clone(),
+            lost: !machine && (forgets(self_cfg, host) || is_lost(states, host)),
+            machine: machine,
+            in_app: !g.app_folder.is_empty() && ddd.posix.is_within(host, g.app_folder),
+            needs_volume: strict.contains(one.source),
+        })
+    }
+    g
+}

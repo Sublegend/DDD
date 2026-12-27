@@ -1,0 +1,496 @@
+namespace ddd.outbound;
+
+// Calls to other servers, over http:// or https://. The TLS is Blood's own `tls` package: TLS 1.3 only, and every server
+// has to prove who it is with a certificate from a known authority.
+
+/// The authorities that DDD's image comes with.
+pub const ROOTS_FILE: str = "/etc/ssl/certs/ca-certificates.crt"
+
+/// How long the other side may do nothing before DDD gives up, unless a call says otherwise.
+const PATIENCE_MS: i32 = 30000i32
+
+const MAX_ANSWER_BYTES: u64 = 8388608u64
+const MAX_HEAD_BYTES: u64 = 65536u64
+const PIECE_BYTES: u64 = 65536u64
+
+pub struct Address {
+    secure: bool,
+    host: str,
+    port: u16,
+    path: str, // with its query
+}
+
+/// What came back. `status` is 0 when nothing usable did, and then `error` says why.
+pub struct Answer {
+    status: u64,
+    headers: Map<str, str>, // names in lower case
+    body: str,
+    bytes: u64, // how many bytes of the body went into the file
+    error: str,
+}
+
+pub fn Answer.is_ok(a: Answer) -> bool { a.status >= 200u64 && a.status < 300u64 }
+
+pub fn Answer.header(a: Answer, name: str) -> str { try { a.headers.get_str(name)?.clone() } catch { _ => "" } }
+
+pub fn parse_address(url: str) -> Option<Address> {
+    let u = try { std.url.parse(url.trim())? } catch { _ => return .None }
+    if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() || !u.userinfo.is_empty() { return .None }
+    let secure = u.scheme == "https"
+    let query = match u.query { .Some(q) => "?${q}", .None => "" }
+    .Some(Address { secure: secure, host: std.text.replace(std.text.replace(u.host, "[", ""), "]", ""), port: u.port ?? (if secure { 443u16 } else { 80u16 }), path: "${if u.path.is_empty() { "/" } else { u.path.clone() }}${query}" })
+}
+
+/// The value of the Host header. The usual port is left out, as every client does: a signature covers this text.
+pub fn Address.host_header(a: Address) -> str {
+    // An address of IP version 6 has colons of its own.
+    let host = if a.host.contains(":") { "[${a.host}]" } else { a.host.clone() }
+    if a.port == (if a.secure { 443u16 } else { 80u16 }) { host } else { "${host}:${a.port}" }
+}
+
+/// Whom to believe: the authorities in DDD's image, and those in a file of the user's own, such as the one that signed
+/// the certificate of a server at home.
+pub fn load_roots(own_file: str) -> (tls.TrustStore, str) needs { std.sys.Fs } {
+    let pem = std.bytes.Bytes.new()
+    let _ = try { std.sys.Fs.read_into(ROOTS_FILE, mut pem)? } catch { std.sys.IoError { .. } => pem.clear() }
+    if !own_file.is_empty() {
+        let own = std.bytes.Bytes.new()
+        let there = try { std.sys.Fs.read_into(own_file, mut own)?; true } catch { std.sys.IoError { .. } => false }
+        if !there { return (tls.TrustStore.new(), "The file ${own_file} in DDD_CA_FILE cannot be read") }
+        pem.push_str("\n")
+        pem.push_bytes(own.view_of())
+    }
+    let store = try { tls.TrustStore.from_pem(pem.view_of())? } catch { _ => return (tls.TrustStore.new(), "The list of certificate authorities is damaged") }
+    if store.len() == 0u64 { return (tls.TrustStore.new(), "DDD has no list of certificate authorities (${ROOTS_FILE} is missing), so it cannot check who answers over https://") }
+    (move store, "")
+}
+
+// ---------------------------------------------------------------- one connection
+
+linear enum Link {
+    Plain { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+}
+
+/// Whoever sends waits only until it can send. Something to read that nobody takes would end every wait at once.
+pub fn wait_for(fd: std.os.BorrowedFd, write: bool, ms: i32) -> bool needs { std.os.Libc } {
+    // POLLOUT or POLLIN
+    let set = std.os.poll_batch_fd(fd, if write { 4i16 } else { 1i16 })
+    try { std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1u64), ms)? != 0i32 } catch { _ => true }
+}
+
+fn Link.close(move l: Link) needs { std.sys.Net } {
+    match move l {
+        Link.Plain { fd } => std.sys.Net.close_quiet(move fd),
+        Link.Secure { stream } => {
+            let _ = stream.shutdown_write().close()
+        }
+    }
+}
+
+pub fn tls_problem(e: tls.Error, host: str) -> str {
+    match e {
+        tls.Error.Cert { fault, depth: _ } => match fault {
+            tls.CertError.Expired => "the certificate of ${host} has expired",
+            tls.CertError.NotYetValid => "the certificate of ${host} is not valid yet. Is the clock of this computer right?",
+            tls.CertError.UnknownIssuer => "the certificate of ${host} is not signed by an authority that DDD knows. For a server of your own, name the certificate of its authority in DDD_CA_FILE",
+            tls.CertError.NameMismatch => "the certificate that ${host} sent is for another name",
+            _ => "the certificate of ${host} cannot be accepted",
+        },
+        tls.Error.Alert { code, at: _ } => if code == 70u8 || code == 40u8 || code == 71u8 { "${host} offers no TLS 1.3 connection that DDD can use, and DDD speaks nothing older" } else { "${host} refused the secure connection (alert ${code})" },
+        tls.Error.Protocol { rule, at: _ } => if rule is tls.Rule.VersionDowngrade { "${host} offers no TLS 1.3 connection that DDD can use, and DDD speaks nothing older" } else { "${host} answered something that is not TLS 1.3" },
+        tls.Error.Truncated { at: _ } => "${host} broke off the secure connection",
+        tls.Error.Io { fault: _ } => "the connection to ${host} broke",
+    }
+}
+
+fn secure(move fd: std.os.Fd, host: str, roots: tls.TrustStore) -> Result<Link, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let name = try { tls.ServerName.parse(host)? } catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("${host} is not a name that a certificate can have")
+    } }
+    let raw = try { std.sys.Random.bytes(32u64)? } catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("no random numbers are available")
+    } }
+    let cfg = tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: ["http/1.1"] }
+    let started = std.perf.now_ns()
+    let state = tls.io.Handshake.client_manual(cfg, move fd, tls.array32(raw.view_of()), std.sys.Clock.wall())
+    loop (hs: tls.io.Handshake = move state) {
+        let next = try { hs.advance()? } catch { e => return .Err(tls_problem(e, host)) }
+        match move next {
+            tls.io.Drive.Open { stream } => return .Ok(Link.Secure { stream: move stream }),
+            tls.io.Drive.Waiting { hs: waiting } => {
+                if std.perf.now_ns() - started > PATIENCE_MS.to_u64() * 1000000u64 || !wait_for(waiting.borrow_fd(), waiting.wants_write(), PATIENCE_MS) {
+                    waiting.close()
+                    return .Err("${host} did not answer")
+                }
+                continue(move waiting)
+            }
+        }
+    }
+}
+
+/// Addresses that only work on the same cable (169.254.0.0/16, fe80::/10), and the one Amazon uses for the same purpose
+/// in IPv6. Nothing that DDD talks to is there, but clouds hand out the keys of their computers there.
+pub fn is_link_local(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        std.sys.IpAddr.V4(a) => a.bits() >> 16u32 == 43518u32,
+        std.sys.IpAddr.V6(a) => {
+            let b = a.octets()
+            // The same IPv4 addresses, written as IPv6: ::ffff:169.254.1.1
+            let mapped = b[10u64] == 255u8 && b[11u64] == 255u8 && b[12u64] == 169u8 && b[13u64] == 254u8
+            for i in 0u64..10u64 { if b[i] != 0u8 { mapped = false } }
+            mapped || (b[0u64] == 254u8 && b[1u64] >= 128u8 && b[1u64] < 192u8) || a.text() == "fd00:ec2::254"
+        }
+    }
+}
+
+fn open_link(a: Address, roots: tls.TrustStore) -> Result<Link, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let addresses = try { std.sys.Dns.resolve(a.host)? } catch { _ => return .Err("the name ${a.host} is unknown") }
+    for one in addresses {
+        let ip = try { std.sys.IpAddr.parse(one)? } catch { _ => continue }
+        if is_link_local(ip) { return .Err("${a.host} leads to ${one}, an address that DDD does not call") }
+        let made: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, a.port), .Some(std.os.Timespec { sec: 10i64, nsec: 0i64 }))?) } catch { _ => .None }
+        let .Some(fd) = made else { continue }
+        let ready = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+        if !ready {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        if a.secure { return secure(move fd, a.host, roots) }
+        return .Ok(Link.Plain { fd: move fd })
+    }
+    .Err("${a.host} could not be reached")
+}
+
+/// Send all of it. Returns an error text.
+fn send_all(move l: Link, data: [u8], host: str, ms: i32) -> (Link, str) needs { std.sys.Net, std.os.Libc } {
+    match move l {
+        Link.Plain { fd } => {
+            let left = std.bytes.Bytes.with_capacity(data.len())
+            left.push_bytes(data)
+            let at: u64 = 0u64
+            while at < left.len() {
+                let n = try { std.sys.Net.send_from(fd, left, at)? } catch { e => {
+                    if e.kind is std.sys.IoKind.WouldBlock { 0u64 } else { return (Link.Plain { fd: move fd }, "the connection to ${host} broke") }
+                } }
+                at = at + n
+                if n == 0u64 && !wait_for(std.os.Fd.borrow(fd), true, ms) { return (Link.Plain { fd: move fd }, "${host} stopped taking data") }
+            }
+            (Link.Plain { fd: move fd }, "")
+        }
+        Link.Secure { stream } => {
+            let s = move stream
+            let at: u64 = 0u64
+            while at < data.len() || s.wants_write() {
+                if at < data.len() && !s.wants_write() {
+                    let (next, flow) = s.write(data[at..data.len()])
+                    s = move next
+                    match flow {
+                        tls.io.Flow.Moved { n } => { at = at + n }
+                        tls.io.Flow.Blocked => (),
+                        tls.io.Flow.Ended => return (Link.Secure { stream: move s }, "${host} closed the connection"),
+                        tls.io.Flow.Failed { error } => return (Link.Secure { stream: move s }, tls_problem(error, host)),
+                    }
+                } else {
+                    match s.flush() {
+                        tls.io.Flush.Done => (),
+                        tls.io.Flush.Pending => if !wait_for(s.borrow_fd(), true, ms) { return (Link.Secure { stream: move s }, "${host} stopped taking data") },
+                        tls.io.Flush.Failed { error } => return (Link.Secure { stream: move s }, tls_problem(error, host)),
+                    }
+                }
+            }
+            (Link.Secure { stream: move s }, "")
+        }
+    }
+}
+
+/// Take what has arrived, or wait for it. Nothing and no error means that the other side is done.
+fn take(move l: Link, mut into: std.bytes.Bytes, host: str, ms: i32) -> (Link, str) needs { std.sys.Net, std.os.Libc } {
+    match move l {
+        Link.Plain { fd } => {
+            while true {
+                let blocked = try {
+                    let _ = std.sys.Net.recv_upto(fd, mut into, PIECE_BYTES)?
+                    false
+                } catch { e => {
+                    if e.kind is std.sys.IoKind.WouldBlock { true } else { return (Link.Plain { fd: move fd }, "the connection to ${host} broke") }
+                } }
+                if !blocked { break }
+                if !wait_for(std.os.Fd.borrow(fd), false, ms) { return (Link.Plain { fd: move fd }, "${host} did not answer") }
+            }
+            (Link.Plain { fd: move fd }, "")
+        }
+        Link.Secure { stream } => {
+            let s = move stream
+            while true {
+                let (next, flow) = s.read(mut into)
+                s = move next
+                match flow {
+                    tls.io.Flow.Moved { n: _ } => break,
+                    tls.io.Flow.Ended => break,
+                    tls.io.Flow.Blocked => if !wait_for(s.borrow_fd(), s.wants_write(), ms) { return (Link.Secure { stream: move s }, "${host} did not answer") },
+                    tls.io.Flow.Failed { error } => return (Link.Secure { stream: move s }, tls_problem(error, host)),
+                }
+            }
+            (Link.Secure { stream: move s }, "")
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP
+
+/// A piece of a file to send as the body.
+pub struct FilePart {
+    path: str,
+    from: u64,
+    len: u64,
+}
+
+pub struct Call {
+    method: str,
+    address: Address,
+    headers: Vec<(str, str)>, // without Host, Content-Length and Connection
+    body: str,
+    file: Option<FilePart>,   // sent instead of `body`
+    into: str,                // a file that gets the body of a good answer; empty to have it in the answer
+    into_at: u64,             // how much of that file is already there
+    patience_s: u64 = 30u64,  // how long the other side may do nothing
+}
+
+pub fn failed(why: str) -> Answer { Answer { status: 0u64, headers: Map.new<str, str>(), body: "", bytes: 0u64, error: why.clone() } }
+
+/// No line may be smuggled into a request by a value the user entered.
+pub fn is_header_text(s: str) -> bool {
+    let sb: [u8] = s
+    for i in 0u64..sb.len() { if (sb[i] < 32u8 && sb[i] != 9u8) || sb[i] == 127u8 { return false } }
+    true
+}
+
+pub fn parse_head(head: str) -> Option<(u64, Map<str, str>)> {
+    let lines = head.split("\r\n")
+    let words = lines[0u64].split(" ")
+    if words.len() < 2u64 || !words[0u64].starts_with("HTTP/1.") { return .None }
+    let status = try { std.num.parse_u64(words[1u64])? } catch { _ => return .None }
+    let headers = Map.new<str, str>()
+    for i in 1u64..lines.len() {
+        let p = try { lines[i].split_once(":")? } catch { _ => continue }
+        headers.insert(ddd.golden_record.ascii_lower(p.before.trim()), p.after.trim())
+    }
+    .Some((status, move headers))
+}
+
+/// Undoes the chunked transfer coding, a piece at a time.
+pub struct Chunks {
+    left: u64,     // of the chunk that is being read
+    line: str,     // the size line so far
+    in_data: bool,
+    done: bool,
+    bad: bool,
+}
+
+pub fn Chunks.new() -> Chunks { Chunks { left: 0u64, line: "", in_data: false, done: false, bad: false } }
+
+pub fn Chunks.feed(mut c: Chunks, data: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0u64
+    while at < data.len() && !c.done && !c.bad {
+        if c.in_data {
+            let n = if data.len() - at < c.left { data.len() - at } else { c.left }
+            out.push_bytes(data[at..(at + n)])
+            at = at + n
+            c.left = c.left - n
+            if c.left == 0u64 { c.in_data = false }
+            continue
+        }
+        let b = data[at]
+        at = at + 1u64
+        if b == 13u8 { continue }
+        if b != 10u8 {
+            if c.line.len() > 1000u64 || b > 126u8 { c.bad = true; return }
+            c.line.push(std.text.from_utf8_slice([b]) ?? "")
+            continue
+        }
+        // The line break after a chunk leaves an empty line.
+        if c.line.is_empty() { continue }
+        let digits = c.line.split(";")[0u64].trim()
+        c.line = ""
+        let size: u64 = 0u64
+        let db: [u8] = digits
+        if db.len() == 0u64 || db.len() > 12u64 { c.bad = true; return }
+        for i in 0u64..db.len() {
+            let v = if db[i] >= 48u8 && db[i] <= 57u8 { db[i] - 48u8 } else if db[i] >= 97u8 && db[i] <= 102u8 { db[i] - 87u8 } else if db[i] >= 65u8 && db[i] <= 70u8 { db[i] - 55u8 } else { c.bad = true; return }
+            size = size * 16u64 + v.to_u64()
+        }
+        if size == 0u64 { c.done = true } else {
+            c.left = size
+            c.in_data = true
+        }
+    }
+}
+
+/// "100 Continue" and others that begin with a 1 are only notes on the way. There can be several.
+pub fn skip_notes(mut raw: std.bytes.Bytes) {
+    while head_end(raw.view_of()) is .Some(n) {
+        if n < 12u64 || raw.view_of()[9u64] != 49u8 { return }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(raw.view_of()[(n + 4u64)..raw.len()])
+        raw.clear()
+        raw.push_bytes(rest.view_of())
+    }
+}
+
+fn head_end(b: [u8]) -> Option<u64> {
+    let i: u64 = 3u64
+    while i < b.len() {
+        if b[i] == 10u8 && b[i - 1u64] == 13u8 && b[i - 2u64] == 10u8 && b[i - 3u64] == 13u8 { return .Some(i - 3u64) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn send_call(move l: Link, c: Call, tell: |u64| -> bool) -> (Link, str) needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let host = c.address.host.clone()
+    let ms = (c.patience_s * 1000u64).to_i32()
+    let body: [u8] = c.body
+    let len = match c.file { .Some(f) => f.len, .None => body.len() }
+    let head = std.bytes.Bytes.with_capacity(1024u64 + body.len())
+    head.push_str("${c.method} ${c.address.path} HTTP/1.1\r\nHost: ${c.address.host_header()}\r\n")
+    for (k, v) in c.headers { head.push_str("${k}: ${v}\r\n") }
+    if len > 0u64 || c.method == "POST" || c.method == "PUT" { head.push_str("Content-Length: ${len}\r\n") }
+    head.push_str("Connection: close\r\n\r\n")
+    if c.file is .None { head.push_bytes(body) }
+    let (link, bad) = send_all(move l, head.view_of(), host, ms)
+    if !bad.is_empty() { return (move link, bad) }
+    let .Some(part) = c.file else { return (move link, "") }
+
+    let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(part.path, std.sys.OpenHow.Read)?) } catch { _ => .None }
+    let .Some(fd) = opened else { return (move link, "${part.path} cannot be read") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(PIECE_BYTES * 4u64)
+    let sent: u64 = 0u64
+    while sent < part.len {
+        buf.clear()
+        let want = if part.len - sent < PIECE_BYTES * 4u64 { part.len - sent } else { PIECE_BYTES * 4u64 }
+        let n = try { std.sys.Fs.read_at(fd, part.from + sent, want, mut buf)? } catch { _ => 0u64 }
+        if n == 0u64 { return (move link, "${part.path} cannot be read to its end") }
+        let (next, why) = send_all(move link, buf.view_of(), host, ms)
+        link = move next
+        if !why.is_empty() { return (move link, why) }
+        sent = sent + n
+        if !tell(sent) { return (move link, "stopped") }
+    }
+    (move link, "")
+}
+
+/// Does this answer go on at byte `at`? A server may ignore the wish and send all of the file.
+pub fn goes_on(a: Answer, at: u64) -> bool {
+    if at == 0u64 { return true }
+    let range = a.header("content-range")
+    a.status == 206u64 && (range.is_empty() || range.starts_with("bytes ${at}-"))
+}
+
+/// Make one call. `tell` hears how many bytes of a file have gone out or come in, and answers whether to go on.
+pub fn call(c: Call, roots: tls.TrustStore, tell: |u64| -> bool) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if !is_header_text(c.address.path) || !is_header_text(c.address.host) { return failed("the address holds characters that it must not") }
+    for (_, v) in c.headers { if !is_header_text(v) { return failed("a header holds characters that it must not") } }
+    let host = c.address.host.clone()
+    let ms = (c.patience_s * 1000u64).to_i32()
+    let opened = open_link(c.address, roots)
+    let link = match move opened { .Ok(l) => move l, .Err(why) => return failed(why) }
+    let (after, send_err) = send_call(move link, c, tell)
+    link = move after
+    if send_err == "stopped" { link.close(); return failed(send_err) }
+
+    // Also after a failure to send: a server that refuses a long body says why and stops reading.
+    let raw = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+    let head_len: Option<u64> = .None
+    let err = ""
+    while head_len is .None {
+        let before = raw.len()
+        let (next, why) = take(move link, mut raw, host, ms)
+        link = move next
+        if !why.is_empty() { err = why; break }
+        if raw.len() == before { err = "${host} closed the connection without an answer"; break }
+        head_len = head_end(raw.view_of())
+        skip_notes(mut raw)
+        head_len = head_end(raw.view_of())
+        if raw.len() > MAX_HEAD_BYTES + PIECE_BYTES { err = "${host} gave an unreadable answer"; break }
+    }
+    let end = match head_len { .Some(n) => n, .None => {
+        link.close()
+        return failed(if send_err.is_empty() { err } else { send_err })
+    } }
+    let head = try { std.text.from_utf8_slice(raw.view_of()[0u64..end])? } catch { _ => "" }
+    let parsed = parse_head(head)
+    let .Some((status, headers)) = parsed else {
+        link.close()
+        return failed("${host} gave an unreadable answer")
+    }
+
+    let a = Answer { status: status, headers: move headers, body: "", bytes: 0u64, error: "" }
+    if a.is_ok() && !goes_on(a, c.into_at) {
+        // It begins somewhere else, so not a byte of it belongs into the file.
+        link.close()
+        a.status = 200u64
+        return a
+    }
+    let to_file = !c.into.is_empty() && a.is_ok()
+    let out: Option<std.os.Fd> = if to_file {
+        try { .Some(std.sys.Fs.open(c.into, std.sys.OpenHow.ReadWriteCreate)?) } catch { _ => .None }
+    } else { .None }
+    let chunked = ddd.golden_record.ascii_lower(a.header("transfer-encoding")).contains("chunked")
+    let length: Option<u64> = if chunked { .None } else { try { .Some(std.num.parse_u64(a.header("content-length"))?) } catch { _ => .None } }
+    let no_body = c.method == "HEAD" || status == 204u64 || status == 304u64
+    let chunks = Chunks.new()
+    let text = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+    let got: u64 = 0u64
+    let piece = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+    piece.push_bytes(raw.view_of()[(end + 4u64)..raw.len()])
+    if to_file && out is .None { err = "${c.into} cannot be written" }
+    while !no_body && err.is_empty() {
+        plain.clear()
+        if chunked { chunks.feed(piece.view_of(), mut plain) } else { plain.push_bytes(piece.view_of()) }
+        if chunks.bad { err = "${host} gave an unreadable answer"; break }
+        if length is .Some(all) { if got + plain.len() > all { err = "${host} sent more than it announced"; break } }
+        if out is .Some(fd) {
+            let wrote = try {
+                let at: u64 = 0u64
+                while at < plain.len() { at = at + std.sys.Fs.write_at(fd, c.into_at + got + at, plain.view_of()[at..plain.len()])? }
+                true
+            } catch { _ => false }
+            if !wrote { err = "${c.into} cannot be written. Is the disk full?"; break }
+        } else {
+            if text.len() + plain.len() > MAX_ANSWER_BYTES { err = "${host} sent far too much"; break }
+            text.push_bytes(plain.view_of())
+        }
+        got = got + plain.len()
+        if to_file && !tell(got) { err = "stopped"; break }
+        if chunks.done { break }
+        if length is .Some(all) { if got == all { break } }
+        piece.clear()
+        let (next, why) = take(move link, mut piece, host, ms)
+        link = move next
+        // Some servers just hang up at the end of an answer of unknown length. Only a plain connection lets that pass.
+        if !why.is_empty() { err = why; break }
+        if piece.is_empty() {
+            if chunked || length is .Some(_) { err = "${host} broke off in the middle of its answer" }
+            break
+        }
+    }
+    if move out is .Some(fd) {
+        let safe = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true } catch { _ => false }
+        std.sys.Fs.close_quiet(move fd)
+        if !safe && err.is_empty() { err = "${c.into} cannot be written. Is the disk full?" }
+    }
+    link.close()
+    a.bytes = got
+    a.body = try { text.to_str()? } catch { _ => "" }
+    if !err.is_empty() {
+        a.error = err
+        // The start of an error message is still worth having. Half a file is not a success.
+        if a.is_ok() { a.status = 0u64 }
+    }
+    a
+}

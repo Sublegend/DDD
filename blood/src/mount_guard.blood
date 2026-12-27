@@ -1,0 +1,65 @@
+namespace ddd.mount_guard;
+
+// When a network drive is not mounted, Docker hands DDD the empty folder below it, on the computer's own disk. Backups
+// would fill that disk, and be hidden as soon as the drive is back. So DDD leaves a small file in the backup folder and
+// remembers in its own container that it did. A folder without that file is then not the one it knows.
+
+/// This file says that the backup folder is the right one.
+pub const MARKER: str = ".ddd-mount-ok"
+
+/// Where the container remembers which folder had the marker. It outlives a restart, but not a new container.
+pub const MEMORY: str = "/.ddd-backup-folder"
+
+/// A worker is a new container, and so it does not see a drive that was unmounted after DDD began to use it.
+pub const UNSEEN: str = "The worker does not find what DDD has just written into the backup folder. The drive with the backups was probably unmounted while DDD was running. Mount it again and restart DDD"
+
+/// Why a worker cannot read the file that DDD has just written for it.
+pub fn unread(kind: std.sys.IoKind) -> str {
+    if kind is std.sys.IoKind.NotFound { UNSEEN.clone() } else { "The worker cannot read what DDD has just written into the backup folder${if kind is std.sys.IoKind.Denied || kind is std.sys.IoKind.NotPermitted { ": it has no right to" } else { "" }}" }
+}
+
+fn has_marker(backup_dir: str) -> bool needs { std.sys.Fs } {
+    // An answer that fails is a drive that hangs or is gone.
+    try { std.sys.Fs.exists("${backup_dir}/${MARKER}")? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Is DDD_REQUIRE_MOUNT_MARKER on?
+pub fn is_on(value: str) -> bool { ["1", "true", "yes", "on"].to_vec().contains(ddd.golden_record.ascii_lower(value.trim())) }
+
+/// Must this folder have the marker? Yes if this container saw it there before, or if the user wants to place it.
+pub fn expects_marker(backup_dir: str, memory: str, strict: bool) -> bool needs { std.sys.Fs } {
+    if strict { return true }
+    (try { std.sys.Fs.read_text(memory)? } catch { _ => "" }) == backup_dir
+}
+
+/// Mark a folder that is new to this container, and remember one that has the marker. Returns whether it has one now.
+pub fn claim(backup_dir: str, memory: str, expected: bool) -> bool needs { std.sys.Fs } {
+    if !has_marker(backup_dir) && (expected || !ddd.orchestrator.write_file("${backup_dir}/${MARKER}", "DDD checks that this file is here before it writes a backup. Without it, the drive is taken to be not mounted.\n")) { return false }
+    // A container with a read-only root cannot remember. It still checks as long as it runs.
+    let _ = ddd.orchestrator.write_file(memory, backup_dir)
+    true
+}
+
+/// Is this folder part of the container itself, because nothing was mounted there? What is written into it is gone with
+/// the container. `mountinfo` is that of the own process; outside of a container the answer is always no.
+pub fn is_inside_container(mountinfo: str, dir: str) -> bool {
+    if ddd.docker_api.own_id(mountinfo).is_empty() { return false }
+    let want = ddd.posix.plain_path(dir)
+    for line in mountinfo.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 5u64 || f[4u64] == "/" { continue }
+        if ddd.posix.is_within(want, ddd.posix.plain_path(std.text.replace(f[4u64], r#"\040"#, " "))) { return false }
+    }
+    true
+}
+
+pub fn nothing_mounted(backup_dir: str) -> bool needs { std.sys.Fs } {
+    is_inside_container(try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { _ => "" }, backup_dir)
+}
+
+/// Why nothing may be written into the backup folder now; empty when all is well.
+pub fn problem(self_cfg: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
+    if self_cfg.no_mount { return "No backup folder is mounted: what DDD writes to ${self_cfg.backup_dir} would be gone with this container. Start it with a volume or folder there, such as -v ddd-backups:${self_cfg.backup_dir}" }
+    if !self_cfg.expect_marker || has_marker(self_cfg.backup_dir) { return "" }
+    "The backup folder is not mounted: ${self_cfg.backup_dir} has no file ${MARKER}. If it is on a network drive, mount that and restart DDD. If this is the right folder, create an empty file with that name in it"
+}

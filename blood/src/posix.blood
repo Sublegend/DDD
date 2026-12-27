@@ -1,0 +1,387 @@
+namespace ddd.posix;
+
+shareable extern service PosixPerm {
+    fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "chown"
+    fn lchown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn umask(mask: u32) -> u32 = "umask"
+    fn utimensat(dirfd: i32, path: std.ffi.CStr, mut times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn statvfs(path: std.ffi.CStr, mut buf: [u8]) -> i32 fails { std.os.Errno } = "statvfs"
+}
+
+fn u64_at(b: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..8u64 { v = v | (b[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+/// How much more a program can write to the disk that holds `path`.
+pub fn free_bytes(path: str) -> Option<u64> needs { PosixPerm } {
+    provide { Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch { _ => return .None }
+        // More than the 112 bytes of `struct statvfs` on 64-bit Linux. f_frsize is its second word, f_bavail the fifth.
+        let buf: [u8; 256] = [0u8; 256]
+        let _ = try { PosixPerm.statvfs(cpath, mut buf)? } catch { _ => return .None }
+        .Some(u64_at(buf, 8u64) * u64_at(buf, 32u64))
+    }
+}
+
+/// Why the system did not let a file be written, to be put behind "could not be written". Empty when it is nothing usual.
+pub fn why_not_written(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other { code } => if code == 28i32 || code == 122i32 { ": the disk is full" } else if code == 30i32 { ": the disk is read-only" } else if code == 27i32 { ": the file is too big for this kind of disk" } else { "" },
+        .Denied => ": DDD has no right to",
+        .NotPermitted => ": DDD has no right to",
+        _ => "",
+    }
+}
+
+/// What to say when even a small file could not be written there.
+pub fn folder_problem(dir: str) -> str needs { PosixPerm } {
+    if free_bytes(dir) is .Some(n) { if n < 1048576u64 { return "The disk with the backup folder is full" } }
+    "The backup folder is not writable"
+}
+
+pub struct FileMeta {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+pub fn stat_meta_ids(path: str) -> FileMeta needs { std.os.Libc } {
+    try {
+        let st = std.os.lstat(path)?
+        FileMeta {
+            uid: std.sys.stat_uid(st),
+            gid: std.sys.stat_gid(st),
+            mode: (std.sys.stat_mode(st).to_u32()) & 4095u32,
+        }
+    } catch {
+        _ => FileMeta { uid: 0u32, gid: 0u32, mode: 420u32 }
+    }
+}
+
+/// Restore owner, mode and modification time. Never follows `path` itself when it is a symlink.
+pub fn apply_metadata(path: str, uid: u32, gid: u32, mode: u32, mtime: u64, is_symlink: bool) -> bool needs { PosixPerm } {
+    provide { Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch { _ => return false }
+        let ok = try { let _ = PosixPerm.lchown(cpath, uid, gid)?; true } catch { _ => false }
+        // After chown, which clears the setuid and setgid bits.
+        if !is_symlink {
+            let moded = try { let _ = PosixPerm.chmod(cpath, mode & 4095u32)?; true } catch { _ => false }
+            ok = ok && moded
+        }
+        let secs = if mtime > 253402300799u64 { 0i64 } else { mtime.to_i64() }
+        let times = std.os.FileTimes {
+            access: std.os.Timespec { sec: 0i64, nsec: std.os.UTIME_OMIT },
+            modified: std.os.Timespec { sec: secs, nsec: 0i64 },
+        }
+        // AT_FDCWD, AT_SYMLINK_NOFOLLOW
+        let _ = try { PosixPerm.utimensat(-100i32, cpath, mut times, 256i32)? } catch { _ => 0i32 }
+        ok
+    }
+}
+
+pub fn set_mtime(path: str, mtime: u64) needs { PosixPerm } {
+    provide { Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch { _ => return }
+        let times = std.os.FileTimes {
+            access: std.os.Timespec { sec: 0i64, nsec: std.os.UTIME_OMIT },
+            modified: std.os.Timespec { sec: mtime.to_i64(), nsec: 0i64 },
+        }
+        let _ = try { PosixPerm.utimensat(-100i32, cpath, mut times, 0i32)? } catch { _ => 0i32 }
+    }
+}
+
+pub fn hex_encode_32(digest: [u8; 32]) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let v = digest[i].to_u64()
+        b.push_byte(hex.byte(v >> 4u64))
+        b.push_byte(hex.byte(v & 15u64))
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn hex_encode_bytes(data: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let v = data[i].to_u64()
+        b.push_byte(hex.byte(v >> 4u64))
+        b.push_byte(hex.byte(v & 15u64))
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn read_peak_rss_kb() -> u64 needs { std.sys.Fs } {
+    let status = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return 0u64 }
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") {
+            let rest: view str = line[6..line.len()]
+            let trimmed = rest.trim()
+            let parts = trimmed.split(" ")
+            if !parts.is_empty() {
+                return try { std.num.parse_u64(parts[0].trim())? } catch { _ => 0u64 }
+            }
+        }
+    }
+    0u64
+}
+
+pub fn read_current_rss_kb() -> u64 needs { std.sys.Fs } {
+    let status = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return 0u64 }
+    for line in status.lines() {
+        if line.starts_with("VmRSS:") {
+            let rest: view str = line[6..line.len()]
+            let trimmed = rest.trim()
+            let parts = trimmed.split(" ")
+            if !parts.is_empty() {
+                return try { std.num.parse_u64(parts[0].trim())? } catch { _ => 0u64 }
+            }
+        }
+    }
+    0u64
+}
+
+pub fn now_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 { 0u64 } else { (ts.ns / 1000000000i64).to_u64() }
+}
+
+pub fn now_iso_utc() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    std.time.format_rfc3339(ts)
+}
+
+pub fn format_epoch_iso(epoch_s: u64) -> str {
+    let ts = std.time.Timestamp { ns: epoch_s.to_i64() * 1000000000i64 }
+    std.time.format_rfc3339(ts)
+}
+
+pub fn is_safe_rel_path(p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    if p.starts_with("/") || p.starts_with("\\") {
+        return false
+    }
+    let sb: [u8] = p
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if sb[i] == 0u8 { return false }
+        i = i + 1u64
+    }
+    let parts = p.split("/")
+    for seg in parts {
+        if seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// What DDD_UMASK says, in octal. Without it only the owner can read what DDD writes.
+pub fn parse_umask(raw: str) -> u32 {
+    let sb: [u8] = raw.trim()
+    if sb.is_empty() || sb.len() > 4u64 { return 63u32 }
+    let v: u32 = 0u32
+    for i in 0u64..sb.len() {
+        if sb[i] < 48u8 || sb[i] > 55u8 { return 63u32 }
+        v = v * 8u32 + (sb[i] - 48u8).to_u32()
+    }
+    v & 511u32
+}
+
+/// The first `max` bytes of a text, never cutting a character in half.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let v: view str = s[0..std.text.floor_char_boundary(s, max)]
+    v.to_owned()
+}
+
+/// How the name of a backup ends: a container's archive or the tar of a stack, each of them encrypted or not. Empty for
+/// anything else.
+pub fn archive_ending(name: str) -> str {
+    for end in [".tar.gz.age", ".tar.gz", ".age.tar", ".tar"] { if name.ends_with(end) { return end.clone() } }
+    ""
+}
+
+pub fn is_sealed_name(name: str) -> bool { archive_ending(name).contains(".age") }
+
+/// Is this the plain name of an archive in the backup folder? Such names also go into HTTP headers, so quotes and
+/// control characters are out.
+pub fn is_archive_name(name: str) -> bool {
+    if name.starts_with(".") || name.contains("/") || archive_ending(name).is_empty() { return false }
+    let sb: [u8] = name
+    for i in 0u64..sb.len() {
+        if sb[i] < 32u8 || sb[i] == 127u8 || sb[i] == 34u8 || sb[i] == 92u8 { return false }
+    }
+    true
+}
+
+/// Give up on a connection whose other end stops taking data for this long. Without it one client that never reads
+/// would hold a request worker forever.
+pub fn set_send_patience(raw_fd: i32, ms: i32) needs { std.os.Libc } {
+    // IPPROTO_TCP, TCP_USER_TIMEOUT
+    let _ = try { std.os.Libc.setsockopt(raw_fd, 6i32, 18i32, std.os.SockOpt { value: ms }, 4u32)? } catch { _ => 0i32 }
+}
+
+/// Strictly validate raw tar entry names against Zip-Slip (leading `/`, `..`, NUL).
+/// Allows optional leading `./` produced by standard tar tools. A backslash is an ordinary character on Linux.
+pub fn is_safe_tar_entry_path(raw: str) -> bool {
+    if raw.is_empty() || raw.starts_with("/") || raw.contains("\0") {
+        return false
+    }
+    for seg in raw.split("/") {
+        if seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// "/a/./b//" as "/a/b". A path with ".." comes back empty.
+pub fn plain_path(raw: str) -> str {
+    let parts = Vec.new<str>()
+    for seg in std.text.replace(raw.trim(), "\\", "/").split("/") {
+        if seg == ".." { return "" }
+        if !seg.is_empty() && seg != "." { parts.push(seg.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// Is `path` the folder `dir` or something in it?
+pub fn is_within(path: str, dir: str) -> bool {
+    path == dir || dir == "/" || path.starts_with("${dir}/")
+}
+
+/// Why a host path belongs to the computer and not to the application, empty when it does not. A backup leaves such a
+/// path out, and a restore uses the one that is there.
+pub fn machine_path_reason(raw_path: str, docker_root: str) -> str {
+    let p = plain_path(raw_path)
+    if p == "/" { return "it is the whole computer" }
+    if is_within(p, "/run/desktop/mnt/host") || is_within(p, "/run/media") { return "" }
+    for d in ["/proc", "/sys", "/dev", "/run", "/var/run", "/boot", "/lib/modules", "/usr/lib/modules"] {
+        if is_within(p, d) { return "it belongs to the running system" }
+    }
+    if is_within(p, if docker_root.is_empty() { "/var/lib/docker" } else { docker_root }) { return "it is Docker's own data" }
+    ""
+}
+
+/// Files that describe one computer. A restore never puts another computer's version in their place.
+pub fn is_machine_file(raw_path: str) -> bool {
+    let p = plain_path(raw_path)
+    for f in ["/etc/localtime", "/etc/timezone", "/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/etc/machine-id", "/etc/passwd",
+              "/etc/group", "/etc/shadow", "/etc/os-release"] { if p == f { return true } }
+    is_within(p, "/usr/share/zoneinfo") || is_within(p, "/etc/ssl/certs")
+}
+
+/// Block restoring bind mounts into critical host system paths.
+pub fn is_sensitive_host_path(raw_path: str) -> bool {
+    let p = raw_path.trim()
+    if p.is_empty() {
+        return true
+    }
+    // Drop empty and "." parts, so "/./etc//" reads as "/etc"
+    let parts = Vec.new<str>()
+    for seg in std.text.replace(p, "\\", "/").split("/") {
+        if seg == ".." || seg.contains("\0") || seg == ".ssh" || seg == "docker.sock" { return true }
+        if !seg.is_empty() && seg != "." { parts.push(seg.clone()) }
+    }
+    if parts.is_empty() { return true }
+    let norm = "/${std.text.join(parts, "/")}"
+    for whole in ["/etc", "/proc", "/sys", "/boot", "/dev", "/bin", "/sbin", "/usr", "/lib", "/lib64", "/var/lib/docker",
+                  "/var/lib/containerd", "/var/spool/cron"] {
+        if norm == whole || norm.starts_with("${whole}/") { return true }
+    }
+    // /run holds the sockets of Docker and the system. Docker Desktop shows the drives of Windows below it.
+    for run in ["/run", "/var/run"] {
+        if norm == run { return true }
+        if norm.starts_with("${run}/") && !norm.starts_with("${run}/desktop/mnt/host/") && !norm.starts_with("${run}/media/") { return true }
+    }
+    // An application may live below the home of root. What root's programs read by themselves is hidden or in `bin`.
+    for home in ["/root", "/var/roothome"] { if norm == home || norm.starts_with("${home}/.") || is_within(norm, "${home}/bin") { return true } }
+    // Read at the next login of whoever owns the folder
+    for p in parts { for f in [".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv"] { if p == f { return true } } }
+    for d in ["/.config/systemd/", "/.config/autostart/"] { if "${norm}/".contains(d) { return true } }
+    norm == "/home" || norm == "/var" || norm == "/var/lib"
+}
+
+pub fn peer_ip_of_fd(raw_fd: i32) -> str needs { std.os.Libc } {
+    let addr = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+    let slen = std.os.SockLen { len: 128u32 }
+    let ok = try {
+        let _ = std.os.Libc.getpeername(raw_fd, mut addr, mut slen)?
+        let sa = std.os.sockaddr_decode(addr, slen.len)?
+        std.sys.SocketAddr.ip(sa).text()
+    } catch {
+        _ => "unknown"
+    }
+    ok
+}
+
+/// Open a folder, but not through a link in its last part. -1 when it is missing, a link, or no folder.
+pub fn open_dir(path: str) -> i32 needs { std.sys.Fs } {
+    let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { std.sys.IoError { .. } => return -1i32 }
+    let fd = std.os.from_raw(raw)
+    let is_dir = try { std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.Dir } catch { _ => false }
+    let _ = std.os.into_raw(move fd)
+    if is_dir { return raw }
+    close_dir(raw)
+    -1i32
+}
+
+pub fn close_dir(raw: i32) needs { std.sys.Fs } {
+    if raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// The path of an open folder. It stays the same folder, whatever happens to its name.
+pub fn via(raw: i32) -> str { "/proc/self/fd/${raw}" }
+
+/// Open the folder `rel` below `top` one step at a time, so that no link on the way is followed. A container that is
+/// running can put one there at any moment. `make`: create what is missing. -1 when there is no such folder.
+pub fn walk_in(top: str, rel: str, make: bool) -> i32 needs { std.sys.Fs } {
+    let at = open_dir("${top}/.")
+    for seg in rel.split("/") {
+        if at < 0i32 { return at }
+        if seg.is_empty() || seg == "." { continue }
+        let next = if seg == ".." { -1i32 } else { open_dir("${via(at)}/${seg}") }
+        if next < 0i32 && make && seg != ".." {
+            // Fails when something else is in the way
+            let _ = try { std.sys.Fs.make_dir_all("${via(at)}/${seg}")? } catch { _ => () }
+            next = open_dir("${via(at)}/${seg}")
+        }
+        close_dir(at)
+        at = next
+    }
+    at
+}
+
+pub fn parent_dir(path: str) -> str {
+    let sb: [u8] = path
+    let last: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if sb[i] == 47u8 {
+            last = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match last {
+        .Some(idx) => {
+            if idx == 0u64 {
+                "/"
+            } else {
+                let v: view str = path[0..idx]
+                v.to_owned()
+            }
+        }
+        .None => "",
+    }
+}

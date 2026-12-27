@@ -1,0 +1,263 @@
+namespace ddd.moving;
+
+// An app that comes back in another folder than the one it had: its folders keep their places beside each other, the
+// compose files come along, and lines in them that still name the old place are pointed out.
+
+/// The folder of the app, before and now, as this host writes them. The same twice when it stays.
+pub struct Move {
+    from: str,
+    to: str,
+}
+
+fn host_form(path: str) -> str {
+    if path.trim().is_empty() { return "" }
+    ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(path.trim()))
+}
+
+fn is_deep(path: str) -> bool {
+    // A folder that many apps share, or a whole drive, is nobody's own.
+    if ddd.posix.is_sensitive_host_path(path) { return false }
+    path.split("/").len() > (if path.starts_with("/run/desktop/mnt/host/") { 6u64 } else { 2u64 })
+}
+
+/// The folder an app was in: the one of its compose files. Portainer names one that is only in its own container.
+pub fn home_of(gr: view std.json.Value) -> str {
+    let (dir, _) = ddd.folders.project_of(gr)
+    let home = host_form(dir)
+    if is_deep(home) && !ddd.posix.is_within(home, "/data/compose") { home } else { "" }
+}
+
+/// The folder that all of these are in, empty when there is none of their own.
+pub fn common_home(folders: Vec<str>) -> str {
+    let common = Vec.new<str>()
+    for i in 0u64..folders.len() {
+        let parts = ddd.golden_record.split_posix_parent_and_name(folders[i]).0.split("/")
+        if i == 0u64 { for p in parts { common.push(p.clone()) }; continue }
+        let same: u64 = 0u64
+        while same < common.len() && same < parts.len() && common[same] == parts[same] { same = same + 1u64 }
+        common.truncate(same)
+    }
+    let home = std.text.join(common, "/")
+    if is_deep(home) { home } else { "" }
+}
+
+/// The folders of a container that belong to its app, and not to the computer.
+pub fn own_folders(gr: view std.json.Value) -> Vec<str> {
+    let own = Vec.new<str>()
+    for m in ddd.golden_record.read_mounts(gr) {
+        let at = host_form(m.source)
+        if m.mount_type != "volume" && !ddd.orchestrator.is_docker_socket(m) && !ddd.posix.is_machine_file(at) && ddd.posix.machine_path_reason(at, "").is_empty() { own.push(at) }
+    }
+    own
+}
+
+/// The folder that all of them are in, for a container that no compose file made.
+pub fn home_of_folders(gr: view std.json.Value) -> str { common_home(own_folders(gr)) }
+
+/// Where an app can live on this computer when it cannot go back to `home`. `has_drive`: its drive is here.
+pub fn suggest(self_cfg: ddd.docker_api.SelfMountConfig, home: str, has_drive: bool) -> str {
+    if home.is_empty() || (has_drive && !ddd.folders.forgets(self_cfg, home)) { return home.clone() }
+    let (_, name) = ddd.golden_record.split_posix_parent_and_name(home)
+    if !self_cfg.windows { return "/srv/${name}" }
+    let drives = "/run/desktop/mnt/host/"
+    if !home.starts_with(drives) { return "${drives}c/Docker/${name}" }
+    // Not a drive, but a Linux on Windows (WSL)
+    if home.split("/")[5u64].len() != 1u64 { return "${drives}c/Docker/${name}" }
+    // The same folder, on the drive that every Windows has
+    let rest: view str = home[(drives.len() + 1u64)..home.len()]
+    "${drives}c${rest}"
+}
+
+/// Which move a restore asks for. The second is an error text.
+pub fn wanted(self_cfg: ddd.docker_api.SelfMountConfig, gr: view std.json.Value, app_folder: str, app_from: str, in_place: bool) -> (Move, str) {
+    let from = if app_from.trim().is_empty() { home_of(gr) } else { host_form(app_from) }
+    let stay = Move { from: from.clone(), to: from.clone() }
+    if app_folder.trim().is_empty() { return (stay, "") }
+    if !in_place { return (stay, "app_folder is only for a restore in place (mode \"direct\"). For a copy, name folders with bind_path_overrides") }
+    if !app_from.trim().is_empty() && !is_deep(from) { return (stay, "'${app_from}' cannot be the folder of one app") }
+    let to = host_form(app_folder)
+    if !ddd.golden_record.convert_windows_path_to_docker_desktop(app_folder.trim()).starts_with("/") || to.is_empty() || to.contains(":") || to.contains(",") {
+        return (stay, "'${app_folder}' is not the full path of a folder")
+    }
+    let why = ddd.folders.chosen_forgets(self_cfg, app_folder)
+    if !why.is_empty() { return (stay, why) }
+    if ddd.folders.no_go(self_cfg, to, true) { return (stay, "Security error: refusing to write into '${app_folder}'") }
+    (Move { from: from, to: to }, "")
+}
+
+/// This path after the move.
+pub fn moved(m: Move, path: str) -> str {
+    if m.from.is_empty() || m.from == m.to || !ddd.posix.is_within(path, m.from) { return path.clone() }
+    let rest: view str = path[m.from.len()..path.len()]
+    "${m.to}${rest}"
+}
+
+/// Database servers that check the owner and the rights of their files. A folder of Windows has other ones.
+fn is_strict(engine: str) -> bool { engine == "postgres" || engine == "mysql" || engine == "mariadb" || engine == "mongodb" }
+
+/// The mount with the data of a database that ran on Linux and moves to a folder of Windows. Empty when there is none.
+fn strict_mount(self_cfg: ddd.docker_api.SelfMountConfig, gr: view std.json.Value) -> str {
+    if !self_cfg.windows { return "" }
+    let engine = match gr.get_view("database") { .Some(d) => ddd.orchestrator.get_jstr(d, "type"), .None => "" }
+    if !is_strict(engine) { return "" }
+    let env = match gr.get_view("config") { .Some(cfg) => ddd.golden_record.read_str_array(cfg, "env"), .None => [] }
+    let mounts = ddd.golden_record.read_mounts(gr)
+    let .Some((i, _)) = ddd.databases.data_place(engine, env, mounts) else { return "" }
+    if mounts[i].mount_type == "volume" || !ddd.folders.forgets(self_cfg, host_form(mounts[i].source)) { return "" }
+    mounts[i].source.clone()
+}
+
+/// Is this folder one that a database could not use after the move?
+pub fn needs_volume(self_cfg: ddd.docker_api.SelfMountConfig, gr: view std.json.Value, source: str) -> bool { !source.is_empty() && strict_mount(self_cfg, gr) == source }
+
+/// The places of the folders, with those that the move decides. What somebody chose for one folder counts more. The
+/// second is what the user should know.
+pub fn places(self_cfg: ddd.docker_api.SelfMountConfig, gr: view std.json.Value, m: Move, chosen: Vec<ddd.golden_record.BindPathOverride>) -> (Vec<ddd.golden_record.BindPathOverride>, Vec<str>) {
+    let out = chosen.clone()
+    let notes = Vec.new<str>()
+    if m.from.is_empty() || m.from == m.to { return (out, notes) }
+    let strict = strict_mount(self_cfg, gr)
+    for b in ddd.golden_record.read_mounts(gr) {
+        if b.mount_type == "volume" || ddd.orchestrator.is_docker_socket(b) || !ddd.golden_record.find_bind_override(out, b.destination, b.source).is_empty() { continue }
+        let now = host_form(b.source)
+        if !ddd.posix.is_within(now, m.from) || ddd.posix.is_machine_file(now) { continue }
+        let to = moved(m, now)
+        if b.source == strict {
+            to = ddd.golden_record.VOLUME_TARGET.clone()
+            notes.push("${b.destination} is in a Docker volume now. A database from Linux often does not start with its files in a folder of Windows")
+        }
+        out.push(ddd.golden_record.BindPathOverride { container_path: b.destination.clone(), source_path: b.source.clone(), target_host_path: to })
+    }
+    (out, notes)
+}
+
+/// The record of a container whose app has moved: the labels of Compose name the new folder, so that Compose and the next
+/// backup find the files.
+pub fn relabel(gr: view std.json.Value, m: Move) -> str {
+    if m.from.is_empty() || m.from == m.to { return gr.encode() }
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    let put = false
+    b.push_str("{")
+    match gr {
+        std.json.Value.Object { keys, values } => for i in 0u64..keys.len() {
+            if put { b.push_str(",") }
+            put = true
+            ddd.orchestrator.push_jstr(mut b, keys[i])
+            b.push_str(":")
+            if keys[i] == "config" { b.push_str(relabel_config(values[i], m)) } else { b.push_str(values[i].encode()) }
+        },
+        _ => return gr.encode(),
+    }
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => gr.encode() }
+}
+
+fn relabel_config(cfg: view std.json.Value, m: Move) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{")
+    match cfg {
+        std.json.Value.Object { keys, values } => for i in 0u64..keys.len() {
+            if i > 0u64 { b.push_str(",") }
+            ddd.orchestrator.push_jstr(mut b, keys[i])
+            b.push_str(":")
+            if keys[i] != "labels" { b.push_str(values[i].encode()); continue }
+            b.push_str("{")
+            match values[i] {
+                std.json.Value.Object { keys: names, values: texts } => for k in 0u64..names.len() {
+                    if k > 0u64 { b.push_str(",") }
+                    ddd.orchestrator.push_jstr(mut b, names[k])
+                    b.push_str(":")
+                    if !names[k].starts_with("com.docker.compose.project.") { b.push_str(texts[k].encode()); continue }
+                    let parts = Vec.new<str>()
+                    for p in (texts[k].as_str() ?? "").split(",") {
+                        let now = host_form(p)
+                        let to = moved(m, now)
+                        parts.push(if to == now { p.clone() } else { ddd.folders.shown(to) })
+                    }
+                    ddd.orchestrator.push_jstr(mut b, std.text.join(parts, ","))
+                },
+                _ => (),
+            }
+            b.push_str("}")
+        },
+        _ => return cfg.encode(),
+    }
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => cfg.encode() }
+}
+
+/// Where a folder of the backup ended up.
+pub struct Settled {
+    source: str,      // as the backup names it
+    destination: str,
+    host: str,        // empty: in the volume
+    volume: str,
+}
+
+/// A line as it is compared: one kind of slash, and small letters where the host does not tell them apart.
+fn flat(text: str, windows: bool) -> str {
+    let s = std.text.replace(std.text.replace(text, "\\\\", "/"), "\\", "/")
+    if windows { ddd.golden_record.ascii_lower(s) } else { s }
+}
+
+/// Does the line name this path or something in it? "/srv/app" is not in "/srv/apple".
+fn names_path(line: str, path: str) -> bool {
+    let at = line.split(path)
+    for i in 1u64..at.len() {
+        let next: [u8] = at[i]
+        let before: [u8] = at[i - 1u64]
+        // "./srv/app" is another folder
+        if !before.is_empty() && (before[before.len() - 1u64] == 46u8 || before[before.len() - 1u64] == 47u8) { continue }
+        if next.is_empty() { return true }
+        let c = next[0u64]
+        let goes_on = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8 || c == 46u8
+        if !goes_on { return true }
+    }
+    false
+}
+
+fn is_comment(line: str) -> bool { line.trim().starts_with("#") }
+
+/// Lines of a compose file that do not fit where the folders of a service are now. Whoever runs `docker compose up` with them
+/// gets empty folders.
+pub fn stale_lines(name: str, text: str, m: Move, settled: Vec<Settled>, windows: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let told = Vec.new<u64>()
+    let lines = text.split("\n")
+    for s in settled {
+        let was = host_form(s.source)
+        let hit: Option<u64> = .None
+        let by_path = false
+        for i in 0u64..lines.len() {
+            if is_comment(lines[i]) { continue }
+            let line = flat(lines[i], windows)
+            if names_path(line, flat(ddd.folders.shown(was), windows)) || names_path(line, flat(was, windows)) {
+                if names_path(line, flat(s.destination, windows)) || hit is .None { hit = .Some(i); by_path = true }
+            } else if hit is .None && names_path(line, ":${flat(s.destination, windows)}") { hit = .Some(i) }
+        }
+        let right = if by_path { was.clone() } else { moved(m, was) }
+        if s.host == right { continue }
+        let .Some(at) = hit else { continue }
+        if told.contains(at) { continue }
+        told.push(at)
+        let now = if s.host.is_empty() { "in the Docker volume '${s.volume}'" } else { "in ${ddd.folders.shown(s.host)}" }
+        out.push("${name}, line ${at + 1u64}: the files of ${s.destination} are ${now} now. Change this line before you run docker compose up")
+    }
+    out
+}
+
+/// Other lines that name the old folder of an app that has moved. A folder that stayed there is no reason to say so.
+pub fn old_names(name: str, text: str, m: Move, settled: Vec<Settled>, windows: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = text.split("\n")
+    if m.from.is_empty() || m.from == m.to { return out }
+    for i in 0u64..lines.len() {
+        if is_comment(lines[i]) { continue }
+        let line = flat(lines[i], windows)
+        if !names_path(line, flat(ddd.folders.shown(m.from), windows)) && !names_path(line, flat(m.from, windows)) { continue }
+        let known = false
+        for s in settled { if names_path(line, flat(ddd.folders.shown(host_form(s.source)), windows)) || names_path(line, flat(host_form(s.source), windows)) { known = true } }
+        if !known { out.push("${name}, line ${i + 1u64} still names the old folder ${ddd.folders.shown(m.from)}. It is ${ddd.folders.shown(m.to)} now") }
+    }
+    out
+}

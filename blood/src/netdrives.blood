@@ -1,0 +1,233 @@
+namespace ddd.netdrives;
+
+// Volumes that are a folder of another computer, such as a NAS. A restore in place connects them again to the same
+// address and never writes to them: what is on the NAS is newer than any backup.
+
+/// What somebody chose for one of these volumes.
+@derive(std.Json)
+pub struct Choice {
+    name: str,
+    use_as: str = "connect", // "connect" | "volume": an ordinary Docker volume, with what the backup has of it
+    address: str = "",       // another one than before
+    user: str = "",
+    password: str = "",
+}
+
+fn opt(m: ddd.golden_record.MountInfo, name: str) -> str {
+    for o in m.driver_opts { if o.starts_with("${name}=") { let v: view str = o[(name.len() + 1u64)..o.len()]; return v.to_owned() } }
+    ""
+}
+
+fn kind(m: ddd.golden_record.MountInfo) -> str { ddd.golden_record.ascii_lower(opt(m, "type")) }
+fn is_windows_share(m: ddd.golden_record.MountInfo) -> bool { kind(m) == "cifs" || kind(m) == "smb3" }
+
+/// Is this volume a folder of another computer that Docker can connect by itself?
+pub fn is_one(m: ddd.golden_record.MountInfo) -> bool {
+    m.mount_type == "volume" && (m.driver == "local" || m.driver.is_empty()) && (is_windows_share(m) || kind(m) == "nfs" || kind(m) == "nfs4")
+}
+
+/// The options come from an archive. With others than these, Docker would show a folder of this computer instead.
+/// Returns an error text.
+pub fn error_in(m: ddd.golden_record.MountInfo) -> str {
+    let bad = "Security error: the volume '${m.source}' does not lead to a folder on a network drive"
+    let at = std.text.replace(opt(m, "device"), "\\", "/")
+    let fine = if is_windows_share(m) { at.starts_with("//") && at.len() > 2u64 } else { at.contains(":/") && !at.starts_with("/") }
+    if !fine || at.contains("..") || at.contains("\n") { return bad }
+    for o in m.driver_opts { if !o.starts_with("type=") && !o.starts_with("o=") && !o.starts_with("device=") { return bad } }
+    for o in opt(m, "o").split(",") {
+        for f in ["bind", "rbind", "remount", "move", "shared", "rshared", "slave", "rslave"] { if ddd.golden_record.ascii_lower(o.trim()) == f { return bad } }
+    }
+    ""
+}
+
+pub fn needs_login(m: ddd.golden_record.MountInfo) -> bool {
+    for o in m.driver_opts { if o.contains("<your own>") { return true } }
+    false
+}
+
+/// The choice for this volume; none for one that is no network drive.
+pub fn choice_for(all: Vec<Choice>, m: ddd.golden_record.MountInfo) -> Option<Choice> {
+    if !is_one(m) { return .None }
+    for c in all { if c.name == m.source { return .Some(c.clone()) } }
+    .Some(Choice { name: m.source.clone() })
+}
+
+/// Is this volume connected again, so that nothing is written to it?
+pub fn connects(all: Vec<Choice>, m: ddd.golden_record.MountInfo, in_place: bool) -> bool {
+    if !in_place { return false }
+    match choice_for(all, m) { .Some(c) => c.use_as != "volume", .None => false }
+}
+
+/// The options of a mount, one by one. Two commas are one inside a password.
+fn options(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in std.text.replace(text, ",,", "\u{1}").split(",") { out.push(std.text.replace(p, "\u{1}", ",,")) }
+    out
+}
+
+/// The volume with what somebody changed.
+pub fn with_choice(m: ddd.golden_record.MountInfo, c: Choice) -> ddd.golden_record.MountInfo {
+    let out = m.clone()
+    let opts = Vec.new<str>()
+    let address = c.address.trim()
+    if is_windows_share(m) { address = std.text.replace(address, "\\", "/") }
+    let login = !c.user.is_empty() || !c.password.is_empty()
+    for o in m.driver_opts {
+        if o.starts_with("device=") && !address.is_empty() { opts.push("device=${address}"); continue }
+        if o.starts_with("o=") && (login || (!address.is_empty() && !is_windows_share(m))) {
+            let kept = Vec.new<str>()
+            for p in options(opt(m, "o")) {
+                let low = ddd.golden_record.ascii_lower(p.trim())
+                if login && (low.starts_with("user=") || low.starts_with("username=") || low.starts_with("pass=") || low.starts_with("password=") || low == "guest") { continue }
+                // NFS has the computer in both places.
+                if low.starts_with("addr=") && !address.is_empty() && !address.starts_with(":") { kept.push("addr=${address.split(":/")[0u64]}"); continue }
+                kept.push(p.clone())
+            }
+            if login {
+                if !c.user.is_empty() { kept.push("username=${c.user}") }
+                kept.push("password=${c.password}")
+            }
+            opts.push("o=${std.text.join(kept, ",")}")
+            continue
+        }
+        opts.push(o.clone())
+    }
+    if login && opt(m, "o").is_empty() { opts.push("o=username=${c.user},password=${c.password}") }
+    out.driver_opts = opts
+    if !address.is_empty() { out.device = address }
+    out
+}
+
+/// Something is wrong with the choices themselves.
+pub fn bad_choice(all: Vec<Choice>) -> str {
+    for c in all {
+        if c.use_as != "connect" && c.use_as != "volume" { return "Invalid use_as '${c.use_as}' for the network drive '${c.name}': use connect or volume" }
+        for t in [c.user.clone(), c.password.clone(), c.address.clone()] { if t.contains(",") || t.contains("\n") { return "Docker cannot connect '${c.name}' with a comma in its address or login" } }
+    }
+    ""
+}
+
+/// Docker repeats the options in its messages.
+pub fn without_password(text: str, m: ddd.golden_record.MountInfo) -> str {
+    let out = text.clone()
+    for p in options(opt(m, "o")) {
+        let at = p.split("=")
+        if at.len() < 2u64 { continue }
+        let key = ddd.golden_record.ascii_lower(at[0u64].trim())
+        let v: view str = p[(at[0u64].len() + 1u64)..p.len()]
+        let secret = if key.starts_with("pass") { v.to_owned() } else { "" }
+        // "user=me%password", in the way of Samba
+        if key.starts_with("user") { secret = try { v.split_once("%")?.after } catch { _ => "" } }
+        if secret.is_empty() { continue }
+        for s in [secret.clone(), std.text.replace(secret, ",,", ",")] { out = std.text.replace(out, s, "***") }
+    }
+    out
+}
+
+/// Every volume that leads to a network drive is made here, so none gets past `error_in`.
+pub fn create(sock_path: str, name: str, m: ddd.golden_record.MountInfo, labels_json: str) -> str needs { std.sys.Net } {
+    let bad = error_in(m)
+    if !bad.is_empty() { return bad }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"Name\":")
+    ddd.orchestrator.push_jstr(mut b, name)
+    b.push_str(",\"Driver\":\"local\",\"DriverOpts\":{")
+    let first = true
+    for key in ["type", "device", "o"] {
+        let v = opt(m, key)
+        if v.is_empty() { continue }
+        if !first { b.push_str(",") }
+        first = false
+        ddd.orchestrator.push_jstr(mut b, key)
+        b.push_str(":")
+        ddd.orchestrator.push_jstr(mut b, v)
+    }
+    b.push_str("},\"Labels\":")
+    b.push_str(if labels_json.is_empty() { "{\"ddd.managed\":\"true\"}" } else { labels_json.clone() })
+    b.push_str("}")
+    without_password(ddd.docker_api.post_checked(sock_path, "/volumes/create", try { b.to_str()? } catch { _ => "{}" }), m)
+}
+
+/// The volume of this name on this computer, as a mount. None when there is none.
+pub fn here(sock_path: str, name: str) -> Option<ddd.golden_record.MountInfo> needs { std.sys.Net } {
+    let v = try { ddd.docker_api.get_json(sock_path, "/volumes/${ddd.docker_api.url_encode_segment(name)}")? } catch { _ => return .None }
+    if ddd.orchestrator.get_jstr(v, "Name") != name { return .None }
+    let opts = Vec.new<str>()
+    if v.get_view("Options") is .Some(o) {
+        match o { std.json.Value.Object { keys, values } => for i in 0u64..keys.len() { opts.push("${keys[i]}=${values[i].as_str() ?? ""}") }, _ => () }
+    }
+    .Some(ddd.golden_record.MountInfo { mount_type: "volume", source: name.clone(), destination: "", driver: ddd.orchestrator.get_jstr(v, "Driver"), driver_opts: opts })
+}
+
+/// Can this computer get at the drive? Docker says so only when a container starts with it, so one does, which looks at
+/// nothing. Returns why not.
+fn try_out(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, m: ddd.golden_record.MountInfo) -> str needs { std.sys.Net, std.sys.Fs } {
+    let name = "${ddd.docker_api.TRY_VOLUME_PREFIX}${std.perf.now_ns()}"
+    let err = create(sock_path, name, m, "{\"ddd.worker\":\"true\",\"${ddd.docker_api.OWNER_LABEL}\":${std.json.encode(self_cfg.self_container_id)}}")
+    if !err.is_empty() { return err }
+    let job = "${ddd.state.ensure_meta_dir(self_cfg.backup_dir)}/probe_${std.perf.now_ns()}.json"
+    let _ = ddd.orchestrator.write_file(job, "[]")
+    let body = std.bytes.Bytes.with_capacity(1024u64)
+    ddd.orchestrator.push_worker_container(mut body, self_cfg, "probe", job, "network drive", [ddd.orchestrator.build_backup_mount_entry(self_cfg), "${name}:/drive:ro"].to_vec(), [], "", "fast", "")
+    let (id, why) = ddd.docker_api.create_container_checked(sock_path, "ddd-worker-${name}", try { body.to_str()? } catch { _ => "{}" })
+    if !id.is_empty() {
+        let (started, text) = ddd.docker_api.start_container_checked(sock_path, id)
+        if started { let _ = try { ddd.docker_api.wait_container(sock_path, id)? } catch { _ => -1i64 } } else { why = text }
+        ddd.docker_api.remove_helper(sock_path, id)
+    }
+    ddd.docker_api.remove_volume(sock_path, name)
+    let _ = try { std.sys.Fs.remove(job)? } catch { std.sys.IoError { .. } => () }
+    without_password(why, m)
+}
+
+/// Docker's message without the paths and options in front of the reason.
+pub fn reason(text: str) -> str {
+    let parts = text.split(": ")
+    if text.contains("failed to mount") { parts[parts.len() - 1u64].trim() } else { ddd.posix.clip(text, 300u64) }
+}
+
+/// Check every drive that a restore in place connects, before it changes anything. `known` are those already tried.
+/// Returns an error text.
+pub fn check(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mounts: Vec<ddd.golden_record.MountInfo>, all: Vec<Choice>, mut known: Vec<str>) -> str needs { std.sys.Net, std.sys.Fs } {
+    for raw in mounts {
+        if !connects(all, raw, true) || known.contains(raw.source) { continue }
+        known.push(raw.source.clone())
+        let c = choice_for(all, raw) ?? Choice { name: raw.source.clone() }
+        let m = with_choice(raw, c)
+        let at = ddd.golden_record.device_shown(opt(m, "device"))
+        if here(sock_path, raw.source) is .Some(v) {
+            if !is_one(v) { return "The volume '${raw.source}' is already here and is not the network drive ${at}. Remove it first, or choose an ordinary Docker volume for it (network_drives, use_as \"volume\")" }
+            if !c.address.trim().is_empty() && opt(v, "device") != opt(m, "device") { return "The volume '${raw.source}' is already here and leads to ${ddd.golden_record.device_shown(opt(v, "device"))}. Remove it first to give it another address" }
+            continue
+        }
+        let bad = error_in(m)
+        if !bad.is_empty() { return bad }
+        if needs_login(m) { return "The backup holds no login for the network drive ${at} (volume '${raw.source}'). Enter one, or choose an ordinary Docker volume for it (network_drives)" }
+        let why = try_out(sock_path, self_cfg, m)
+        if !why.is_empty() { return "The network drive ${at} (volume '${raw.source}') cannot be reached from here: ${reason(why)}. Nothing was changed. Check its address and login, or choose an ordinary Docker volume for it (network_drives)" }
+    }
+    ""
+}
+
+/// A network drive of a backup, for the page.
+@derive(std.Json)
+pub struct Drive {
+    name: str,
+    address: str,
+    used_by: Vec<str> = [],
+    needs_login: bool = false,
+    windows_share: bool = false,
+    here: bool = false, // a volume of this name exists and is a network drive
+}
+
+pub fn add_drives(sock_path: str, mut out: Vec<Drive>, service: str, gr: view std.json.Value) needs { std.sys.Net } {
+    for m in ddd.golden_record.read_mounts(gr) {
+        if !is_one(m) { continue }
+        let label = "${service}:${m.destination}"
+        let seen = false
+        for d in mut out { if d.name == m.source { seen = true; d.used_by.push(label.clone()) } }
+        if seen { continue }
+        let is_here = match here(sock_path, m.source) { .Some(v) => is_one(v), .None => false }
+        out.push(Drive { name: m.source.clone(), address: ddd.golden_record.device_shown(opt(m, "device")), used_by: [label].to_vec(), needs_login: needs_login(m), windows_share: is_windows_share(m), here: is_here })
+    }
+}

@@ -1,0 +1,441 @@
+namespace ddd.cli;
+
+// The commands someone types or a script calls: `docker exec ddd /ddd list`. They do what the web page does and leave the
+// same traces in the history.
+
+pub struct Args {
+    cmd: str,
+    pos: Vec<str>,
+    error: str = "",
+    help: bool = false,
+    json: bool = false,
+    all: bool = false,
+    no_secrets: bool = false,
+    changes: bool = false,
+    no_start: bool = false,
+    replace_folders: bool = false,
+    app_folder: str = "",
+    app_from: str = "",
+    if_one_fails: str = "auto",
+    overwrite: bool = false,
+    secrets: bool = false,
+    dry_run: bool = false,
+    from_offsite: bool = false,
+    sock_path: str = "",
+    backup_dir: str = "",
+    worker_image: str = "",
+    backup_source: str = "",
+    port: u64 = 0u64,   // 0: not given
+    level: u64 = 0u64,  // 0: the saved one
+    quiesce: str = "",
+    mode: str = "sandbox",
+    name: str = "",
+    db: str = "auto",
+    image: str = "auto",
+    folders: str = "auto",
+    to: str = "",
+    services: Vec<str> = [],
+    files: Vec<str> = [],
+    binds: Vec<ddd.golden_record.BindPathOverride> = [],
+}
+
+/// Which options a command knows. A misspelled one must not be ignored: a backup would then hold passwords after all.
+fn knows(cmd: str, flag: str) -> bool {
+    if ["--help", "-h", "--sock", "--backup-dir", "--worker-image", "--backup-source"].to_vec().contains(flag) { return true }
+    let own = if cmd == "serve" || cmd == "health" { "--port" }
+        else if cmd == "backup" || cmd == "stack" { "--level --quiesce --no-secrets --changes --json" }
+        else if cmd == "list" { "--json --service" }
+        else if cmd == "verify" { "--json --all" }
+        else if cmd == "restore" { "--json --mode --name --service --db --image --folders --replace-folders --if-one-fails --app-folder --app-from --bind --no-start --file --to --overwrite" }
+        else if cmd == "config" { "--json --secrets --dry-run --from-offsite" }
+        else { "" }
+    for f in own.split(" ") { if f == flag { return true } }
+    false
+}
+
+fn one_of(value: str, allowed: str) -> bool {
+    for a in allowed.split("|") { if a == value { return true } }
+    false
+}
+
+fn is_full_path(p: str) -> bool { ddd.golden_record.convert_windows_path_to_docker_desktop(p).starts_with("/") }
+
+/// Take the command line apart. `args[0]` is the command.
+pub fn parse(args: Vec<str>) -> Args {
+    let a = Args { cmd: if args.is_empty() { "serve" } else { args[0u64].clone() }, pos: [] }
+    if ["--help", "-h", "help"].to_vec().contains(a.cmd) {
+        a.help = true
+        a.cmd = if args.len() > 1u64 { args[1u64].clone() } else { "" }
+        return a
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        i = i + 1u64
+        if !flag.starts_with("-") || flag == "-" { a.pos.push(flag); continue }
+        let value = ""
+        let has_value = false
+        if flag.starts_with("--") && flag.contains("=") {
+            value = try { flag.split_once("=")?.after } catch { _ => "" }
+            flag = try { flag.split_once("=")?.before } catch { _ => flag }
+            has_value = true
+        }
+        if !knows(a.cmd, flag) { a.error = "ddd ${a.cmd} has no option ${flag}"; return a }
+        let is_switch = ["--help", "-h", "--json", "--all", "--no-secrets", "--changes", "--no-start", "--replace-folders", "--overwrite", "--secrets", "--dry-run", "--from-offsite"].to_vec().contains(flag)
+        if is_switch && has_value { a.error = "${flag} takes no value"; return a }
+        if !is_switch && !has_value {
+            if i >= args.len() { a.error = "${flag} needs a value"; return a }
+            value = args[i].clone()
+            i = i + 1u64
+        }
+        let number: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+        let allowed = ""
+        if flag == "--help" || flag == "-h" { a.help = true }
+        else if flag == "--json" { a.json = true }
+        else if flag == "--all" { a.all = true }
+        else if flag == "--no-secrets" { a.no_secrets = true }
+        else if flag == "--changes" { a.changes = true }
+        else if flag == "--no-start" { a.no_start = true }
+        else if flag == "--replace-folders" { a.replace_folders = true }
+        else if flag == "--overwrite" { a.overwrite = true }
+        else if flag == "--secrets" { a.secrets = true }
+        else if flag == "--dry-run" { a.dry_run = true }
+        else if flag == "--from-offsite" { a.from_offsite = true }
+        else if flag == "--sock" { a.sock_path = value.clone() }
+        else if flag == "--backup-dir" { a.backup_dir = value.clone() }
+        else if flag == "--worker-image" { a.worker_image = value.clone() }
+        else if flag == "--backup-source" { a.backup_source = value.clone() }
+        else if flag == "--port" {
+            if number == 0u64 || number > 65535u64 { a.error = "--port must be a number from 1 to 65535"; return a }
+            a.port = number
+        }
+        else if flag == "--level" {
+            if number == 0u64 || number > 9u64 { a.error = "--level must be a number from 1 to 9"; return a }
+            a.level = number
+        }
+        else if flag == "--quiesce" { allowed = "auto|live|pause|stop"; a.quiesce = value.clone() }
+        else if flag == "--mode" { allowed = "sandbox|compose|direct"; a.mode = value.clone() }
+        else if flag == "--db" { allowed = "auto|files|dump"; a.db = value.clone() }
+        else if flag == "--image" { allowed = "auto|backup"; a.image = value.clone() }
+        else if flag == "--folders" { allowed = "auto|original|volumes"; a.folders = value.clone() }
+        else if flag == "--if-one-fails" { allowed = "auto|undo|keep"; a.if_one_fails = value.clone() }
+        else if flag == "--name" { a.name = value.clone() }
+        else if flag == "--to" { a.to = value.clone() }
+        else if flag == "--service" { a.services.push(value.clone()) }
+        else if flag == "--file" { a.files.push(value.clone()) }
+        else if flag == "--app-folder" { a.app_folder = value.clone() }
+        else if flag == "--app-from" { a.app_from = value.clone() }
+        else if flag == "--bind" {
+            let from = try { value.split_once("=")?.before } catch { _ => "" }
+            let to = try { value.split_once("=")?.after } catch { _ => "" }
+            if !is_full_path(from) || (!is_full_path(to) && to != ddd.golden_record.VOLUME_TARGET) { a.error = "--bind needs /old/path=/new/path, or /old/path=volume"; return a }
+            a.binds.push(ddd.golden_record.BindPathOverride { source_path: from, target_host_path: to })
+        }
+        if !allowed.is_empty() && !one_of(value, allowed) { a.error = "${flag} must be one of ${std.text.replace(allowed, "|", ", ")}"; return a }
+    }
+    if a.help { return a }
+    let n = a.pos.len()
+    if (a.cmd == "serve" || a.cmd == "mcp" || a.cmd == "health") && n > 0u64 { a.error = "ddd ${a.cmd} does not know what to do with '${a.pos[0u64]}'" }
+    if a.cmd == "backup" && n != 1u64 { a.error = "Name one container" }
+    if a.cmd == "stack" && n == 0u64 { a.error = "Name a stack" }
+    if a.cmd == "list" && n > 2u64 { a.error = "Name one archive, and one folder in it" }
+    if a.cmd == "list" && a.services.len() > 1u64 { a.error = "Name one service" }
+    if a.cmd == "verify" && (if a.all { n > 0u64 } else { n == 0u64 }) { a.error = if a.all { "Name archives or use --all, not both" } else { "Name an archive, or use --all" } }
+    if a.cmd == "config" {
+        let what = if n == 0u64 { "" } else { a.pos[0u64].clone() }
+        if what == "export" {
+            if n > 1u64 || a.dry_run || a.from_offsite { a.error = "ddd config export takes only --secrets" }
+        } else if what == "import" {
+            if a.secrets { a.error = "--secrets belongs to ddd config export" }
+            else if a.from_offsite == (n == 2u64) || n > 2u64 { a.error = "Name one file, - for the standard input, or use --from-offsite" }
+        } else { a.error = "Say export or import" }
+    }
+    if a.cmd == "restore" {
+        if n != 1u64 { a.error = "Name one archive" }
+        else if !a.files.is_empty() && a.services.len() > 1u64 { a.error = "Files come from one service at a time" }
+        else if a.files.is_empty() && (!a.to.is_empty() || a.overwrite) { a.error = "--to and --overwrite belong to --file" }
+        else if a.mode == "direct" && !a.name.is_empty() { a.error = "--mode direct keeps the original name" }
+    }
+    a
+}
+
+pub fn help_text(cmd: str) -> str {
+    let shared = "\n\nEvery command also takes --sock <docker.sock>, --backup-dir </backups>, --worker-image and --backup-source.\nExit code: 0 when it worked, 1 when it did not, 2 when the command line is wrong."
+    if cmd == "backup" || cmd == "stack" {
+        return "${if cmd == "backup" { "ddd backup <container> [options]\n\nBack up one container." } else { "ddd stack <stack> [container...] [options]\n\nBack up a Compose stack into one archive. Without containers: all it has." }}\nPrints the result as JSON.\n\n  --no-secrets     leave out passwords, for an archive to share; a restore needs them again\n  --changes        only what changed since the last full backup\n  --quiesce <how>  auto, live, pause or stop\n  --level <1-9>    compression, otherwise the saved setting${shared}"
+    }
+    if cmd == "list" {
+        return "ddd list [--json]\nddd list <archive> [folder] [--service <container>] [--json]\n\nList the archives, or what is in one of them. A stack archive needs --service.${shared}"
+    }
+    if cmd == "config" {
+        return "ddd config export [--secrets]\nddd config import <file> | - | --from-offsite [--dry-run] [--json]\n\nThe jobs, the settings of containers and the general settings as one file.\n\n  --secrets       with the commands in containers, and the addresses and logins for messages and monitors. Encrypted, if DDD has a key\n  --from-offsite  load the newest copy next to the offsite archives\n  --dry-run       only say what would change\n\nJobs that are here and not in the file stay. From outside the container:\n  docker exec ddd /ddd config export > ddd-config.json\n  docker exec -i ddd /ddd config import - < ddd-config.json${shared}"
+    }
+    if cmd == "health" {
+        return "ddd health [--port 8080]\n\nAsk the DDD that runs in this container whether it answers. Docker does so every 30 seconds.${shared}"
+    }
+    if cmd == "verify" {
+        return "ddd verify <archive>... | --all [--json]\n\nRead archives and check every file against its SHA-256, with the full backup a small one builds on.${shared}"
+    }
+    if cmd == "restore" {
+        return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
+    }
+    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
+}
+
+/// Does the server on this computer answer? That is all it says: a backup that failed is no reason for Docker or its
+/// helpers to restart DDD.
+pub fn health(port: u16) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let to = ddd.outbound.Address { secure: false, host: "127.0.0.1", port: port, path: "/api/health" }
+    let a = ddd.outbound.call(ddd.outbound.Call { method: "GET", address: to, headers: [], body: "", file: .None, into: "", into_at: 0u64, patience_s: 5u64 }, tls.TrustStore.new(), { (_: u64) -> bool => true })
+    let ok = a.status == 200u64 && a.body.contains("\"ok\":true")
+    if ok { say("DDD answers on port ${port}") } else { complain("DDD does not answer on port ${port}: ${if a.error.is_empty() { "HTTP ${a.status}" } else { a.error.clone() }}") }
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn say(s: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${s}\n").view_of())? } catch { _ => () } }
+
+pub fn complain(s: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str("${s}\n").view_of())? } catch { _ => () } }
+
+pub fn size_text(n: u64) -> str {
+    let unit: u64 = 1024u64
+    if n < unit { return "${n} B" }
+    for name in ["KiB", "MiB", "GiB", "TiB"] {
+        if n < unit * 1024u64 || name == "TiB" { return "${n / unit}.${n % unit * 10u64 / unit} ${name}" }
+        unit = unit * 1024u64
+    }
+    ""
+}
+
+fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out = "${out} " }
+    out
+}
+
+/// Names of files can hold anything, also what makes a terminal do things.
+pub fn printable(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let sb: [u8] = s
+    for i in 0u64..sb.len() { b.push_byte(if sb[i] < 32u8 || sb[i] == 127u8 { 63u8 } else { sb[i] }) }
+    try { b.to_str()? } catch { _ => "?" }
+}
+
+fn list(a: Args, dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    if a.pos.is_empty() {
+        let all = ddd.orchestrator.list_backup_archives(dir)
+        if a.json { say(std.json.encode(all)); return 0u8 }
+        let checks = ddd.state.load_checks(dir)
+        if all.is_empty() { say("No archives in ${dir}") }
+        let width: u64 = 8u64
+        for b in all { if b.filename.len() > width { width = b.filename.len() } }
+        for b in all {
+            let seen = ddd.state.check_result(try { checks.get(b.filename)?.clone() } catch { _ => "" }, ddd.state.check_stamp(dir, b.filename))
+            let state = match seen { .Some(ok) => if ok { "verified" } else { "DAMAGED" }, .None => "not checked" }
+            say("${pad(printable(b.filename), width)}  ${pad(size_text(b.size_bytes), 10u64)}  ${b.modified_iso}  ${state}")
+        }
+        return 0u8
+    }
+    let v = ddd.browse.look(dir, a.pos[0u64], if a.services.is_empty() { "" } else { a.services[0u64].clone() }, if a.pos.len() > 1u64 { a.pos[1u64].clone() } else { "" }, "")
+    if a.json { say(std.json.encode(v)); return if v.ok { 0u8 } else { 1u8 } }
+    if !v.ok { complain(v.error); return 1u8 }
+    for s in v.services { say("--service ${s}") }
+    for it in v.items { say("${pad(if it.kind == "symlink" { "link" } else { size_text(it.size) }, 10u64)}  ${printable(it.path)}${if it.kind == "dir" { "/" } else { "" }}") }
+    if v.total > v.items.len() { complain("${v.items.len()} of ${v.total} shown") }
+    0u8
+}
+
+@derive(std.Json)
+struct Checked {
+    archive_filename: str,
+    ok: bool,
+    error: str,
+    files_verified: u64,
+    archive_sha256: str,
+}
+
+fn verify(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let names = a.pos.clone()
+    if a.all { for b in ddd.orchestrator.list_backup_archives(ctx.backup_dir) { names.push(b.filename.clone()) } }
+    let out = Vec.new<Checked>()
+    let bad = false
+    for n in names {
+        let t0 = std.perf.now_ns()
+        let c = Checked { archive_filename: n.clone(), ok: false, error: "Archive not found", files_verified: 0u64, archive_sha256: "" }
+        let stamp = if ddd.posix.is_archive_name(n) { ddd.state.check_stamp(ctx.backup_dir, n) } else { "" }
+        if !stamp.is_empty() {
+            let scan = ddd.restore.inspect_archive(ctx.backup_dir, n)
+            // Without its key nothing is known about an archive.
+            if !scan.locked { ddd.mcp.record_check(ctx, n, stamp, scan.ok) }
+            c = Checked { archive_filename: n.clone(), ok: scan.ok, error: scan.error.clone(), files_verified: scan.files_verified + scan.base_files, archive_sha256: scan.archive_sha256.clone() }
+            ddd.mcp.record_mcp_history(ctx, "verify", n, scan.ok, n, 0u64, c.files_verified, (std.perf.now_ns() - t0) / 1000000u64, if scan.ok { "Every checksum matches" } else { scan.error.clone() })
+        }
+        if !c.ok { bad = true }
+        if !a.json { say("${if c.ok { "ok     " } else { "FAILED " }} ${printable(n)}  ${if c.ok { "${c.files_verified} files" } else { c.error.clone() }}") }
+        out.push(c)
+    }
+    if a.json { say(std.json.encode(out)) }
+    if bad { 1u8 } else { 0u8 }
+}
+
+fn told(warnings: Vec<str>) needs { std.sys.Stdio } { for w in warnings { say("Note: ${printable(w)}") } }
+
+fn restore(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let file = a.pos[0u64].clone()
+    if !a.files.is_empty() {
+        // Folders are listed with a slash at the end.
+        let paths = Vec.new<str>()
+        for p in a.files { let v: view str = p[0u64..(if p.ends_with("/") { p.len() - 1u64 } else { p.len() })]; paths.push(v.to_owned()) }
+        let r = ddd.browse.put_back(ctx.sock_path, ctx.self_cfg, ddd.browse.FilesRequest { archive_filename: file, service: if a.services.is_empty() { "" } else { a.services[0u64].clone() }, paths: paths, to_folder: a.to.clone(), overwrite: a.overwrite })
+        ddd.mcp.record_files(ctx, r)
+        if a.json { say(std.json.encode(r)) } else if r.ok { say("Put ${r.files} file(s) back into ${std.text.join(r.restored_to, ", ")}"); told(r.warnings) } else {
+            complain(r.error)
+            for f in r.existing { complain("  ${printable(f)}") }
+        }
+        return if r.ok { 0u8 } else { 1u8 }
+    }
+    if file.ends_with(".tar") {
+        let r = ddd.restore.restore_stack_and_tell(ctx.sock_path, ctx.self_cfg, ddd.restore.StackRestoreRequest {
+            archive_filename: file, mode: a.mode.clone(), selected_services: a.services.clone(),
+            target_suffix: if a.mode == "direct" { "" } else if a.name.is_empty() { "-restored" } else { a.name.clone() },
+            image_source: a.image.clone(), bind_path_overrides: a.binds.clone(), start_containers: !a.no_start, db_source: a.db.clone(), folders: a.folders.clone(), replace_folders: a.replace_folders, app_folder: a.app_folder.clone(), app_from: a.app_from.clone(), if_one_fails: a.if_one_fails.clone(),
+        }) { (_: u64, step: str) -> () => if !a.json { complain("${step}…") } }
+        ddd.mcp.record_mcp_stack_restore(ctx, r)
+        if a.json { say(std.json.encode(r)) } else if r.ok {
+            say("Restored ${r.restored_services.len()} service(s) of ${r.stack_name}")
+            for s in r.restored_services { say("  ${s.restored_container_name}  ${s.container_state}"); told(s.warnings) }
+            told(r.warnings)
+            if a.mode == "compose" { say("\n# docker-compose.yml\n${r.compose_yml}\n# .env\n${r.env_file}") }
+        } else {
+            complain(r.error)
+            for s in r.restored_services { complain("  ${s.restored_container_name}  ${if s.ok { "restored" } else { s.error }}") }
+        }
+        return if r.ok { 0u8 } else { 1u8 }
+    }
+    if !a.services.is_empty() { complain("--service belongs to stack archives"); return 2u8 }
+    let r = ddd.restore.restore_archive(ctx.sock_path, ctx.self_cfg, ddd.restore.RestoreRequest {
+        archive_filename: file, mode: a.mode.clone(), target_name: a.name.clone(), skip_port_bindings: a.mode == "sandbox", start_container: !a.no_start,
+        db_source: a.db.clone(), image_source: a.image.clone(), bind_path_overrides: a.binds.clone(), folders: a.folders.clone(), replace_folders: a.replace_folders, app_folder: a.app_folder.clone(), app_from: a.app_from.clone(),
+    })
+    ddd.mcp.record_mcp_restore(ctx, r)
+    if a.json { say(std.json.encode(r)) } else if r.ok {
+        say(if a.mode == "compose" { "Restored ${r.extracted_files} files" } else { "Restored ${r.restored_container_name}: ${r.extracted_files} files, ${r.container_state}" })
+        for v in r.restored_volumes { say("  ${v}") }
+        if !r.db_import_message.is_empty() { say(r.db_import_message) }
+        told(r.warnings)
+        if a.mode == "compose" { say("\n# docker-compose.yml\n${r.compose_yml}\n# .env\n${r.env_file}") }
+    } else { complain(r.error) }
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+/// Hand a file to the server, which keeps the jobs in memory. Without a server, write it down here.
+fn load_here(ctx: ddd.mcp.McpContext, name: str, text: str, only_look: bool) -> str needs { std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
+    let dir = ctx.backup_dir.clone()
+    let plain = match ddd.config.unpack(name, text) { .Ok(t) => t, .Err(why) => return ddd.config.error_json(why) }
+    let p = match ddd.config.plan(plain, ddd.state.load_schedules(dir), ddd.state.load_container_settings(dir), ddd.state.load_settings(dir), ddd.posix.now_epoch_secs()) { .Ok(x) => move x, .Err(why) => return ddd.config.error_json(why) }
+    if only_look { return p.json(false) }
+    let (ask, answer) = (ddd.config.hand_over_path(dir), ddd.config.answer_path(dir))
+    let _ = try { std.sys.Fs.remove(answer)? } catch { _ => () }
+    // On a new computer the server may never have run here.
+    let _ = ddd.state.ensure_meta_dir(dir)
+    // Written under another name first, so that the server never sees half of it.
+    if !ddd.orchestrator.write_file("${ask}.tmp", text) || !(try { std.sys.Fs.rename("${ask}.tmp", ask)?; true } catch { _ => false }) { return ddd.config.error_json("The backup folder is not writable") }
+    for _ in 0u64..100u64 {
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        let said = try { std.sys.Fs.read_text(answer)? } catch { _ => "" }
+        if said.ends_with("}") {
+            let _ = try { std.sys.Fs.remove(answer)? } catch { _ => () }
+            return said
+        }
+    }
+    let nobody = try { std.sys.Fs.remove(ask)?; true } catch { _ => false }
+    if !nobody { return ddd.config.error_json("The server took the file but did not answer. Look into its audit log") }
+    let bad = ddd.config.save(dir, p)
+    if bad.is_empty() { p.json(true) } else { ddd.config.error_json(bad) }
+}
+
+@derive(std.Json)
+struct Loaded {
+    ok: bool,
+    error: str = "",
+    added: Vec<str> = [],
+    replaced: Vec<str> = [],
+    container_settings: Vec<str> = [],
+    settings: bool = false,
+    notes: Vec<str> = [],
+}
+
+fn config(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, ddd.crypt.Keys } {
+    let dir = ctx.backup_dir.clone()
+    if a.pos[0u64] == "export" {
+        let packed = ddd.config.pack(ddd.config.make(ddd.state.load_schedules(dir), ddd.state.load_container_settings(dir), ddd.state.load_settings(dir), a.secrets, ddd.posix.now_iso_utc()), ddd.posix.now_epoch_secs())
+        if !packed.error.is_empty() { complain(packed.error); return 1u8 }
+        say(packed.text.trim())
+        return 0u8
+    }
+    let text = ""
+    let name = if a.pos.len() > 1u64 { a.pos[1u64].clone() } else { "" }
+    if a.from_offsite {
+        let (all, why) = ddd.offsite.list_configs(ctx.place)
+        if !why.is_empty() { complain(why); return 1u8 }
+        if all.is_empty() { complain("There is no copy of the jobs and settings next to the offsite archives"); return 1u8 }
+        text = match ddd.offsite.read_config(ctx.place, all[0u64].name) { .Ok(t) => t, .Err(e) => { complain(e); return 1u8 } }
+        name = all[0u64].name.clone()
+        if !a.json { say("From ${name}") }
+    } else if a.pos[1u64] == "-" {
+        let reader = std.io.StdinLineReader.new(std.io.Options {})
+        let lines = Vec.new<str>()
+        while true {
+            let line: Option<str> = try { reader.next_line()? } catch { _ => break }
+            match line { .Some(l) => lines.push(l), .None => break }
+        }
+        text = std.text.join(lines, "\n")
+    } else {
+        text = try { std.sys.Fs.read_text(a.pos[1u64])? } catch { _ => { complain("${a.pos[1u64]} cannot be read. It must be in the container; from outside use: docker exec -i ddd /ddd config import - < file"); return 1u8 } }
+    }
+    let said = load_here(ctx, name, text, a.dry_run)
+    let r = try { std.json.decode<Loaded>(said)? } catch { _ => Loaded { ok: false, error: said.clone() } }
+    if a.json { say(said) } else if !r.ok { complain(r.error) } else {
+        let would = if a.dry_run { "Would load" } else { "Loaded" }
+        say("${would} ${r.added.len()} new job(s), ${r.replaced.len()} replaced, settings of ${r.container_settings.len()} container(s) and stack(s)${if r.settings { ", and the general settings" } else { "" }}")
+        for j in r.added { say("  new       ${printable(j)}") }
+        for j in r.replaced { say("  replaced  ${printable(j)}") }
+        told(r.notes)
+    }
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+/// Everything but `worker`, `serve`, `mcp`, `keygen` and `version`.
+pub fn run(a: Args, sock_path: str, backup_dir: str, worker_image: str, backup_source: str) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    // None of these needs Docker.
+    let self_cfg = if a.cmd == "list" || a.cmd == "verify" || a.cmd == "config" { ddd.docker_api.SelfMountConfig { backup_dir: backup_dir.clone(), ca_file: (std.sys.Env.var("DDD_CA_FILE") ?? "").trim(), expect_marker: ddd.mount_guard.expects_marker(backup_dir, ddd.mount_guard.MEMORY, ddd.mount_guard.is_on(std.sys.Env.var("DDD_REQUIRE_MOUNT_MARKER") ?? "")), no_mount: ddd.mount_guard.nothing_mounted(backup_dir) } } else { ddd.docker_api.discover_self_config(sock_path, backup_dir, worker_image, backup_source) }
+    let ctx = ddd.mcp.McpContext { sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), role: ddd.auth.AuthRole.Full, place: ddd.offsite.Place.from_env(self_cfg.ca_file), actor: "cli" }
+    let unmounted = ddd.mount_guard.problem(self_cfg)
+    if !unmounted.is_empty() { complain(unmounted); return 1u8 }
+    // So that a DDD that starts now leaves alone what this command makes.
+    let work = ddd.restore.begin_work(backup_dir)
+    defer ddd.restore.end_turn(work)
+    if a.cmd == "list" { return list(a, backup_dir) }
+    if a.cmd == "verify" { return verify(a, ctx) }
+    if a.cmd == "config" { return config(a, ctx) }
+    if a.cmd == "restore" { return restore(a, ctx) }
+
+    let name = a.pos[0u64].clone()
+    let level = if a.level == 0u64 { ddd.state.load_settings(backup_dir).default_compression_level } else { a.level.to_u8() }
+    let opts = ddd.orchestrator.BackupOptions.full(level, a.quiesce)
+    opts.include_secrets = !a.no_secrets
+    if a.changes { opts.style = "changes" }
+    if a.cmd == "backup" {
+        let res = ddd.orchestrator.backup_container_with_options(sock_path, self_cfg, backup_dir, name, opts)
+        ddd.mcp.record_mcp_backup(ctx, "backup", name, ddd.server.container_item(name, res))
+        say(std.json.encode(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    let containers = Vec.new<str>()
+    for i in 1u64..a.pos.len() { containers.push(a.pos[i].clone()) }
+    if containers.is_empty() { containers = ddd.orchestrator.resolve_stack_containers(sock_path, self_cfg, name) }
+    if containers.is_empty() { complain("No containers found for stack '${name}'"); return 1u8 }
+    let res = ddd.orchestrator.backup_stack_with_options(sock_path, self_cfg, backup_dir, name, containers, opts)
+    ddd.mcp.record_mcp_backup(ctx, "stack_backup", name, ddd.server.stack_item(name, res))
+    say(std.json.encode(res))
+    if res.ok { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,311 @@
+namespace ddd.images;
+
+// Images in backups. One that a registry still offers is only named; one that exists nowhere else is saved.
+
+pub const IMAGE_FILE: str = "image/image.tar";
+
+pub struct ImageFacts {
+    id: str, // empty: no such image here
+    fingerprint: str,
+    digests: Vec<str>,
+    env: Vec<str>,
+}
+
+/// The same image has different ids in Docker's two kinds of image storage. Its layers and creation time stay.
+pub fn fingerprint_of(img: view std.json.Value) -> str {
+    let layers = match img.get_view("RootFS") { .Some(r) => ddd.golden_record.read_str_array(r, "Layers"), .None => [] }
+    if layers.is_empty() { return "" }
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("${std.text.join(layers, ",")} ${ddd.orchestrator.get_jstr(img, "Created")}").view_of())
+    ddd.posix.hex_encode_32(h.finish())
+}
+
+pub fn facts(sock_path: str, image: str) -> ImageFacts needs { std.sys.Net } {
+    let none = ImageFacts { id: "", fingerprint: "", digests: [], env: [] }
+    if image.is_empty() { return none }
+    let v = try { ddd.docker_api.get_json(sock_path, "/images/${ddd.docker_api.url_encode_segment(image)}/json")? } catch { _ => return none }
+    ImageFacts {
+        id: ddd.orchestrator.get_jstr(v, "Id"),
+        fingerprint: fingerprint_of(v),
+        digests: ddd.golden_record.read_str_array(v, "RepoDigests"),
+        env: match v.get_view("Config") { .Some(c) => ddd.golden_record.read_str_array(c, "Env"), .None => [] },
+    }
+}
+
+/// "docker.io/library/postgres" and "postgres" are the same repository.
+pub fn short_repo(repo: str) -> str {
+    let r = repo.clone()
+    for prefix in ["index.docker.io/", "docker.io/", "library/"] {
+        if r.starts_with(prefix) { r = std.text.replace("\n${r}", "\n${prefix}", "") }
+    }
+    r
+}
+
+/// The repository of a reference, without tag and digest.
+pub fn repo_of(image: str) -> str {
+    ddd.docker_api.parse_image_repo_tag(try { image.split_once("@")?.before } catch { _ => image.clone() }).0
+}
+
+/// The digest under which the image's own repository offers it. One of another repository is no use for pulling it.
+pub fn own_digest(image: str, digests: Vec<str>) -> str {
+    for d in digests {
+        if d.contains("@sha256:") && short_repo(repo_of(d)) == short_repo(repo_of(image)) { return d.clone() }
+    }
+    ""
+}
+
+/// Does the registry offer this? "yes" | "no" | "unknown" (no internet, or too many requests)
+pub fn in_registry(sock_path: str, reference: str) -> str needs { std.sys.Net, std.sys.Fs } {
+    let resp = try { ddd.docker_api.ask_registry(sock_path, "GET", "/distribution/${ddd.docker_api.url_encode_segment(reference)}/json", reference)? } catch { _ => return "unknown" }
+    if resp.status == 200u64 { return "yes" }
+    if resp.status == 401u64 || resp.status == 403u64 || resp.status == 404u64 { "no" } else { "unknown" }
+}
+
+/// A file name for an image. Its own has a colon, which Windows and many network drives do not take, and can be too long.
+pub fn file_name_for(image: str) -> str { ddd.posix.hex_encode_32(std.crypto.sha256(std.bytes.of_str(image).view_of())) }
+
+/// The same, remembered for 30 days: each question counts towards the registry's limit on downloads.
+fn in_registry_remembered(sock_path: str, backup_dir: str, digest: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let dir = "${backup_dir}/.ddd/registry"
+    let note = "${dir}/${file_name_for(digest)}"
+    let seen = try { (std.sys.Fs.stat(note)?.modified.ns / 1000000000i64).to_u64() } catch { std.sys.IoError { .. } => 0u64 }
+    if seen > 0u64 && seen + 2592000u64 > ddd.posix.now_epoch_secs() { return "yes" }
+    let state = in_registry(sock_path, digest)
+    if state == "yes" {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+        let _ = ddd.orchestrator.write_file(note, "")
+    }
+    state
+}
+
+pub struct Kept {
+    dir: str,         // the folder with the saved image, empty when there is none
+    fingerprint: str,
+    warning: str,
+    failed: bool,     // it should be in the backup and is not
+}
+
+/// Decide whether the image belongs in this backup and save it. `mode`: "auto" when no registry offers it, "always",
+/// "never". Services of one stack can share an image: `claim_dir` makes sure only the first one carries it.
+pub fn keep(
+    sock_path: str,
+    backup_dir: str,
+    image: str,
+    image_id: str,
+    fingerprint: str,
+    digest: str,
+    mode: str,
+    claim_dir: str,
+    staging_dir: str,
+    cancel_mark: str,
+) -> Kept needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let k = Kept { dir: "", fingerprint: fingerprint.clone(), warning: "", failed: false }
+    if image_id.is_empty() { return k }
+    if mode != "always" {
+        let state = if digest.is_empty() { "no" } else { in_registry_remembered(sock_path, backup_dir, digest) }
+        if state == "yes" { return k }
+        if mode == "never" {
+            if state == "no" { k.warning = "The image '${image}' is on this computer only and, as you chose, not in the backup. Without it the container cannot be restored elsewhere" }
+            return k
+        }
+    }
+    if !claim_dir.is_empty() {
+        let mine = try {
+            let fd = std.sys.Fs.open("${claim_dir}/.image_${file_name_for(image_id)}", std.sys.OpenHow.CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            true
+        } catch {
+            e => !(e.kind is std.sys.IoKind.Exists)
+        }
+        if !mine { return k }
+    }
+    let dir = "${staging_dir}/image"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+    let err = ddd.docker_api.save_image(sock_path, image_id, "${dir}/image.tar", cancel_mark)
+    if err.is_empty() {
+        k.dir = dir
+        return k
+    }
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    k.failed = true
+    k.warning = if ddd.golden_record.ascii_lower(err).contains("no such image") {
+        "The image '${image}' that this container started from was replaced or removed in Docker. Recreate the container on a current image, or set Images to \"Never save\" in its backup settings."
+    } else {
+        "The image '${image}' could not be saved into the backup: ${err}"
+    }
+    k
+}
+
+/// The Golden Record with another image name.
+pub fn with_image(golden_record_json: str, name: str) -> str {
+    let v = try { std.json.Value.parse(golden_record_json)? } catch { _ => return golden_record_json.clone() }
+    let b = std.bytes.Bytes.with_capacity(golden_record_json.len())
+    b.push_str("{")
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if i > 0u64 { b.push_str(",") }
+                ddd.orchestrator.push_jstr(mut b, keys[i])
+                b.push_str(":")
+                if keys[i] != "image" {
+                    b.push_str(values[i].encode())
+                    continue
+                }
+                b.push_str("{\"name\":")
+                ddd.orchestrator.push_jstr(mut b, name)
+                for f in ["id", "digest", "fingerprint"] {
+                    b.push_str(",\"${f}\":")
+                    ddd.orchestrator.push_jstr(mut b, ddd.orchestrator.get_jstr(values[i], f))
+                }
+                b.push_str("}")
+            }
+        }
+        _ => return golden_record_json.clone()
+    }
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => golden_record_json.clone() }
+}
+
+fn tags(sock_path: str) -> Vec<(str, str)> needs { std.sys.Net } {
+    let out = Vec.new<(str, str)>()
+    let list = try { ddd.docker_api.get_json(sock_path, "/images/json")? } catch { _ => return out }
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(img) {
+            for t in ddd.golden_record.read_str_array(img, "RepoTags") { out.push((t.clone(), ddd.orchestrator.get_jstr(img, "Id"))) }
+        }
+    }
+    out
+}
+
+fn tag(sock_path: str, id: str, name: str) -> str needs { std.sys.Net } {
+    let (repo, t) = ddd.docker_api.parse_image_repo_tag(name)
+    ddd.docker_api.post_checked(sock_path, "/images/${ddd.docker_api.url_encode_segment(id)}/tag?repo=${ddd.docker_api.url_encode_segment(repo)}&tag=${ddd.docker_api.url_encode_segment(t)}", "")
+}
+
+/// Load the image an archive carries. Returns its id, or an error text.
+///
+/// The archive may come from anywhere, and an image file can name tags of its own. Loading one that calls itself
+/// "postgres:16" would hand it to every later container of that name, so tags are put back as they were.
+fn load_saved(sock_path: str, archive: str, stage: str, fingerprint: str) -> (str, str) needs { std.sys.Net, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let dir = "${stage}/image"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return ("", "the backup folder is not writable") }
+    let scan = ddd.tar_gzip.unpack_image(archive, dir)
+    if !scan.ok { return ("", scan.error) }
+    let before = tags(sock_path)
+    let (id, err, named) = ddd.docker_api.load_image(sock_path, "${dir}/image.tar")
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    // An archive must not change what the names here stand for. Others may pull and build images at the same moment, so
+    // only the names that came with this one count.
+    for (name, now) in tags(sock_path) {
+        if !named.contains(name) { continue }
+        let old = ""
+        for (n, was) in before { if n == name { old = was.clone() } }
+        if old == now { continue }
+        if old.is_empty() {
+            let _ = try { let _ = ddd.docker_api.delete_req(sock_path, "/images/${ddd.docker_api.url_encode_segment(name)}?noprune=1")? } catch { _ => () }
+        } else {
+            let _ = tag(sock_path, old, name)
+        }
+    }
+    if !err.is_empty() { return ("", err) }
+    if !fingerprint.is_empty() && facts(sock_path, id).fingerprint != fingerprint { return ("", "the saved image is not the one the backup describes") }
+    (id, "")
+}
+
+pub struct Provided {
+    name: str,  // what the container is created from
+    error: str,
+    notes: Vec<str>,
+    warnings: Vec<str>,
+}
+
+/// Get the image for a restore. `saved_in`: an archive that carries it, or empty. `source`: "auto" uses the image of that
+/// name that is here, unless its database could not open the backup's files; "backup" insists on the exact one.
+pub fn provide_for(sock_path: str, gr: view std.json.Value, saved_in: str, stage: str, source: str) -> Provided needs { std.sys.Net, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let p = Provided { name: "", error: "", notes: [], warnings: [] }
+    let digest = ""
+    let id = ""
+    let fingerprint = ""
+    if gr.get_view("image") is .Some(iv) {
+        p.name = ddd.orchestrator.get_jstr(iv, "name")
+        digest = ddd.orchestrator.get_jstr(iv, "digest")
+        id = ddd.orchestrator.get_jstr(iv, "id")
+        fingerprint = ddd.orchestrator.get_jstr(iv, "fingerprint")
+    }
+    if p.name.is_empty() {
+        p.error = "The backup does not say which image the container used"
+        return p
+    }
+    let image = p.name.clone()
+    let here = facts(sock_path, image)
+    let clash = false
+    if !here.id.is_empty() {
+        let same = if fingerprint.is_empty() { digest.is_empty() || here.digests.contains(digest) } else { here.fingerprint == fingerprint }
+        if same { return p }
+        let (engine, version) = ddd.databases.recorded(gr)
+        clash = ddd.databases.files_in_other_version(engine, version, ddd.databases.version_in_env(engine, here.env)) == "refuses"
+        if source != "backup" && !clash {
+            p.warnings.push("'${image}' on this computer is another build than the one in the backup, and was used. To get the exact one, restore with image_source \"backup\"")
+            return p
+        }
+    }
+
+    // The exact image. If its name is taken here, it gets one of its own and the other keeps it.
+    let key = if !fingerprint.is_empty() { fingerprint.clone() } else { std.text.replace(try { digest.split_once("@")?.after } catch { _ => "" }, "sha256:", "") }
+    let short: view str = if key.len() > 12u64 { key[0u64..12u64] } else { "backup" }
+    let by_id = image.starts_with("sha256:")
+    let own_name = if here.id.is_empty() && !image.contains("@") && !by_id { image.clone() } else { "${if by_id { "ddd-restored" } else { repo_of(image) }}:ddd-${short}" }
+    let found = ""
+    let how = ""
+    if !id.is_empty() && !fingerprint.is_empty() && facts(sock_path, id).fingerprint == fingerprint {
+        found = id
+        how = "Found the exact image of the backup on this computer"
+    }
+    if found.is_empty() && !saved_in.is_empty() {
+        let (got, err) = load_saved(sock_path, saved_in, stage, fingerprint)
+        if err.is_empty() {
+            found = got
+            how = "Loaded the image '${image}' from the backup"
+        } else {
+            p.warnings.push("The image in the backup could not be loaded: ${err}")
+        }
+    }
+    // Tagging what another repository holds as "postgres:16" would hand it to every later container of that name.
+    if found.is_empty() && !own_digest(image, [digest.clone()].to_vec()).is_empty() {
+        let (pulled, _) = ddd.docker_api.pull_image(sock_path, digest)
+        if pulled {
+            found = digest.clone()
+            how = "Pulled the exact image from the backup: ${digest}"
+        }
+    }
+    if !found.is_empty() {
+        let err = tag(sock_path, found, own_name)
+        if err.is_empty() {
+            p.notes.push(how)
+            if own_name != image {
+                p.name = own_name.clone()
+                p.warnings.push("'${image}' on this computer is another build${if clash { ", with a database version that cannot open the backup's files" } else { "" }}. The exact image of the backup was used under the name '${own_name}'")
+            }
+            return p
+        }
+        p.warnings.push("The exact image could not be named '${own_name}': ${err}")
+    }
+
+    if source == "backup" {
+        p.error = "The exact image of the backup ('${image}') could not be had: ${if saved_in.is_empty() { "the backup does not hold it" } else { "the one in the backup cannot be used" }}${if digest.is_empty() { "" } else { ", and the registry does not have it any more" }}. With image_source \"auto\", the restore uses the image of that name that there is today"
+        return p
+    }
+    if !here.id.is_empty() {
+        p.warnings.push("The exact image of the backup is not available any more. '${image}' on this computer is another build, and was used")
+        return p
+    }
+    let (pulled, msg) = ddd.docker_api.pull_image(sock_path, image)
+    if !pulled {
+        p.error = if saved_in.is_empty() { "${msg}. The backup does not hold the image itself" } else { msg }
+    } else if digest.is_empty() && fingerprint.is_empty() {
+        p.notes.push(msg)
+    } else {
+        p.warnings.push("The exact image of the backup is no longer available. '${image}' was pulled as it is today and may be a newer version")
+    }
+    p
+}

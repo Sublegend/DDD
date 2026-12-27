@@ -1,0 +1,389 @@
+namespace ddd.auth;
+
+@derive(Copy, Eq)
+pub enum AuthRole {
+    Unlocked
+    Full
+    ReadOnly
+    Denied
+}
+
+pub struct AuthConfig {
+    enabled: bool,
+    password_enabled: bool,
+    password: str,
+    api_token: str,
+    readonly_token: str,
+    signing_key: Vec<u8>,
+    session_ttl_secs: u64,
+    allowed_hosts: Vec<str> = [],
+}
+
+pub fn AuthConfig.from_env() -> AuthConfig needs { std.sys.Env, std.sys.Random } {
+    let pw = std.sys.Env.var("DDD_PASSWORD") ?? ""
+    let api_tok = std.sys.Env.var("DDD_API_TOKEN") ?? ""
+    let ro_tok = std.sys.Env.var("DDD_READONLY_TOKEN") ?? ""
+    let hosts = Vec.new<str>()
+    for h in (std.sys.Env.var("DDD_ALLOWED_HOSTS") ?? "").split(",") {
+        if !h.trim().is_empty() { hosts.push(host_without_port(h)) }
+    }
+    let any_enabled = !pw.is_empty() || !api_tok.is_empty() || !ro_tok.is_empty()
+    if !any_enabled {
+        return AuthConfig {
+            enabled: false,
+            password_enabled: false,
+            password: "",
+            api_token: "",
+            readonly_token: "",
+            signing_key: [],
+            session_ttl_secs: 86400u64,
+            allowed_hosts: move hosts,
+        }
+    }
+    // Without random numbers there is no key, and without a key no session is ever valid.
+    let key = try { std.sys.Random.bytes(32u64)? } catch { _ => Vec.new<u8>() }
+    AuthConfig {
+        enabled: true,
+        password_enabled: !pw.is_empty(),
+        password: pw,
+        api_token: api_tok,
+        readonly_token: ro_tok,
+        signing_key: move key,
+        session_ttl_secs: 86400u64,
+        allowed_hosts: move hosts,
+    }
+}
+
+pub fn AuthConfig.for_test(password: str, key_str: str) -> AuthConfig {
+    AuthConfig.for_test_tokens(password, "", "", key_str)
+}
+
+pub fn AuthConfig.for_test_tokens(password: str, api_token: str, readonly_token: str, key_str: str) -> AuthConfig {
+    let kb: [u8] = key_str
+    let key = Vec.with_capacity<u8>(kb.len())
+    let i: u64 = 0u64
+    while i < kb.len() { key.push(kb[i]); i = i + 1u64 }
+    let any = !password.is_empty() || !api_token.is_empty() || !readonly_token.is_empty()
+    AuthConfig {
+        enabled: any,
+        password_enabled: !password.is_empty(),
+        password: password.clone(),
+        api_token: api_token.clone(),
+        readonly_token: readonly_token.clone(),
+        signing_key: move key,
+        session_ttl_secs: 3600u64,
+    }
+}
+
+fn ct_secret_eq(expected: str, candidate: str) -> bool {
+    if expected.is_empty() { return false }
+    let h1 = std.crypto.Sha256.new()
+    let b1: [u8] = expected
+    h1.update(b1)
+    let d1 = h1.finish()
+
+    let h2 = std.crypto.Sha256.new()
+    let b2: [u8] = candidate
+    h2.update(b2)
+    let d2 = h2.finish()
+
+    std.crypto.ct_eq(d1, d2)
+}
+
+pub fn verify_password(cfg: AuthConfig, candidate: str) -> bool {
+    if !cfg.password_enabled {
+        return !cfg.enabled
+    }
+    ct_secret_eq(cfg.password, candidate)
+}
+
+pub fn extract_bearer_token(auth_header: str) -> str {
+    let s = auth_header.trim()
+    // Byte 7 can lie inside a character, and cutting one ends the whole process.
+    if s.len() > 7u64 && std.text.is_char_boundary(s, 7u64) {
+        let pfx_v: view str = s[0..7]
+        if ddd.golden_record.ascii_lower(pfx_v.to_owned()) == "bearer " {
+            let tok_v: view str = s[7..s.len()]
+            return tok_v.trim()
+        }
+    }
+    ""
+}
+
+pub fn verify_bearer_role(cfg: AuthConfig, auth_header: str) -> AuthRole {
+    let tok = extract_bearer_token(auth_header)
+    if tok.is_empty() {
+        return AuthRole.Denied
+    }
+    if !cfg.api_token.is_empty() && ct_secret_eq(cfg.api_token, tok) {
+        return AuthRole.Full
+    }
+    if !cfg.readonly_token.is_empty() && ct_secret_eq(cfg.readonly_token, tok) {
+        return AuthRole.ReadOnly
+    }
+    AuthRole.Denied
+}
+
+/// Authorize an HTTP request via Bearer token or session cookie.
+/// Returns `(role, used_bearer)`. Valid Bearer tokens bypass browser CSRF checks.
+pub fn authorize_request(
+    cfg: AuthConfig,
+    auth_header: str,
+    cookie_header: str,
+    now_epoch: u64,
+) -> (AuthRole, bool) {
+    let bearer_tok = extract_bearer_token(auth_header)
+    if !bearer_tok.is_empty() {
+        if !cfg.enabled {
+            return (AuthRole.Unlocked, true)
+        }
+        return (verify_bearer_role(cfg, auth_header), true)
+    }
+    if !cfg.enabled {
+        return (AuthRole.Unlocked, false)
+    }
+    if cfg.password_enabled && !cookie_header.is_empty() {
+        let tok = extract_cookie(cookie_header, "ddd_session")
+        if verify_session_token(cfg, tok, now_epoch) {
+            return (AuthRole.Full, false)
+        }
+    }
+    (AuthRole.Denied, false)
+}
+
+/// Returns true if a ReadOnly Bearer token is allowed to access this REST route.
+/// (For `POST /mcp`, per-tool read-only enforcement happens inside the MCP dispatcher.)
+pub fn is_readonly_allowed_route(method: str, path: str) -> bool {
+    if path.ends_with("/download") { return false }
+    if method == "GET" || method == "HEAD" || method == "OPTIONS" {
+        return true
+    }
+    if method == "POST" && (path == "/api/restore/preflight" || path == "/api/restore/stack/preflight" || path == "/mcp") {
+        return true
+    }
+    false
+}
+
+/// `<expiry>-<nonce>.<signature>`. The nonce keeps two logins apart, so signing one out leaves the other alone.
+pub fn mint_session_token(cfg: AuthConfig, now_epoch: u64) -> str {
+    let head = "${now_epoch + cfg.session_ttl_secs}-${std.perf.now_ns()}"
+    "${head}.${session_signature(cfg, head)}"
+}
+
+fn session_signature(cfg: AuthConfig, head: str) -> str {
+    let payload = "ddd_v2:${head}"
+    let pb: [u8] = payload
+    ddd.posix.hex_encode_32(std.crypto.hmac_sha256(cfg.signing_key.view_of(), pb))
+}
+
+pub fn verify_session_token(cfg: AuthConfig, token: str, now_epoch: u64) -> bool {
+    if !cfg.enabled {
+        return true
+    }
+    if cfg.signing_key.is_empty() { return false }
+    let pair = try { token.split_once(".")? } catch { _ => return false }
+    let expected = session_signature(cfg, pair.before)
+    let sb: [u8] = pair.after
+    let eb: [u8] = expected
+    if sb.len() != eb.len() || !std.crypto.ct_eq(sb, eb) { return false }
+    session_expiry(token) >= now_epoch
+}
+
+pub fn session_expiry(token: str) -> u64 {
+    try { std.num.parse_u64(token.split_once("-")?.before)? } catch { _ => 0u64 }
+}
+
+pub fn extract_cookie(cookie_header: str, name: str) -> str {
+    let prefix = "${name}="
+    let parts = cookie_header.split(";")
+    for raw in parts {
+        let trimmed = raw.trim()
+        if trimmed.starts_with(prefix) {
+            let v: view str = trimmed[prefix.len()..trimmed.len()]
+            return v.to_owned()
+        }
+    }
+    ""
+}
+
+// ============================================================================
+// Login Rate Limiter (5 failures per IP -> 15 minute lockout)
+// ============================================================================
+
+pub struct IpLimitEntry {
+    failed_count: u64,
+    first_fail_epoch: u64,
+    locked_until_epoch: u64,
+}
+
+pub struct LoginRateLimiter {
+    entries: Map<str, IpLimitEntry>,
+    max_attempts: u64,
+    lockout_secs: u64,
+}
+
+pub fn LoginRateLimiter.new() -> LoginRateLimiter {
+    LoginRateLimiter {
+        entries: Map.new<str, IpLimitEntry>(),
+        max_attempts: 5u64,
+        lockout_secs: 900u64, // 15 minutes
+    }
+}
+
+/// For access tokens. Programs ask often, so more goes wrong before it closes, and it opens again after a minute: that
+/// leaves some ten thousand guesses a day, which is nothing against a random token.
+pub fn LoginRateLimiter.for_tokens() -> LoginRateLimiter {
+    LoginRateLimiter { entries: Map.new<str, IpLimitEntry>(), max_attempts: 20u64, lockout_secs: 60u64 }
+}
+
+pub fn LoginRateLimiter.check(rl: LoginRateLimiter, ip: str, now_epoch: u64) -> (bool, u64) {
+    let ent_opt: Option<IpLimitEntry> = try { .Some(rl.entries.get(ip)?) } catch { _ => .None }
+    match ent_opt {
+        .Some(ent) => {
+            if ent.locked_until_epoch > now_epoch {
+                (false, ent.locked_until_epoch - now_epoch)
+            } else {
+                (true, 0u64)
+            }
+        }
+        .None => (true, 0u64),
+    }
+}
+
+pub fn LoginRateLimiter.record_failure(mut rl: LoginRateLimiter, ip: str, now_epoch: u64) -> (bool, u64) {
+    let ent_opt: Option<IpLimitEntry> = try { .Some(rl.entries.get(ip)?) } catch { _ => .None }
+    let next = match ent_opt {
+        .Some(prev) => {
+            // Reset window if previous lockout already expired or window > 15 min
+            if (prev.locked_until_epoch > 0u64 && now_epoch >= prev.locked_until_epoch)
+                || (now_epoch > prev.first_fail_epoch + rl.lockout_secs)
+            {
+                IpLimitEntry { failed_count: 1u64, first_fail_epoch: now_epoch, locked_until_epoch: 0u64 }
+            } else {
+                let c = prev.failed_count + 1u64
+                let lock = if c >= rl.max_attempts { now_epoch + rl.lockout_secs } else { 0u64 }
+                IpLimitEntry { failed_count: c, first_fail_epoch: prev.first_fail_epoch, locked_until_epoch: lock }
+            }
+        }
+        .None => IpLimitEntry { failed_count: 1u64, first_fail_epoch: now_epoch, locked_until_epoch: 0u64 },
+    }
+    if rl.entries.len() >= 1024u64 {
+        let live = Map.new<str, IpLimitEntry>()
+        rl.entries.for_each { (k: str, v: IpLimitEntry) -> () =>
+            if now_epoch <= v.first_fail_epoch + rl.lockout_secs || v.locked_until_epoch > now_epoch {
+                live.insert(k.clone(), IpLimitEntry { failed_count: v.failed_count, first_fail_epoch: v.first_fail_epoch, locked_until_epoch: v.locked_until_epoch })
+            }
+        }
+        // Whoever has many addresses must not fill the memory. The oldest go, and some more, so that this is rare.
+        if live.len() >= 1024u64 {
+            let ages = Vec.new<u64>()
+            live.for_each { (_: str, v: IpLimitEntry) -> () => ages.push(v.first_fail_epoch) }
+            ages.sort_by { (a: u64, b: u64) -> std.Ordering => a.cmp(b) }
+            let cut = ages[ages.len() / 4u64]
+            let kept = Map.new<str, IpLimitEntry>()
+            live.for_each { (k: str, v: IpLimitEntry) -> () =>
+                if v.first_fail_epoch > cut || (kept.len() < 768u64 && v.first_fail_epoch == cut) { kept.insert(k.clone(), IpLimitEntry { failed_count: v.failed_count, first_fail_epoch: v.first_fail_epoch, locked_until_epoch: v.locked_until_epoch }) }
+            }
+            live = move kept
+        }
+        rl.entries = move live
+    }
+    let locked = next.locked_until_epoch > now_epoch
+    let retry = if locked { next.locked_until_epoch - now_epoch } else { 0u64 }
+    rl.entries.insert(ip.clone(), next)
+    (locked, retry)
+}
+
+pub fn LoginRateLimiter.record_success(mut rl: LoginRateLimiter, ip: str) {
+    let _ = rl.entries.remove(ip.clone())
+}
+
+// ============================================================================
+// CSRF Origin / Referer Host Matching for Mutating Requests
+// ============================================================================
+
+fn extract_url_host(url: str) -> str {
+    let s = url.trim()
+    let after_scheme = if s.starts_with("http://") {
+        let v: view str = s[7..s.len()]
+        v.to_owned()
+    } else if s.starts_with("https://") {
+        let v: view str = s[8..s.len()]
+        v.to_owned()
+    } else {
+        return ""
+    }
+    // Strip path/query
+    let sb: [u8] = after_scheme
+    let end = sb.len()
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if sb[i] == 47u8 || sb[i] == 63u8 || sb[i] == 35u8 {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let hv: view str = after_scheme[0..end]
+    ddd.golden_record.ascii_lower(hv.to_owned())
+}
+
+/// The host part of a `Host` header, without its port.
+fn host_without_port(host_hdr: str) -> str {
+    let h = ddd.golden_record.ascii_lower(host_hdr.trim())
+    if h.starts_with("[") {
+        return try { "${h.split_once("]")?.before}]" } catch { _ => h.clone() }
+    }
+    try { h.split_once(":")?.before } catch { _ => h.clone() }
+}
+
+/// `[::1]` or `[::1]:8080`, and nothing else that begins like it.
+fn is_bracketed_address(host: str) -> bool {
+    let p = try { host.split_once("]")? } catch { _ => return false }
+    let inner: view str = p.before[1u64..p.before.len()]
+    let known = try { let _ = std.sys.IpAddr.parse(inner.to_owned())?; true } catch { _ => false }
+    if !known || !inner.contains(":") { return false }
+    if p.after.is_empty() { return true }
+    if !p.after.starts_with(":") { return false }
+    let port: [u8] = p.after
+    for i in 1u64..port.len() { if port[i] < 48u8 || port[i] > 57u8 { return false } }
+    true
+}
+
+/// With no login in front, a web page can reach DDD under the page's own domain by pointing that domain at DDD's
+/// address (DNS rebinding), and the Origin check then sees two equal names. Only names that no stranger can own are
+/// accepted: addresses, names without a dot, and the endings reserved for local networks. `allowed` adds others.
+pub fn is_local_host_name(host_hdr: str, allowed: Vec<str>) -> bool {
+    let h = host_without_port(host_hdr)
+    if h.starts_with("[") { return is_bracketed_address(host_hdr.trim()) }
+    if h.is_empty() || !h.contains(".") { return true }
+    if allowed.contains(h) { return true }
+    for end in [".localhost", ".local", ".lan", ".internal", ".home.arpa"] { if h.ends_with(end) { return true } }
+    let sb: [u8] = h
+    for i in 0u64..sb.len() { if sb[i] != 46u8 && (sb[i] < 48u8 || sb[i] > 57u8) { return false } }
+    true
+}
+
+/// Enforce Origin / Referer matching against Host header on mutating methods (POST/PUT/DELETE/PATCH).
+pub fn check_csrf_origin(method: str, origin_hdr: str, referer_hdr: str, host_hdr: str) -> bool {
+    if method == "GET" || method == "HEAD" || method == "OPTIONS" {
+        return true
+    }
+    let host_l = ddd.golden_record.ascii_lower(host_hdr.trim())
+    let orig = origin_hdr.trim()
+    if !orig.is_empty() {
+        if orig == "null" || host_l.is_empty() {
+            return false
+        }
+        return extract_url_host(orig) == host_l
+    }
+    let ref_h = referer_hdr.trim()
+    if !ref_h.is_empty() {
+        if host_l.is_empty() {
+            return false
+        }
+        return extract_url_host(ref_h) == host_l
+    }
+    // Non-browser API/CLI clients without Origin or Referer
+    true
+}

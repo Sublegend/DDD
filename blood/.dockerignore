@@ -1,0 +1,4 @@
+# The image needs nothing else.
+*
+!ca-certificates.crt
+!bin

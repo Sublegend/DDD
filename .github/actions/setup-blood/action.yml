@@ -1,0 +1,43 @@
+name: Set up Blood
+description: Blood, clang and lld, and (optionally) a warm compiler cache
+inputs:
+  cache-name:
+    description: Restore the compiler cache of this name; empty for a cold build
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Put the runner's own clang and lld in PATH
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir=/usr/lib/llvm-21/bin  # the default of the ubuntu-26.04 image
+        if [[ -x "$dir/clang" && -x "$dir/ld.lld" ]]; then
+          echo "$dir" >> "$GITHUB_PATH"
+        else
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+        fi
+
+    - name: Install Blood
+      shell: bash
+      env:
+        BLOOD_VERSION: "0.0.25"
+        BLOOD_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+      run: |
+        set -euo pipefail
+        dir="$HOME/.blood/toolchains/v$BLOOD_VERSION"
+        mkdir -p "$dir"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+          "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+        echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c --quiet
+        tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$dir"
+        "$dir/blood" --version
+
+    - name: Restore the compiler cache
+      if: inputs.cache-name != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/blood
+        key: blood-0.0.25-ubuntu26-${{ inputs.cache-name }}-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
+        restore-keys: blood-0.0.25-ubuntu26-${{ inputs.cache-name }}-

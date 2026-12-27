@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Cases that seldom happen and must not cost a backup: a full disk, a drive that goes away while DDD runs, a changed
+encryption key, newer MySQL and MariaDB servers, and the image for ARM.
+
+Each case has a throwaway Docker host of its own (`ddd-edge-<case>`), and they run side by side.
+
+    docker build -t ddd:drill -f blood/Dockerfile blood
+    python blood/drill/edge_checks.py [disk target_disk drive key mysql80 mysql84 mariadb11 arm64]
+
+`arm64` needs an image for ARM (DDD_ARM_IMAGE, otherwise ddd:drill-arm64) and a computer that can run it, also emulated.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+IMAGE = os.environ.get("DDD_IMAGE", "ddd:drill")
+ARM_IMAGE = os.environ.get("DDD_ARM_IMAGE", "ddd:drill-arm64")
+RESULTS = []
+PRINTING = threading.Lock()
+
+
+def sh(*cmd, inp=None, check=True):
+    p = subprocess.run(cmd, input=inp, capture_output=True)
+    out = p.stdout.decode(errors="replace")
+    if check and p.returncode:
+        raise RuntimeError(f"{' '.join(cmd)[:300]}\n{out}{p.stderr.decode(errors='replace')}")
+    return out.strip()
+
+
+def wait(what, fn, secs=90):
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            if fn():
+                return
+        except Exception:
+            pass
+        time.sleep(0.3)
+    raise RuntimeError(f"timed out waiting for {what}")
+
+
+class Host:
+    """A Docker host with DDD on it."""
+
+    def __init__(self, case, port, images):
+        self.name, self.port, self.out, self.image = f"ddd-edge-{case}", port, [], images[0]
+        sh("docker", "rm", "-fv", self.name, check=False)
+        sh("docker", "run", "-d", "--privileged", "--name", self.name, "-p", f"127.0.0.1:{port}:8080",
+           "docker:dind", "dockerd", "--host=unix:///var/run/docker.sock")
+        wait("dockerd", lambda: self.docker("version"))
+        for img in images:
+            if not sh("docker", "images", "-q", img):
+                sh("docker", "pull", "-q", img)
+            save = subprocess.Popen(["docker", "save", img], stdout=subprocess.PIPE)
+            subprocess.run(["docker", "exec", "-i", self.name, "docker", "load"], stdin=save.stdout, check=True, capture_output=True)
+            save.wait()
+
+    def on(self, script, check=True, inp=None):
+        return sh("docker", "exec", "-i", self.name, "sh", "-c", script, check=check, inp=inp)
+
+    def docker(self, *args, check=True, inp=None):
+        return sh("docker", "exec", "-i", self.name, "docker", *args, check=check, inp=inp)
+
+    def ddd(self, *more, backups="ddd_backups"):
+        self.docker("rm", "-f", "ddd", check=False)
+        self.docker("run", "-d", "--name", "ddd", "-p", "8080:8080", "-v", "/var/run/docker.sock:/var/run/docker.sock",
+                    "-v", f"{backups}:/backups", *more, self.image)
+        self.up()
+
+    def up(self):
+        wait("DDD", lambda: self.api("GET", "/api/health").get("ok"))
+
+    def api(self, method, path, body=None, raw=None):
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                out = r.read()
+        except urllib.error.HTTPError as e:
+            out = e.read()
+        try:
+            return json.loads(out)
+        except ValueError:
+            return out
+
+    def check(self, name, ok, detail=""):
+        RESULTS.append((f"{self.name}: {name}", bool(ok)))
+        self.out.append(("  ok    " if ok else "  FAIL  ") + name + ("" if ok else f"   <- {str(detail)[:900]}"))
+
+    def expect(self, name, got, want):
+        self.check(name, got == want, f"got {got!r}, expected {want!r}")
+
+    def back_up(self, name, **options):
+        return self.api("POST", "/api/backup/container?sync=1", {"container": name, **options})
+
+    def restore(self, archive, **options):
+        """In place of the container, which is moved out of the way, and goes on when nothing came of it."""
+        name = archive.split("_")[0]
+        there = self.state(name)
+        if there:
+            self.docker("stop", "-t", "60", name)
+            self.docker("rename", name, f"{name}-was")
+        r = self.api("POST", "/api/restore/execute?sync=1", {"archive_filename": archive, "mode": "direct", **options})
+        if there and r.get("ok"):
+            self.docker("rm", "-f", f"{name}-was")
+        elif there:
+            self.docker("rename", f"{name}-was", name)
+            self.docker("start", name)
+        return r
+
+    def look(self, archive):
+        r = self.api("GET", f"/api/backups/{archive}/inspect")
+        return r.get("scan", r)
+
+    def app(self, name, where, *more):
+        self.docker("run", "-d", "--init", "--name", name, "-v", f"{where}:/data", *more, "alpine:3.19", "sleep", "infinity")
+
+    def inside(self, name, script, check=True):
+        return self.docker("exec", name, "sh", "-c", script, check=check)
+
+    def state(self, name):
+        return self.docker("inspect", "-f", "{{.State.Running}} {{.State.Paused}}", name, check=False)
+
+    def workers(self):
+        return self.docker("ps", "-aq", "-f", "name=ddd-worker")
+
+    def helpers_gone(self):
+        """A worker may take a moment to be removed."""
+        try:
+            wait("no workers", lambda: not self.workers(), 15)
+        except RuntimeError:
+            pass
+        self.expect("no worker is left over", self.workers(), "")
+
+
+def left_overs(h, folder):
+    return h.on(f"find {folder} -name '*.tmp' -o -name '.staging*' -o -name '*.part' -o -name '*.uploading'")
+
+
+def case_disk(h):
+    """The disk with the backups fills up."""
+    h.on("mkdir -p /srv/small; mount -t tmpfs -o size=64m tmpfs /srv/small")
+    h.ddd(backups="/srv/small")
+    h.app("little", "little")
+    h.app("big", "big")
+    h.inside("little", "head -c 2000000 /dev/urandom > /data/f")
+    h.inside("big", "head -c 90000000 /dev/urandom > /data/f")
+    good = h.back_up("little")
+    h.check("a small backup fits", good.get("ok"), good)
+    job = h.api("POST", "/api/schedules", {"id": "", "name": "Nightly", "target_kind": "list", "targets": ["container:big"], "schedule": "24h", "keep_last": 5})
+    h.check("a job is saved", job.get("ok"), job)
+    had = h.on("ls /srv/small")
+
+    for how in ("pause", "stop", "live"):
+        r = h.back_up("big", quiesce=how)
+        h.check(f"{how}: a backup that does not fit fails", not r.get("ok"), r)
+        h.check(f"{how}: and says that the disk is full", any(w in r.get("error", "").lower() for w in ("space", "full")), r.get("error"))
+        wait("the container", lambda: h.state("big") == "true false", 20)
+        h.expect(f"{how}: the container runs again", h.state("big"), "true false")
+        h.expect(f"{how}: no archive is left", h.on("ls /srv/small"), had)
+        h.expect(f"{how}: nor a part of one", left_overs(h, "/srv/small"), "")
+    h.check("DDD tells about the failure", any(e["target"] == "big" and not e["ok"] and "full" in e["message"] for e in h.api("GET", "/api/history").get("history", [])), h.api("GET", "/api/history"))
+
+    # The archive of a service fits, the bundle with it does not.
+    h.app("mid-web", "mid", "--label", "com.docker.compose.project=mid", "--label", "com.docker.compose.service=web")
+    h.inside("mid-web", "head -c 35000000 /dev/urandom > /data/f")
+    r = h.api("POST", "/api/backup/stack?sync=1", {"stack": "mid", "containers": ["mid-web"]})
+    h.check("a stack that does not fit fails and says that the disk is full", not r.get("ok") and "bundle" in r.get("error", "") and "full" in r["error"], r)
+    h.expect("nothing is left of it", h.on("ls /srv/small"), had)
+
+    # Not one byte is free any more.
+    h.on("dd if=/dev/zero of=/srv/small/filler bs=4k 2>/dev/null; true")
+    h.expect("the disk is full", h.on("df -k /srv/small | tail -1 | awk '{print $4}'"), "0")
+    h.up()
+    r = h.api("POST", "/api/schedules", {"id": "", "name": "Second", "target_kind": "list", "targets": ["container:little"], "schedule": "24h", "keep_last": 5})
+    h.check("a job that cannot be saved is refused", not r.get("ok") and r.get("error"), r)
+    r = h.back_up("little")
+    h.check("no backup on a full disk", not r.get("ok") and any(w in r.get("error", "").lower() for w in ("space", "full")), r.get("error"))
+    r = h.api("POST", "/api/backups/upload?filename=other.tar.gz", raw=os.urandom(3_000_000))
+    h.check("no upload on a full disk", not r.get("ok") and "space" in r.get("error", ""), r)
+    h.check("an archive can still be read", h.look(good["archive_name"]).get("ok"), h.look(good["archive_name"]))
+    h.docker("restart", "ddd")
+    h.up()
+    h.expect("after a restart its job is there", [s["name"] for s in h.api("GET", "/api/schedules")["schedules"]], ["Nightly"])
+    h.expect("the saved jobs can be read", [s["name"] for s in json.loads(h.on("cat /srv/small/.ddd/schedules.json"))], ["Nightly"])
+    before = h.inside("little", "sha256sum /data/f")
+    h.inside("little", "echo x > /data/f")
+    r = h.restore(good["archive_name"])
+    h.check("a restore works with a full backup disk, or refuses and changes nothing",
+            h.inside("little", "sha256sum /data/f") == before if r.get("ok") else h.inside("little", "cat /data/f") == "x", r)
+    h.check("and tells which", r.get("ok") or any(w in r.get("error", "").lower() for w in ("space", "full")), r.get("error"))
+    h.out.append(f"        the restore said: {r.get('ok')} {r.get('error')} {r.get('warnings')}")
+
+    h.on("rm /srv/small/filler")
+    h.inside("big", "head -c 3000000 /dev/urandom > /data/f")
+    r = h.back_up("big")
+    h.check("with space again a backup works", r.get("ok") and h.look(r["archive_name"]).get("ok"), r)
+    r = h.restore(good["archive_name"])
+    h.check("and so does a restore", r.get("ok") and h.inside("little", "sha256sum /data/f") == before, r)
+    h.expect("nothing is left over", left_overs(h, "/srv/small"), "")
+    h.helpers_gone()
+
+
+def case_target_disk(h):
+    """The disk that a restore writes to fills up. What was there before must stay."""
+    h.on("mkdir -p /srv/app; mount -t tmpfs -o size=48m tmpfs /srv/app; df /srv/app")
+    h.ddd()
+    h.app("app", "/srv/app")
+    h.app("vol", "vol")
+    h.inside("app", "head -c 30000000 /dev/urandom > /data/f; mkdir /data/d; echo old > /data/d/note")
+    r = h.back_up("app")
+    h.check("backup", r.get("ok"), r)
+    h.inside("app", "echo newer > /data/d/note; head -c 25000000 /dev/urandom > /data/f")
+    was = h.inside("app", "find /data -type f | sort | xargs sha256sum")
+    x = h.restore(r["archive_name"], replace_folders=True)
+    h.check("a restore that does not fit fails", not x.get("ok"), x)
+    h.check("and says that the disk is full", any(w in x.get("error", "").lower() for w in ("space", "full")), x.get("error"))
+    h.expect("the old files are as they were", h.on("cd /srv/app; find . -type f | sort | xargs sha256sum").replace("./", "/data/"), was)
+    h.expect("the container runs on", h.state("app"), "true false")
+    h.on("mount -o remount,size=96m tmpfs /srv/app")
+    x = h.restore(r["archive_name"], replace_folders=True)
+    h.check("with a bigger disk it works", x.get("ok"), x)
+    h.expect("and brings the saved files", h.inside("app", "cat /data/d/note"), "old")
+    h.expect("nothing else is in the folder", h.on("ls -A /srv/app"), "d\nf")
+    h.helpers_gone()
+
+
+def case_drive(h):
+    """The drive with the backups is unmounted while DDD runs. DDD itself still sees it; a new worker does not."""
+    h.on("mkdir -p /srv/nas; mount -t tmpfs -o size=200m tmpfs /srv/nas; mkdir -p /srv/keep; mount --bind /srv/nas /srv/keep")
+    h.ddd(backups="/srv/nas")
+    h.app("note", "note")
+    h.inside("note", "echo one > /data/f; head -c 3000000 /dev/urandom > /data/g")
+    good = h.back_up("note")
+    h.check("backup with the drive", good.get("ok"), good)
+    h.on("umount /srv/nas")
+    h.expect("the folder below is empty", h.on("ls -A /srv/nas"), "")
+    had = h.on("ls /srv/keep")
+    for how in ("pause", "stop", "live"):
+        r = h.back_up("note", quiesce=how)
+        h.check(f"{how}: no backup without the drive", not r.get("ok"), r)
+        h.check(f"{how}: and it says why", "not mounted" in r.get("error", "") or "restart DDD" in r.get("error", ""), r.get("error"))
+        h.expect(f"{how}: the container runs", h.state("note"), "true false")
+    h.expect("nothing is on the computer's own disk", h.on("find /srv/nas -type f"), "")
+    h.expect("no half archive is on the drive", h.on("ls /srv/keep"), had)
+    h.inside("note", "echo two > /data/f")
+    r = h.restore(good["archive_name"])
+    h.check("a restore without the drive fails and says why", not r.get("ok") and ("not mounted" in r.get("error", "") or "restart DDD" in r.get("error", "")), r.get("error"))
+    h.expect("and changes nothing", h.inside("note", "cat /data/f"), "two")
+    r = h.look(good["archive_name"])
+    h.check("an archive is not called damaged", h.api("GET", "/api/backups")["verified"].get(good["archive_name"]) is not False, r)
+    x = h.api("POST", "/api/restore/files?wait=true", {"archive_filename": good["archive_name"], "paths": ["data/volumes/data/f"], "replace": True})
+    h.check("nor can a single file be put back, and it says why", "restart DDD" in json.dumps(x), x)
+    h.on("mount --bind /srv/keep /srv/nas")
+    r = h.back_up("note")
+    h.check("with the same drive back it goes on without a restart", r.get("ok") and h.look(r["archive_name"]).get("ok"), r)
+    r = h.restore(good["archive_name"])
+    h.check("and restores", r.get("ok") and h.inside("note", "cat /data/f") == "one", r)
+    h.expect("nothing is left over", left_overs(h, "/srv/keep"), "")
+    h.helpers_gone()
+
+
+def case_key(h):
+    """A new encryption key. The old one stays for the old archives, until it is taken away."""
+    def new_key():
+        text = h.docker("run", "--rm", h.image, "keygen")
+        return next(w for w in text.split() if w.startswith("AGE-SECRET-KEY-1"))
+    old, new = new_key(), new_key()
+    with_keys = lambda *k: (h.on("mkdir -p /srv/key; cat > /srv/key/key", inp="\n".join(k).encode()), h.ddd("-v", "/srv/key:/key:ro", "-e", "DDD_ENCRYPTION_KEY_FILE=/key/key"))
+    h.app("notes", "notes")
+    h.inside("notes", "echo one > /data/f; head -c 3000000 /dev/urandom > /data/g")
+    h.app("shop-web", "web", "--label", "com.docker.compose.project=shop", "--label", "com.docker.compose.service=web")
+    h.inside("shop-web", "echo web > /data/f")
+    stack = lambda **o: h.api("POST", "/api/backup/stack?sync=1", {"stack": "shop", "containers": ["shop-web"], **o})
+    with_keys(old)
+    s = stack()
+    h.check("backup of a stack with the old key", s.get("ok"), s)
+    a = h.back_up("notes")
+    h.check("backup with the old key", a.get("ok"), a)
+    was = h.api("GET", "/api/health")["encryption"]
+
+    with_keys(new, old)
+    h.check("the new key encrypts", h.api("GET", "/api/health")["encryption"] != was, was)
+    h.inside("notes", "echo two > /data/f")
+    b = h.back_up("notes", style="changes")
+    h.check("a small backup after the change builds on the old one", b.get("ok") and b.get("base") == a["archive_name"], b)
+    h.out.append(f"        it builds on: {b.get('base')!r} {b.get('warnings')}")
+    t = stack(style="changes")
+    h.check("a small one of a stack", t.get("ok") and t.get("base") == s["archive_name"] and h.look(t["archive_name"]).get("ok"), t)
+    c = h.back_up("notes")
+    h.check("a full one", c.get("ok"), c)
+    for n, r in (("old", a), ("small", b), ("full", c)):
+        h.check(f"both keys: the {n} one opens", h.look(r["archive_name"]).get("ok"), h.look(r["archive_name"]))
+    r = h.restore(a["archive_name"])
+    h.check("both keys: the old one is restored", r.get("ok") and h.inside("notes", "cat /data/f") == "one", r)
+    r = h.restore(b["archive_name"])
+    h.check("both keys: the small one is restored", r.get("ok") and h.inside("notes", "cat /data/f") == "two", r)
+
+    with_keys(new)
+    h.check("only the new key: the full one opens", h.look(c["archive_name"]).get("ok"), h.look(c["archive_name"]))
+    r = h.restore(c["archive_name"])
+    h.check("and is restored", r.get("ok"), r)
+    h.inside("notes", "echo three > /data/f")
+    for n, r in (("stack", s), ("small stack", t)):
+        x = h.look(r["archive_name"])
+        h.check(f"only the new key: the {n} is refused with a hint", not x.get("ok") and "key" in json.dumps(x).lower(), x)
+    for n, r in (("old", a), ("small", b)):
+        x = h.look(r["archive_name"])
+        h.check(f"only the new key: the {n} one is refused with a hint", not x.get("ok") and "key" in json.dumps(x).lower(), x)
+        x = h.restore(r["archive_name"])
+        h.check(f"and not restored ({n})", not x.get("ok") and "key" in x.get("error", "").lower() and h.inside("notes", "cat /data/f") == "three", x)
+    d = h.back_up("notes", style="changes")
+    h.check("the next small one needs only the new key", d.get("ok") and h.look(d["archive_name"]).get("ok"), d)
+    r = h.restore(d["archive_name"])
+    h.check("and is restored", r.get("ok") and h.inside("notes", "cat /data/f") == "three", r)
+    for path, n in (("/api/restore/stack/preflight", t), ("/api/restore/preflight", b)):
+        x = h.api("POST", path, {"archive_filename": n["archive_name"]})
+        h.check(f"{path} says that the key is missing", not x.get("ok") and "key" in x.get("error", ""), x)
+    h.check("no archive is called damaged", h.api("GET", "/api/health").get("backups_ok"), h.api("GET", "/api/health"))
+    # Damage to what is locked can be seen without the key.
+    h.docker("run", "--rm", "-v", "ddd_backups:/b", "alpine:3.19", "sh", "-c", f"cp -p /b/{a['archive_name']} /b/kept; truncate -s 1500 /b/{a['archive_name']}")
+    x = h.look(b["archive_name"])
+    h.check("a small one whose locked full one is cut off is damaged", not x.get("ok") and not x.get("locked") and "not the file" in x.get("error", ""), x)
+    h.check("and health says so", not h.api("GET", "/api/health").get("backups_ok"), h.api("GET", "/api/health"))
+    h.docker("run", "--rm", "-v", "ddd_backups:/b", "alpine:3.19", "mv", "/b/kept", f"/b/{a['archive_name']}")
+    with_keys(old)
+    h.check("the new ones do not open with the old key", not h.look(c["archive_name"]).get("ok"), "")
+    h.expect("no key is in the backup folder", h.docker("run", "--rm", "-v", "ddd_backups:/b", "alpine:3.19", "sh", "-c", "grep -rl AGE-SECRET /b || true"), "")
+    h.helpers_gone()
+
+
+SHOP = """
+create database shop; use shop;
+create table people(id int primary key auto_increment, name varchar(50), extra json, photo blob, born date default null) engine=InnoDB default charset=utf8mb4;
+insert into people(name, extra, photo) values ('Ada 🦊 Ünï', '{"a": [1, 2]}', x'00ff0a0d27'), ('O''Hara', null, null);
+create table orders(id int primary key, who int, foreign key (who) references people(id));
+insert into orders values (1, 1);
+create view names as select name from people;
+create procedure hello() select 'hi' as greeting;
+create function twice(n int) returns int deterministic return n * 2;
+create trigger shout before insert on people for each row set new.name = upper(new.name);
+create event tidy on schedule every 1 day do delete from orders where id < 0;
+create user 'app'@'%' identified by 'app-pw'; grant select, insert, execute on shop.* to 'app'@'%';
+"""
+
+
+def database_case(image, client, prefix):
+    def case(h):
+        """Backup and restore of a server with users, views, routines, triggers and events."""
+        def sql(name, q, user="root", pw="root pw\"$x", check=True):
+            return h.docker("exec", "-i", "-e", f"MYSQL_PWD={pw}", name, client, f"-u{user}", "-h127.0.0.1", "--default-character-set=utf8mb4", "-N", inp=q.encode(), check=check)
+
+        def is_all_there(name, how):
+            wait(name, lambda: sql(name, "select 1") == "1", 180)
+            for what, q, want in (
+                ("rows", "select name, hex(photo) from shop.people order by id", "Ada 🦊 Ünï\t00FF0A0D27\nO'Hara\tNULL"),
+                ("JSON", "select json_extract(extra, '$.a[1]') from shop.people where id = 1", "2"),
+                ("orders", "select count(*) from shop.orders", "1"),
+                ("the view", "select count(*) from shop.names", "2"),
+                ("the procedure", "call shop.hello()", "hi"),
+                ("the function", "select shop.twice(21)", "42"),
+                ("the event", "select event_name from information_schema.events where event_schema = 'shop'", "tidy"),
+            ):
+                h.expect(f"{how}: {what}", sql(name, q, check=False), want)
+            h.expect(f"{how}: the user and its rights", sql(name, "insert into shop.people(name) values ('eve'); select name from shop.people order by id desc limit 1", "app", "app-pw", check=False), "EVE")
+            sql(name, "delete from shop.people where name = 'EVE'")
+
+        h.ddd()
+        h.docker("run", "-d", "--name", "db", "-v", "data:/var/lib/mysql", "-e", f"{prefix}_ROOT_PASSWORD=root pw\"$x", image)
+        wait("the database", lambda: sql("db", "select 1") == "1", 180)
+        sql("db", SHOP)
+        r = h.back_up("db")
+        h.check("backup", r.get("ok") and r.get("status") == "complete", r)
+        h.check("the version is known", r.get("db_version", "").startswith(image.split(":")[1]), r.get("db_version"))
+        h.out.append(f"        how: {r.get('db_method')} | {r.get('warnings')}")
+        arc = r["archive_name"]
+        h.check("the archive is in order", h.look(arc).get("ok"), h.look(arc))
+        for source in ("dump", "files"):
+            sql("db", "drop database if exists shop; drop user if exists 'app'@'%'")
+            x = h.restore(arc, db_source=source)
+            h.check(f"restore from the {source}", x.get("ok") and bool(x.get("db_imported")) == (source == "dump"), x)
+            is_all_there("db", source)
+        h.docker("rm", "-f", "db")
+        h.docker("volume", "rm", "data")
+        x = h.restore(arc)
+        h.check("restore where nothing is", x.get("ok"), x)
+        is_all_there("db", "from nothing")
+        h.docker("restart", "db")
+        is_all_there("db", "after a restart")
+        x = h.api("POST", "/api/restore/execute?sync=1", {"archive_filename": arc, "mode": "sandbox", "target_name": "copy"})
+        h.check("a copy beside it", x.get("ok"), x)
+        is_all_there("copy", "copy")
+        h.helpers_gone()
+    return case
+
+
+def case_arm64(h):
+    """The image for ARM, usually emulated: a backup, a check and restores, encrypted and not."""
+    h.expect("this is the image for ARM", h.docker("image", "inspect", "-f", "{{.Architecture}}", h.image), "arm64")
+    key = next(w for w in h.docker("run", "--rm", h.image, "keygen").split() if w.startswith("AGE-SECRET-KEY-1"))
+    h.docker("run", "-d", "--name", "pg", "-v", "pg:/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=x", "postgres:15-alpine")
+    sql = lambda q: h.docker("exec", "pg", "psql", "-h", "127.0.0.1", "-U", "postgres", "-Atc", q, check=False)
+    wait("postgres", lambda: sql("select 1") == "1")
+    sql("create table t(v text); insert into t values ('saved')")
+    h.app("app", "app")
+    h.inside("app", "cd /data; head -c 20000000 /dev/urandom > big; seq 200000 > numbers; mkdir d; echo x > 'd/ünï name'; ln -s big link; chown 1000:1001 numbers; chmod 640 numbers")
+    facts = "cd /data; find . | sort | xargs -d '\\n' stat -c '%n %a %u:%g %N'; sha256sum big numbers d/*"
+    want = h.inside("app", facts)
+    for how in ("plain", "encrypted"):
+        h.ddd(*(("-e", f"DDD_ENCRYPTION_KEY={key}") if how == "encrypted" else ()))
+        r = h.back_up("app")
+        h.check(f"{how}: backup", r.get("ok") and r["archive_name"].endswith(".age") == (how == "encrypted"), r)
+        h.check(f"{how}: the archive is in order", h.look(r["archive_name"]).get("ok"), h.look(r["archive_name"]))
+        h.inside("app", "echo changed > /data/numbers; rm /data/link; echo more > /data/more")
+        small = h.back_up("app", style="changes")
+        h.check(f"{how}: a small one", small.get("ok") and small.get("base") == r["archive_name"], small)
+        x = h.restore(r["archive_name"])
+        h.check(f"{how}: restore", x.get("ok"), x)
+        h.expect(f"{how}: every file is as it was", h.inside("app", facts), want)
+        x = h.restore(small["archive_name"])
+        h.check(f"{how}: restore of the small one", x.get("ok") and h.inside("app", "cat /data/numbers /data/more") == "changed\nmore", x)
+        h.restore(r["archive_name"])
+        p = h.back_up("pg")
+        h.check(f"{how}: backup of a database", p.get("ok") and p.get("status") == "complete", p)
+        sql("insert into t values ('later')")
+        x = h.restore(p["archive_name"], db_source="dump")
+        h.check(f"{how}: restore of a database", x.get("ok") and x.get("db_imported"), x)
+        wait("postgres", lambda: sql("select 1") == "1")
+        h.expect(f"{how}: it has what was saved", sql("select string_agg(v, ',') from t"), "saved")
+        if how == "plain":
+            for n in (r, small, p):
+                h.api("DELETE", f"/api/backups/{n['archive_name']}")
+    h.helpers_gone()
+
+
+CASES = {
+    "disk": (case_disk, []),
+    "target_disk": (case_target_disk, []),
+    "drive": (case_drive, []),
+    "key": (case_key, []),
+    "mysql80": (database_case("mysql:8.0", "mysql", "MYSQL"), ["mysql:8.0"]),
+    "mysql84": (database_case("mysql:8.4", "mysql", "MYSQL"), ["mysql:8.4"]),
+    "mariadb11": (database_case("mariadb:11", "mariadb", "MARIADB"), ["mariadb:11"]),
+    "arm64": (case_arm64, ["postgres:15-alpine"]),
+}
+
+
+def run(name, port):
+    case, images = CASES[name]
+    h, t0 = None, time.time()
+    try:
+        h = Host(name, port, [ARM_IMAGE if name == "arm64" else IMAGE, "alpine:3.19", *images])
+        case(h)
+    except Exception as e:
+        RESULTS.append((f"{name} ran to the end", False))
+        with PRINTING:
+            print(f"  FAIL  {name} ran to the end   <- {str(e)[:1200]}", flush=True)
+    finally:
+        with PRINTING:
+            print(f"== {name}   [{time.time() - t0:.0f} s]", *(h.out if h else []), sep="\n", flush=True)
+        if not os.environ.get("DDD_KEEP"):
+            sh("docker", "rm", "-fv", f"ddd-edge-{name}", check=False)
+
+
+def main():
+    todo = sys.argv[1:] or list(CASES)
+    # Not more than four at once: three of them run a big database server.
+    with ThreadPoolExecutor(4) as pool:
+        for n in todo:
+            pool.submit(run, n, 18110 + list(CASES).index(n))
+    bad = [n for n, ok in RESULTS if not ok]
+    print(f"\n{len(RESULTS) - len(bad)} of {len(RESULTS)} edge checks passed")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

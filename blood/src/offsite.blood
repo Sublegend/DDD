@@ -1,0 +1,883 @@
+namespace ddd.offsite;
+
+// Copies of the archives in a bucket of any S3 service (AWS, Backblaze B2, Cloudflare R2, Wasabi, MinIO …), or in a
+// folder on a WebDAV server. What to copy, and when, is the same for both; `ddd.webdav` has the requests of the second.
+//
+// A copy is never overwritten and needs no right to delete, so the bucket can be locked (Object Lock) and the access key
+// can be one that only adds. The names in the bucket are those in the backup folder, which is enough to restore on an
+// empty computer: nothing else has to be known. What `.ddd/offsite.json` holds is only a note of what is there already.
+
+/// Up to this size a file goes up in one request.
+const WHOLE_BYTES: u64 = 67108864u64
+const PART_BYTES: u64 = 16777216u64
+const MAX_PARTS: u64 = 9000u64 // S3 allows 10000
+
+const LOOK_AGAIN_SECS: u64 = 86400u64
+
+/// Where the copies go.
+pub struct Place {
+    is_set: bool,
+    dav: bool = false, // a folder on a WebDAV server, whose login is in `key_id` and `secret`
+    error: str, // why it cannot be used
+    address: ddd.outbound.Address,
+    bucket: str,
+    area: str, // the region
+    prefix: str, // "" or it ends in "/"
+    key_id: str,
+    secret: str,
+    ca_file: str,
+}
+
+@derive(std.Json)
+pub struct Copy {
+    name: str,
+    size: u64,
+    epoch: u64 = 0u64, // when the backup was made
+}
+
+/// A large file on its way. After a break it goes on where it was.
+@derive(std.Json)
+pub struct Half {
+    name: str = "",
+    size: u64 = 0u64,
+    upload_id: str = "",
+    part_bytes: u64 = 0u64,
+    etags: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Refused {
+    name: str,
+    why: str,
+}
+
+@derive(std.Json)
+pub struct Memory {
+    place: str = "",            // what the rest is about
+    copies: Vec<Copy> = [],
+    half: Half = Half {},
+    refused: Vec<Refused> = [], // archives that cannot be copied
+    to_delete: Vec<str> = [],   // deleted here by the rules of a job, and there next
+    configs: Vec<Copy> = [],    // copies of the jobs and settings, the newest first
+    config_sent: str = "",      // the fingerprint of the last one that DDD put there
+    looked: u64 = 0u64,         // when `copies` was last read from the bucket
+    fails: u64 = 0u64,          // in a row
+    lasting: bool = false,      // trying again will not help on its own
+    error: str = "",
+    next_try: u64 = 0u64,
+    told: bool = false,         // the user got a message about it
+}
+
+// ---------------------------------------------------------------- settings
+
+/// The region that the address of a service names, as far as DDD knows the service.
+pub fn guess_region(address: str) -> str {
+    let host = ddd.golden_record.ascii_lower(address)
+    let w = host.split(".")
+    if host.ends_with(".r2.cloudflarestorage.com") { return "auto" }
+    if w.len() >= 5u64 && w[0u64] == "s3" && w[1u64] == "dualstack" { return w[2u64].clone() }
+    if w.len() >= 4u64 && w[0u64] == "s3" { for end in [".amazonaws.com", ".amazonaws.com.cn", ".backblazeb2.com", ".wasabisys.com", ".scw.cloud"] { if host.ends_with(end) { return w[1u64].clone() } } }
+    if w.len() == 3u64 && (host.ends_with(".your-objectstorage.com") || host.ends_with(".digitaloceanspaces.com")) { return w[0u64].clone() }
+    "us-east-1"
+}
+
+/// All of it, checked. `endpoint` may be empty for AWS.
+pub fn place_of(endpoint: str, bucket: str, area: str, prefix: str, key_id: str, secret: str, ca_file: str) -> Place {
+    let p = Place { is_set: false, error: "", address: ddd.outbound.Address { secure: true, host: "", port: 443u16, path: "/" }, bucket: bucket.trim(), area: area.trim(), prefix: "", key_id: key_id.trim(), secret: secret.trim(), ca_file: ca_file.clone() }
+    if endpoint.trim().is_empty() && p.bucket.is_empty() && p.key_id.is_empty() && p.secret.is_empty() { return p }
+    p.is_set = true
+    let url = endpoint.trim()
+    if url.is_empty() { url = "https://s3.${if p.area.is_empty() { "us-east-1" } else { p.area.clone() }}.amazonaws.com" }
+    if !url.contains("://") { url = "https://${url}" }
+    match ddd.outbound.parse_address(url) {
+        .Some(a) => { p.address = a }
+        .None => { p.error = "DDD_S3_ENDPOINT is not an address such as https://s3.eu-central-1.amazonaws.com"; return p }
+    }
+    if p.address.path != "/" { p.error = "DDD_S3_ENDPOINT must be the address of the service alone. The bucket goes into DDD_S3_BUCKET"; return p }
+    if p.area.is_empty() { p.area = guess_region(p.address.host) }
+    if p.bucket.is_empty() { p.error = "DDD_S3_BUCKET is not set"; return p }
+    if p.bucket.contains("/") || p.bucket.contains(" ") { p.error = "DDD_S3_BUCKET must be the name of a bucket. A folder in it goes into DDD_S3_PREFIX"; return p }
+    if p.key_id.is_empty() { p.error = "DDD_S3_ACCESS_KEY is not set"; return p }
+    if p.secret.is_empty() { p.error = "DDD_S3_SECRET_KEY is not set"; return p }
+    if !ddd.outbound.is_header_text(p.key_id) || !ddd.outbound.is_header_text(p.area) { p.error = "DDD_S3_ACCESS_KEY or DDD_S3_REGION holds characters that it must not"; return p }
+    let parts = Vec.new<str>()
+    for one in prefix.split("/") { if !one.trim().is_empty() { parts.push(one.trim()) } }
+    if !parts.is_empty() { p.prefix = "${std.text.join(parts, "/")}/" }
+    p
+}
+
+pub fn Place.from_env(ca_file: str) -> Place needs { std.sys.Env, std.sys.Fs } {
+    let (user, bad_user) = ddd.crypt.secret_setting("DDD_WEBDAV_USER")
+    let (password, bad_password) = ddd.crypt.secret_setting("DDD_WEBDAV_PASSWORD")
+    let dav = ddd.webdav.place_of(std.sys.Env.var("DDD_WEBDAV_URL") ?? "", user, password, ca_file)
+    if !bad_user.is_empty() || !bad_password.is_empty() {
+        dav.is_set = true
+        dav.error = if bad_user.is_empty() { bad_password } else { bad_user }
+    }
+    let (key_id, bad_id) = ddd.crypt.secret_setting("DDD_S3_ACCESS_KEY")
+    let (secret, bad_secret) = ddd.crypt.secret_setting("DDD_S3_SECRET_KEY")
+    let p = place_of(std.sys.Env.var("DDD_S3_ENDPOINT") ?? "", std.sys.Env.var("DDD_S3_BUCKET") ?? "", std.sys.Env.var("DDD_S3_REGION") ?? "", std.sys.Env.var("DDD_S3_PREFIX") ?? "ddd/", key_id, secret, ca_file)
+    if !bad_id.is_empty() || !bad_secret.is_empty() {
+        p.is_set = true
+        p.error = if bad_id.is_empty() { bad_secret } else { bad_id }
+    }
+    if !dav.is_set { return p }
+    if p.is_set { dav.error = "Both an S3 bucket (DDD_S3_…) and a WebDAV folder (DDD_WEBDAV_…) are set. Use only one" }
+    dav
+}
+
+pub fn Place.usable(p: Place) -> bool { p.is_set && p.error.is_empty() }
+
+/// What the user sees of it.
+pub fn Place.label(p: Place) -> str { if p.is_set && p.dav { return "${p.address.host_header()}${p.address.path}/" }
+    if p.is_set { "${p.address.host_header()}/${p.bucket}/${p.prefix}" } else { "" } }
+
+// ---------------------------------------------------------------- MD5, which S3 asks for in locked buckets
+
+const MD5_K: [u32; 64] = [
+    3614090360u32, 3905402710u32, 606105819u32, 3250441966u32, 4118548399u32, 1200080426u32, 2821735955u32, 4249261313u32,
+    1770035416u32, 2336552879u32, 4294925233u32, 2304563134u32, 1804603682u32, 4254626195u32, 2792965006u32, 1236535329u32,
+    4129170786u32, 3225465664u32, 643717713u32, 3921069994u32, 3593408605u32, 38016083u32, 3634488961u32, 3889429448u32,
+    568446438u32, 3275163606u32, 4107603335u32, 1163531501u32, 2850285829u32, 4243563512u32, 1735328473u32, 2368359562u32,
+    4294588738u32, 2272392833u32, 1839030562u32, 4259657740u32, 2763975236u32, 1272893353u32, 4139469664u32, 3200236656u32,
+    681279174u32, 3936430074u32, 3572445317u32, 76029189u32, 3654602809u32, 3873151461u32, 530742520u32, 3299628645u32,
+    4096336452u32, 1126891415u32, 2878612391u32, 4237533241u32, 1700485571u32, 2399980690u32, 4293915773u32, 2240044497u32,
+    1873313359u32, 4264355552u32, 2734768916u32, 1309151649u32, 4149444226u32, 3174756917u32, 718787259u32, 3951481745u32,
+]
+const MD5_R: [u32; 16] = [7u32, 12u32, 17u32, 22u32, 5u32, 9u32, 14u32, 20u32, 4u32, 11u32, 16u32, 23u32, 6u32, 10u32, 15u32, 21u32]
+
+/// The library only has it for data that is in memory as a whole.
+pub struct Md5 {
+    a: u32, b: u32, c: u32, d: u32,
+    rest: std.bytes.Bytes, // less than a block
+    len: u64,
+}
+
+pub fn Md5.new() -> Md5 { Md5 { a: 1732584193u32, b: 4023233417u32, c: 2562383102u32, d: 271733878u32, rest: std.bytes.Bytes.with_capacity(64u64), len: 0u64 } }
+
+fn Md5.block(mut h: Md5, data: [u8], at: u64) {
+    let m = [0u32; 16]
+    for i in 0u64..16u64 {
+        let o = at + i * 4u64
+        m[i] = data[o].to_u32() | (data[o + 1u64].to_u32() << 8u32) | (data[o + 2u64].to_u32() << 16u32) | (data[o + 3u64].to_u32() << 24u32)
+    }
+    let (a, b, c, d) = (h.a, h.b, h.c, h.d)
+    for i in 0u64..64u64 {
+        let round = i / 16u64
+        let (f, g) = if round == 0u64 { ((b & c) | ((b ^ 4294967295u32) & d), i) }
+            else if round == 1u64 { ((d & b) | ((d ^ 4294967295u32) & c), (5u64 * i + 1u64) % 16u64) }
+            else if round == 2u64 { (b ^ c ^ d, (3u64 * i + 5u64) % 16u64) }
+            else { (c ^ (b | (d ^ 4294967295u32)), (7u64 * i) % 16u64) }
+        let sum = a.wrapping_add(f).wrapping_add(MD5_K[i]).wrapping_add(m[g])
+        a = d
+        d = c
+        c = b
+        b = b.wrapping_add(sum.rotate_left(MD5_R[round * 4u64 + i % 4u64]))
+    }
+    h.a = h.a.wrapping_add(a)
+    h.b = h.b.wrapping_add(b)
+    h.c = h.c.wrapping_add(c)
+    h.d = h.d.wrapping_add(d)
+}
+
+pub fn Md5.update(mut h: Md5, data: [u8]) {
+    h.len = h.len + data.len()
+    let at: u64 = 0u64
+    if !h.rest.is_empty() {
+        let want = 64u64 - h.rest.len()
+        let n = if data.len() < want { data.len() } else { want }
+        h.rest.push_bytes(data[0u64..n])
+        at = n
+        if h.rest.len() < 64u64 { return }
+        let full = std.mem.replace(mut h.rest, std.bytes.Bytes.with_capacity(64u64))
+        h.block(full.view_of(), 0u64)
+    }
+    while at + 64u64 <= data.len() {
+        h.block(data, at)
+        at = at + 64u64
+    }
+    h.rest.push_bytes(data[at..data.len()])
+}
+
+pub fn Md5.finish(mut h: Md5) -> std.bytes.Bytes {
+    let bits = h.len * 8u64
+    let pad = std.bytes.Bytes.with_capacity(72u64)
+    pad.push_byte(128u8)
+    while (h.len + pad.len()) % 64u64 != 56u64 { pad.push_byte(0u8) }
+    for i in 0u64..8u64 { pad.push_byte(((bits >> (i * 8u64)) & 255u64).to_u8()) }
+    h.update(pad.view_of())
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for v in [h.a, h.b, h.c, h.d] { out.push_u32_le(v) }
+    out
+}
+
+// ---------------------------------------------------------------- one signed request
+
+/// Everything but letters, digits and "-._~" as %XX, the way that signatures want it.
+pub fn encoded(s: str, keep_slash: bool) -> str {
+    let hex = "0123456789ABCDEF"
+    let sb: [u8] = s
+    let b = std.bytes.Bytes.with_capacity(sb.len() + 16u64)
+    for i in 0u64..sb.len() {
+        let c = sb[i]
+        if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8 || (keep_slash && c == 47u8) { b.push_byte(c); continue }
+        b.push_byte(37u8)
+        b.push_byte(hex.byte((c >> 4u8).to_u64()))
+        b.push_byte(hex.byte((c & 15u8).to_u64()))
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+fn sha_hex(s: str) -> str {
+    let h = std.crypto.Sha256.new()
+    let sb: [u8] = s
+    h.update(sb)
+    ddd.posix.hex_encode_32(h.finish())
+}
+
+/// "20130524T000000Z"
+pub fn amz_time(epoch: u64) -> str {
+    let iso = ddd.posix.format_epoch_iso(epoch)
+    let v: view str = std.text.replace(std.text.replace(iso, "-", ""), ":", "")[0u64..15u64]
+    "${v}Z"
+}
+
+/// The Authorization header of AWS Signature Version 4. `headers` are all that get signed, names in lower case.
+/// `path` and `query` are encoded already, `query` in order.
+pub fn authorization(p: Place, method: str, path: str, query: str, headers: Vec<(str, str)>, payload_hash: str, time: str) -> str {
+    let sorted = headers.clone()
+    sorted.sort_by { (a: (str, str), b: (str, str)) -> std.Ordering => a.0.cmp(b.0) }
+    let names = Vec.new<str>()
+    let lines = ""
+    for (k, v) in sorted {
+        names.push(k.clone())
+        lines = "${lines}${k}:${v.trim()}\n"
+    }
+    let signed = std.text.join(names, ";")
+    let day: view str = time[0u64..8u64]
+    let scope = "${day}/${p.area}/s3/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n${time}\n${scope}\n${sha_hex("${method}\n${path}\n${query}\n${lines}\n${signed}\n${payload_hash}")}"
+    let first: [u8] = "AWS4${p.secret}"
+    let db: [u8] = day
+    let key = std.crypto.hmac_sha256(first, db)
+    for step in [p.area.clone(), "s3", "aws4_request", text] {
+        let s: [u8] = step
+        key = std.crypto.hmac_sha256(key, s)
+    }
+    "AWS4-HMAC-SHA256 Credential=${p.key_id}/${scope},SignedHeaders=${signed},Signature=${ddd.posix.hex_encode_32(key)}"
+}
+
+struct Ask {
+    method: str,
+    key: str = "",               // "" for the bucket itself
+    query: Vec<(str, str)> = [], // in order
+    body: str = "",
+    file: Option<ddd.outbound.FilePart> = .None,
+    range_from: u64 = 0u64,
+    into: str = "",
+}
+
+fn b64(b: std.bytes.Bytes) -> str { std.enc.base64_str(b.view_of(), std.enc.Base64.Standard) }
+
+/// The SHA-256 and the MD5 of a piece of a file.
+fn sums_of(f: ddd.outbound.FilePart) -> Option<(str, str)> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(f.path, std.sys.OpenHow.Read)?) } catch { _ => .None }
+    let .Some(fd) = opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sha = std.crypto.Sha256.new()
+    let md = Md5.new()
+    let buf = std.bytes.Bytes.with_capacity(262144u64)
+    let at: u64 = 0u64
+    while at < f.len {
+        buf.clear()
+        let want = if f.len - at < 262144u64 { f.len - at } else { 262144u64 }
+        let n = try { std.sys.Fs.read_at(fd, f.from + at, want, mut buf)? } catch { _ => 0u64 }
+        if n == 0u64 { return .None }
+        sha.update(buf.view_of())
+        md.update(buf.view_of())
+        at = at + n
+    }
+    .Some((ddd.posix.hex_encode_32(sha.finish()), b64(md.finish())))
+}
+
+fn ask(p: Place, roots: tls.TrustStore, r: Ask, tell: |u64| -> bool) -> ddd.outbound.Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let time = amz_time(ddd.posix.now_epoch_secs())
+    let headers = Vec.new<(str, str)>()
+    let hash = sha_hex(r.body)
+    if r.file is .Some(f) {
+        match sums_of(f) {
+            .Some((sha, md)) => { hash = sha; headers.push(("content-md5", md)) }
+            .None => return ddd.outbound.failed("${f.path} cannot be read"),
+        }
+    } else if !r.body.is_empty() {
+        let md = Md5.new()
+        let bb: [u8] = r.body
+        md.update(bb)
+        headers.push(("content-md5", b64(md.finish())))
+    }
+    headers.push(("x-amz-content-sha256", hash.clone()))
+    headers.push(("x-amz-date", time.clone()))
+    if r.range_from > 0u64 { headers.push(("range", "bytes=${r.range_from}-")) }
+    let path = "/${encoded(p.bucket, false)}${if r.key.is_empty() { "" } else { "/${encoded(r.key, true)}" }}"
+    let words = Vec.new<str>()
+    for (k, v) in r.query { words.push("${encoded(k, false)}=${encoded(v, false)}") }
+    let query = std.text.join(words, "&")
+    let signed = headers.clone()
+    signed.push(("host", p.address.host_header()))
+    headers.push(("authorization", authorization(p, r.method, path, query, signed, hash, time)))
+    let to = p.address.clone()
+    to.path = if query.is_empty() { path } else { "${path}?${query}" }
+    ddd.outbound.call(ddd.outbound.Call { method: r.method.clone(), address: to, headers: move headers, body: r.body.clone(), file: r.file.clone(), into: r.into.clone(), into_at: r.range_from }, roots, tell)
+}
+
+// ---------------------------------------------------------------- answers
+
+/// The character that `&name;` or `&#number;` stands for, as UTF-8. Nothing when it is none that XML knows.
+fn push_reference(mut out: std.bytes.Bytes, name: str) -> bool {
+    for (known, c) in [("lt", 60u8), ("gt", 62u8), ("quot", 34u8), ("apos", 39u8), ("amp", 38u8)] {
+        if name == known { out.push_byte(c); return true }
+    }
+    if !name.starts_with("#") || name.len() > 12u64 { return false }
+    let hex = name.starts_with("#x") || name.starts_with("#X")
+    let digits: view str = if hex { name[2u64..name.len()] } else { name[1u64..name.len()] }
+    let n = try { std.num.parse_u64_radix(digits.to_owned(), if hex { 16u8 } else { 10u8 })? } catch { _ => return false }
+    if n == 0u64 || n > 1114111u64 || (n >= 55296u64 && n <= 57343u64) { return false }
+    if n < 128u64 { out.push_byte(n.to_u8()); return true }
+    if n < 2048u64 { out.push_byte((192u64 + n / 64u64).to_u8()) } else {
+        if n < 65536u64 { out.push_byte((224u64 + n / 4096u64).to_u8()) } else {
+            out.push_byte((240u64 + n / 262144u64).to_u8())
+            out.push_byte((128u64 + n / 4096u64 % 64u64).to_u8())
+        }
+        out.push_byte((128u64 + n / 64u64 % 64u64).to_u8())
+    }
+    out.push_byte((128u64 + n % 64u64).to_u8())
+    true
+}
+
+pub fn unescaped(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pieces = s.split("&")
+    out.push_str(pieces[0u64])
+    for i in 1u64..pieces.len() {
+        let (name, after) = try { let p = pieces[i].split_once(";")?; (p.before.clone(), p.after.clone()) } catch { _ => ("", "") }
+        if push_reference(mut out, name) { out.push_str(after) } else { out.push_str("&"); out.push_str(pieces[i]) }
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+/// What comes after each opening <name>, up to the next one. The tag may have attributes and spaces in it.
+fn after_tags(xml: str, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let pieces = xml.split("<${name}")
+    for i in 1u64..pieces.len() {
+        let b: [u8] = pieces[i]
+        // <KeyCount> is not a <Key>
+        if b.is_empty() || !(b[0u64] == 62u8 || b[0u64] == 47u8 || b[0u64] == 32u8 || (b[0u64] >= 9u8 && b[0u64] <= 13u8)) { continue }
+        let p = try { pieces[i].split_once(">")? } catch { _ => continue }
+        out.push(if p.before.ends_with("/") { "" } else { p.after.clone() })
+    }
+    out
+}
+
+/// The text of the first <name> in a piece of XML; empty when there is none.
+pub fn tag(xml: str, name: str) -> str {
+    let after = after_tags(xml, name)
+    if after.is_empty() { return "" }
+    let inner = try { after[0u64].split_once("</${name}")?.before } catch { _ => return "" }
+    unescaped(inner)
+}
+
+/// What went wrong, and whether it stays wrong until somebody changes something.
+pub fn trouble(a: ddd.outbound.Answer, p: Place) -> (str, bool) {
+    if p.dav { return ddd.webdav.trouble(a, p) }
+    if a.status == 0u64 { return (a.error.clone(), false) }
+    let code = tag(a.body, "Code")
+    let lasting = a.status >= 300u64 && a.status < 500u64 && a.status != 408u64 && a.status != 429u64
+    let why = if code == "SignatureDoesNotMatch" { "the secret key does not belong to the access key" }
+        else if code == "InvalidAccessKeyId" || code == "InvalidAccessKey" { "the access key is not known there" }
+        else if code == "NoSuchBucket" { "there is no bucket '${p.bucket}'" }
+        else if code == "RequestTimeTooSkewed" { "the clock of this computer is wrong" }
+        else if code == "AuthorizationHeaderMalformed" || code == "PermanentRedirect" || a.status == 301u64 {
+            let right = tag(a.body, "Region")
+            "the bucket is not in the region '${p.area}'. Set DDD_S3_REGION${if right.is_empty() { "" } else { " to ${ddd.posix.clip(right, 60u64)}" }}"
+        }
+        else if code == "AccessDenied" || a.status == 403u64 { "the access key is not allowed to do this. It needs the rights to list the bucket and to read and write files" }
+        else {
+            let said = tag(a.body, "Message")
+            "the answer was ${a.status}${if code.is_empty() { "" } else { " ${ddd.posix.clip(code, 80u64)}" }}${if said.is_empty() { "" } else { ": ${ddd.posix.clip(said, 200u64)}" }}"
+        }
+    ("${p.address.host}: ${why}", lasting)
+}
+
+/// When the backup was made, as its name says. 0 when the name does not say it.
+pub fn made_at(name: str) -> u64 {
+    let end = ddd.posix.archive_ending(name)
+    let stem: view str = name[0u64..(name.len() - end.len())]
+    let words = stem.to_owned().split("~")[0u64].split("_")
+    let last = words[words.len() - 1u64]
+    if words.len() < 2u64 || last.len() < 9u64 || last.len() > 11u64 { return 0u64 }
+    try { std.num.parse_u64(last)? } catch { _ => 0u64 }
+}
+
+/// Put a file from a listing where it belongs, if its name is one that DDD could have given. `changed`: when it was last
+/// written there, for archives whose name does not say when they were made.
+pub fn sort_in(mut copies: Vec<Copy>, mut configs: Vec<Copy>, name: str, size: u64, changed: u64) {
+    if ddd.config.made_at(name) > 0u64 { configs.push(Copy { name: name.clone(), size: size, epoch: ddd.config.made_at(name) }); return }
+    if !ddd.posix.is_archive_name(name) { return }
+    if !name.starts_with("stack_") && !ddd.posix.archive_ending(name).starts_with(".tar.gz") { return }
+    let epoch = made_at(name)
+    copies.push(Copy { name: name.clone(), size: size, epoch: if epoch == 0u64 { changed } else { epoch } })
+}
+
+/// One page of a listing: the archives in it, and where the next page starts. A name from outside only counts when it
+/// is one that DDD could have given.
+pub fn read_page(xml: str, prefix: str) -> Result<(Vec<Copy>, Vec<Copy>, str), str> {
+    // A proxy can answer with a page of its own. Taken for an empty bucket, it would send every archive again.
+    if after_tags(xml, "ListBucketResult").is_empty() { return .Err("the answer is not a list of files") }
+    let out = Vec.new<Copy>()
+    let configs = Vec.new<Copy>()
+    for piece in after_tags(xml, "Contents") {
+        let key = tag(piece, "Key")
+        if !key.starts_with(prefix) { continue }
+        let v: view str = key[prefix.len()..key.len()]
+        let size = try { std.num.parse_u64(tag(piece, "Size").trim())? } catch { _ => continue }
+        let t = try { std.time.parse_rfc3339(tag(piece, "LastModified").trim())?.ns / 1000000000i64 } catch { _ => 0i64 }
+        sort_in(mut out, mut configs, v.to_owned(), size, if t > 0i64 { t.to_u64() } else { 0u64 })
+    }
+    let next = ""
+    if tag(xml, "IsTruncated").trim() == "true" {
+        next = tag(xml, "NextContinuationToken")
+        if next.is_empty() { return .Err("the list of files breaks off, and the answer does not say how it goes on") }
+    }
+    .Ok((move out, move configs, next))
+}
+
+pub fn load_roots(p: Place) -> (tls.TrustStore, str) needs { std.sys.Fs } {
+    if p.address.secure { ddd.outbound.load_roots(p.ca_file) } else { (tls.TrustStore.new(), "") }
+}
+
+fn go_on(_: u64) -> bool { true }
+
+pub struct Listing {
+    copies: Vec<Copy>, // newest first
+    configs: Vec<Copy>,
+    error: str,
+    lasting: bool,
+}
+
+/// Every archive that is there.
+pub fn list(p: Place, roots: tls.TrustStore) -> Listing needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let l = if p.dav { ddd.webdav.list(p, roots) } else { Listing { copies: [], configs: [], error: "", lasting: false } }
+    let next = ""
+    for _ in 0u64..(if p.dav { 0u64 } else { 1000u64 }) {
+        let q = Vec.new<(str, str)>()
+        if !next.is_empty() { q.push(("continuation-token", next.clone())) }
+        q.push(("delimiter", "/"))
+        q.push(("list-type", "2"))
+        q.push(("prefix", p.prefix.clone()))
+        let a = ask(p, roots, Ask { method: "GET", query: move q }, go_on)
+        if !a.is_ok() {
+            let (why, lasting) = trouble(a, p)
+            l.error = why
+            l.lasting = lasting
+            return l
+        }
+        let (page, configs, more) = match read_page(a.body, p.prefix) {
+            .Ok(x) => move x,
+            .Err(why) => { l.error = "${p.address.host}: ${why}"; return l }
+        }
+        for c in page { l.copies.push(c.clone()) }
+        for c in configs { l.configs.push(c.clone()) }
+        if !more.is_empty() && more == next { l.error = "${p.address.host}: the list of files does not go on"; return l }
+        next = more
+        if next.is_empty() { break }
+    }
+    // Half a list must not pass for the whole: what is missing in it would be copied again.
+    if !next.is_empty() { l.error = "${p.address.host}: there are too many files below '${p.prefix}'. Give DDD a folder of its own"; return l }
+    l.copies.sort_by { (a: Copy, b: Copy) -> std.Ordering => b.epoch.cmp(a.epoch) }
+    l.configs.sort_by { (a: Copy, b: Copy) -> std.Ordering => b.epoch.cmp(a.epoch) }
+    l
+}
+
+// ---------------------------------------------------------------- what to do next
+
+pub fn load_memory(backup_dir: str, p: Place) -> Memory needs { std.sys.Fs } {
+    let m = try { std.json.decode<Memory>(std.sys.Fs.read_text("${backup_dir}/.ddd/offsite.json")?)? } catch { _ => Memory {} }
+    // Another bucket has none of it. A start is also a good moment to look again and to try again.
+    if m.place != p.label() { m = Memory { place: p.label() } }
+    m.looked = 0u64
+    m.worked()
+    m
+}
+
+pub fn Memory.has(m: Memory, name: str, size: u64) -> bool {
+    for c in m.copies { if c.name == name && c.size == size { return true } }
+    false
+}
+
+fn Memory.refuses(m: Memory, name: str) -> bool {
+    for r in m.refused { if r.name == name { return true } }
+    false
+}
+
+/// The archives that still need a copy, the most urgent one first: what has begun, then the newest, each after the full
+/// backup that it builds on. `left_out` are those of jobs that stay here.
+pub fn waiting(items: Vec<ddd.orchestrator.BackupArchiveItem>, m: Memory, left_out: Vec<str>) -> Vec<ddd.orchestrator.BackupArchiveItem> {
+    let out = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+    let names = Vec.new<str>()
+    for it in items {
+        if it.filename != m.half.name || it.size_bytes != m.half.size || m.has(it.filename, it.size_bytes) || m.refuses(it.filename) { continue }
+        names.push(it.filename.clone())
+        out.push(it.clone())
+    }
+    for it in items {
+        if m.has(it.filename, it.size_bytes) || m.refuses(it.filename) || left_out.contains(it.filename) || names.contains(it.filename) { continue }
+        if !it.base.is_empty() && !names.contains(it.base) {
+            let useful = false
+            for b in items {
+                if b.filename != it.base || m.refuses(b.filename) { continue }
+                useful = true
+                if m.has(b.filename, b.size_bytes) { continue }
+                names.push(b.filename.clone())
+                out.push(b.clone())
+            }
+            // Nobody could restore it from there.
+            if !useful { continue }
+        }
+        names.push(it.filename.clone())
+        out.push(it.clone())
+    }
+    out
+}
+
+pub fn part_size(size: u64) -> u64 {
+    let least = size / MAX_PARTS + 1u64
+    if least <= PART_BYTES { PART_BYTES } else { (least + 1048575u64) / 1048576u64 * 1048576u64 }
+}
+
+fn retry_delay(fails: u64) -> u64 { if fails <= 1u64 { 60u64 } else if fails == 2u64 { 300u64 } else if fails == 3u64 { 900u64 } else { 1800u64 } }
+
+pub fn Memory.failed(mut m: Memory, why: str, lasting: bool, now_s: u64) {
+    m.fails = m.fails + 1u64
+    m.lasting = lasting
+    m.error = why.clone()
+    m.next_try = now_s + retry_delay(m.fails)
+}
+
+pub fn Memory.worked(mut m: Memory) {
+    m.fails = 0u64
+    m.lasting = false
+    m.error = ""
+    m.next_try = 0u64
+}
+
+/// Why there are backups without a copy elsewhere; empty while all is well, or while it may well mend itself.
+pub fn problem(p: Place, m: Memory) -> str {
+    if !p.is_set { return "" }
+    if !p.error.is_empty() { return "Backups are not copied offsite: ${p.error}" }
+    if !m.error.is_empty() && (m.lasting || m.fails >= 3u64) { return "Backups are not copied offsite: ${m.error}" }
+    if m.refused.is_empty() { "" } else { "${m.refused[0u64].name} was not copied offsite: ${m.refused[0u64].why}${if m.refused.len() > 1u64 { " (and ${m.refused.len() - 1u64} more)" } else { "" }}" }
+}
+
+// ---------------------------------------------------------------- the work, one request at a time
+
+/// Is there a file of this name, and how large is it?
+fn size_there(p: Place, roots: tls.TrustStore, name: str) -> Result<Option<u64>, (str, bool)> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if p.dav { return ddd.webdav.size_there(p, roots, name) }
+    let a = ask(p, roots, Ask { method: "HEAD", key: "${p.prefix}${name}" }, go_on)
+    if a.status == 404u64 { return .Ok(.None) }
+    if !a.is_ok() { return .Err(trouble(a, p)) }
+    let size = try { std.num.parse_u64(a.header("content-length"))? } catch { _ => return .Err(("${p.address.host} did not say how large ${name} is", false)) }
+    .Ok(.Some(size))
+}
+
+/// Note what became of an upload that the service calls finished.
+fn settle(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestrator.BackupArchiveItem, now_s: u64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    match size_there(p, roots, it.filename) {
+        .Err((why, lasting)) => { m.failed(why, lasting, now_s); true }
+        .Ok(.None) => false,
+        .Ok(.Some(n)) => {
+            m.half = Half {}
+            if n == it.size_bytes { m.copies.push(Copy { name: it.filename.clone(), size: n, epoch: it.modified_epoch }) }
+            else { m.refused.push(Refused { name: it.filename.clone(), why: "another file with this name is already there (${n} bytes instead of ${it.size_bytes})" }) }
+            m.worked()
+            true
+        }
+    }
+}
+
+/// Do the next step for one archive: look whether it is there, begin, send a part, or finish. `tell` hears how much of a
+/// file has gone out that is sent as a whole.
+pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestrator.BackupArchiveItem, now_s: u64, tell: |u64| -> bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let key = "${p.prefix}${it.filename}"
+    if m.half.name != it.filename || m.half.size != it.size_bytes {
+        if !m.half.name.is_empty() { give_up_half(p, roots, mut m) }
+        // Never write over a file: with the same size it is this one, else it is not DDD's to replace.
+        if settle(p, roots, mut m, it, now_s) { return }
+        if p.dav { m.half = Half { name: it.filename.clone(), size: it.size_bytes }; return }
+        if it.size_bytes <= WHOLE_BYTES {
+            let a = ask(p, roots, Ask { method: "PUT", key: key, file: .Some(ddd.outbound.FilePart { path: it.path.clone(), from: 0u64, len: it.size_bytes }) }, go_on)
+            if !a.is_ok() {
+                let (why, lasting) = trouble(a, p)
+                m.failed(why, lasting, now_s)
+            } else if !settle(p, roots, mut m, it, now_s) { m.failed("${p.address.host} took ${it.filename} but does not have it", false, now_s) }
+            return
+        }
+        let a = ask(p, roots, Ask { method: "POST", key: key, query: [("uploads", "")] }, go_on)
+        let id = tag(a.body, "UploadId")
+        if !a.is_ok() || id.is_empty() {
+            let (why, lasting) = trouble(a, p)
+            m.failed(why, lasting, now_s)
+            return
+        }
+        m.half = Half { name: it.filename.clone(), size: it.size_bytes, upload_id: id, part_bytes: part_size(it.size_bytes), etags: [] }
+        return
+    }
+
+    if p.dav {
+        // DDD may have been stopped right after the last upload arrived.
+        if settle(p, roots, mut m, it, now_s) { ddd.webdav.remove_part(p, roots, it.filename); return }
+        let (why, lasting) = ddd.webdav.upload(p, roots, it.path, it.filename, it.size_bytes, tell)
+        if why == "stopped" { return } // the archive was deleted here
+        if !why.is_empty() {
+            m.failed(why, lasting, now_s)
+            // Perhaps somebody deleted the folder. The next look makes it again.
+            if lasting { m.looked = 0u64 }
+        } else if !settle(p, roots, mut m, it, now_s) { m.failed("${p.address.host} took ${it.filename} but does not have it", false, now_s) }
+        else if m.refuses(it.filename) { ddd.webdav.remove_part(p, roots, it.filename) }
+        return
+    }
+
+    let sent = m.half.etags.len() * m.half.part_bytes
+    if sent < it.size_bytes {
+        let len = if it.size_bytes - sent < m.half.part_bytes { it.size_bytes - sent } else { m.half.part_bytes }
+        let a = ask(p, roots, Ask { method: "PUT", key: key, query: [("partNumber", "${m.half.etags.len() + 1u64}"), ("uploadId", m.half.upload_id.clone())], file: .Some(ddd.outbound.FilePart { path: it.path.clone(), from: sent, len: len }) }, go_on)
+        let etag = a.header("etag")
+        if a.is_ok() && !etag.is_empty() {
+            m.half.etags.push(etag)
+            m.worked()
+            return
+        }
+        // The service forgets an upload that stopped for long. Then it starts over.
+        if a.status == 404u64 { m.half = Half {} }
+        let (why, lasting) = trouble(a, p)
+        m.failed(why, lasting && a.status != 404u64, now_s)
+        return
+    }
+
+    let xml = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    for i in 0u64..m.half.etags.len() { xml = "${xml}<Part><PartNumber>${i + 1u64}</PartNumber><ETag>${std.text.replace(std.text.replace(m.half.etags[i], "&", "&amp;"), "<", "&lt;")}</ETag></Part>" }
+    let a = ask(p, roots, Ask { method: "POST", key: key, query: [("uploadId", m.half.upload_id.clone())], body: "${xml}</CompleteMultipartUpload>" }, go_on)
+    // This one can fail with the status of a success. And an answer that got lost may have been one: the file tells.
+    let bad = !a.is_ok() || a.body.contains("<Error>")
+    if settle(p, roots, mut m, it, now_s) { return }
+    if a.status == 404u64 || !bad || (a.status >= 400u64 && a.status < 500u64) { m.half = Half {} }
+    let (why, _) = trouble(a, p)
+    m.failed(if bad { why } else { "${p.address.host} took ${it.filename} but does not have it" }, false, now_s)
+}
+
+/// Tell the service that the rest of an upload will not come, so that it does not keep (and charge for) the parts.
+pub fn give_up_half(p: Place, roots: tls.TrustStore, mut m: Memory) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if p.dav {
+        ddd.webdav.remove_part(p, roots, m.half.name)
+        m.half = Half {}
+        return
+    }
+    let _ = ask(p, roots, Ask { method: "DELETE", key: "${p.prefix}${m.half.name}", query: [("uploadId", m.half.upload_id.clone())] }, go_on)
+    m.half = Half {}
+}
+
+/// This many copies of the jobs and settings stay when DDD may delete there, and the web page is told of no more.
+pub const CONFIGS_KEPT: u64 = 50u64
+
+/// Plan to delete the oldest copies of the jobs and settings. Asked after each new one, so that a bucket that refuses is
+/// not asked all the time.
+pub fn Memory.drop_old_configs(mut m: Memory) {
+    for i in CONFIGS_KEPT..m.configs.len() {
+        let name = m.configs[i].name.clone()
+        if !m.to_delete.contains(name) { m.to_delete.push(name) }
+    }
+}
+
+/// The next copy to delete: one whose archive a job has deleted here, and which no other copy builds on.
+pub fn next_deletion(m: Memory) -> str {
+    for name in m.to_delete {
+        let needed = false
+        for c in m.copies { if ddd.changes.base_in_name(c.name) == name { needed = true } }
+        if !needed { return name.clone() }
+    }
+    ""
+}
+
+/// Delete one copy. Returns why it stays there, for good, or an empty text.
+pub fn delete_copy(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, now_s: u64) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let a = if p.dav { ddd.webdav.remove(p, roots, name) } else { ask(p, roots, Ask { method: "DELETE", key: "${p.prefix}${name}" }, go_on) }
+    let refused = a.status == 403u64 || a.status == 400u64 || a.status == 405u64 || a.status == 409u64
+    if !a.is_ok() && a.status != 404u64 && !refused {
+        let (why, lasting) = trouble(a, p)
+        m.failed(why, lasting, now_s)
+        return ""
+    }
+    m.to_delete.retain { (n: str) -> bool => n != name }
+    if refused { return if p.dav { "The server keeps it" } else { "The bucket keeps it" } }
+    m.copies.retain { (c: Copy) -> bool => c.name != name }
+    m.configs.retain { (c: Copy) -> bool => c.name != name }
+    m.worked()
+    ""
+}
+
+/// Is it time to read again what is there? Files can vanish without DDD, for example by a rule of the bucket, and what is still here then gets a new copy.
+pub fn Memory.wants_look(m: Memory, now_s: u64) -> bool { m.looked + LOOK_AGAIN_SECS < now_s }
+
+pub fn look(p: Place, roots: tls.TrustStore, mut m: Memory, now_s: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let l = list(p, roots)
+    if !l.error.is_empty() { m.failed(l.error, l.lasting, now_s); return }
+    m.copies = l.copies.clone()
+    m.configs = l.configs.clone()
+    m.refused = []
+    m.looked = now_s
+    m.worked()
+}
+
+// ---------------------------------------------------------------- the jobs and settings
+
+/// Put a copy of the jobs and settings next to the archives, under a name of its own.
+pub fn send_config(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, text: str, fingerprint: str, now_s: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    match size_there(p, roots, name) {
+        .Err((why, lasting)) => { m.failed(why, lasting, now_s); return }
+        // Another DDD with the same folder was quicker. The next try has another name.
+        .Ok(.Some(_)) => return,
+        .Ok(.None) => (),
+    }
+    let (why, lasting) = if p.dav { ddd.webdav.send_text(p, roots, name, text) } else {
+        let a = ask(p, roots, Ask { method: "PUT", key: "${p.prefix}${name}", body: text.clone() }, go_on)
+        if a.is_ok() { ("", false) } else { trouble(a, p) }
+    }
+    if !why.is_empty() { m.failed(why, lasting, now_s); return }
+    m.configs.push(Copy { name: name.clone(), size: text.len(), epoch: now_s })
+    m.configs.sort_by { (a: Copy, b: Copy) -> std.Ordering => b.epoch.cmp(a.epoch) }
+    m.config_sent = fingerprint.clone()
+    m.worked()
+}
+
+/// Read one of them.
+pub fn read_config(p: Place, name: str) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if ddd.config.made_at(name) == 0u64 { return .Err("'${ddd.posix.clip(name, 80u64)}' is not a copy of jobs and settings") }
+    if !p.usable() { return .Err(if p.is_set { p.error.clone() } else { "No offsite storage is set" }) }
+    let (roots, why) = load_roots(p)
+    if !why.is_empty() { return .Err(why) }
+    let a = if p.dav { ddd.webdav.read(p, roots, name, 0u64, "", go_on) } else { ask(p, roots, Ask { method: "GET", key: "${p.prefix}${name}" }, go_on) }
+    if !a.is_ok() { return .Err(trouble(a, p).0) }
+    .Ok(a.body.clone())
+}
+
+/// The names of those that are there, the newest first.
+pub fn list_configs(p: Place) -> (Vec<Copy>, str) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if !p.usable() { return ([], if p.is_set { p.error.clone() } else { "No offsite storage is set" }) }
+    let (roots, why) = load_roots(p)
+    if !why.is_empty() { return ([], why) }
+    let l = list(p, roots)
+    (l.configs.clone(), l.error.clone())
+}
+
+// ---------------------------------------------------------------- back from there
+
+/// What has to come for this archive, the full backup first: only what is not in the backup folder yet.
+pub fn needed_for(name: str, copies: Vec<Copy>, here: Vec<str>) -> Result<Vec<Copy>, str> {
+    let out = Vec.new<Copy>()
+    for want in [ddd.changes.base_in_name(name), name.clone()] {
+        if want.is_empty() || here.contains(want) { continue }
+        let found: Option<Copy> = .None
+        for c in copies { if c.name == want { found = .Some(c.clone()) } }
+        match found {
+            .Some(c) => out.push(c),
+            .None => return .Err(if want == name { "There is no ${name} in the offsite storage" } else { "${name} holds only what changed since ${want}, and that is neither here nor in the offsite storage" }),
+        }
+    }
+    .Ok(move out)
+}
+
+/// Bring one archive into the backup folder. `tell` hears how much is there, and answers whether to go on.
+pub fn fetch(p: Place, roots: tls.TrustStore, backup_dir: str, c: Copy, tell: |u64| -> bool) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, ddd.posix.PosixPerm } {
+    if !ddd.posix.is_archive_name(c.name) { return "'${c.name}' is not the name of an archive" }
+    let path = "${backup_dir}/${c.name}"
+    if try { std.sys.Fs.exists(path)? } catch { _ => true } { return "${c.name} is already in the backup folder" }
+    let work = ddd.restore.begin_work(backup_dir)
+    defer ddd.restore.end_turn(work)
+    let tmp = "${path}.offsite_${std.perf.now_ns()}.tmp"
+    let at: u64 = 0u64
+    let err = ""
+    let tries: u64 = 0u64
+    let again: u64 = 0u64
+    while at < c.size || at == 0u64 {
+        let from = at
+        let a = if p.dav { ddd.webdav.read(p, roots, c.name, from, tmp, { (n: u64) -> bool => tell(from + n) }) } else { ask(p, roots, Ask { method: "GET", key: "${p.prefix}${c.name}", range_from: from, into: tmp.clone() }, { (n: u64) -> bool => tell(from + n) }) }
+        if from > 0u64 && a.status == 200u64 {
+            // Then all of it again
+            err = "${p.address.host} cannot continue a broken download"
+            again = again + 1u64
+            if again >= 3u64 { break }
+            at = 0u64
+            continue
+        }
+        at = at + a.bytes
+        if a.is_ok() { err = ""; break }
+        let (why, lasting) = trouble(a, p)
+        err = why
+        if lasting || a.error == "stopped" { break }
+        // As long as something comes, it goes on.
+        tries = if a.bytes > 0u64 { 1u64 } else { tries + 1u64 }
+        if tries >= 5u64 { break }
+        std.sys.Clock.sleep(std.time.seconds((tries * 3u64).to_i64()))
+    }
+    if err.is_empty() {
+        let size = try { std.sys.Fs.stat(tmp)?.len } catch { _ => 0u64 }
+        if size != c.size { err = "${c.name} arrived with ${size} bytes instead of ${c.size}" }
+    }
+    if err.is_empty() {
+        // Lists go by the time of the file, so that must be the time of the backup.
+        if c.epoch > 0u64 { ddd.posix.set_mtime(tmp, c.epoch) }
+        if !ddd.orchestrator.install_new(tmp, path) { err = if try { std.sys.Fs.exists(path)? } catch { _ => false } { "${c.name} is already in the backup folder" } else { "${path} cannot be written" } }
+    }
+    if !err.is_empty() { let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () } }
+    err
+}
+
+/// The archive and the full backup it builds on, into the backup folder. Returns what came, and what went wrong.
+pub fn bring_back(p: Place, backup_dir: str, name: str, tell: |u64, u64| -> bool) -> (Vec<str>, str) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, ddd.posix.PosixPerm } {
+    let got = Vec.new<str>()
+    if !p.usable() { return (move got, if p.is_set { p.error.clone() } else { "No offsite storage is set" }) }
+    let (roots, why) = load_roots(p)
+    if !why.is_empty() { return (move got, why) }
+    let l = list(p, roots)
+    if !l.error.is_empty() { return (move got, l.error) }
+    let here = Vec.new<str>()
+    for it in ddd.orchestrator.list_backup_archives(backup_dir) { here.push(it.filename.clone()) }
+    if here.contains(name) { return (move got, "${name} is already in the backup folder") }
+    let todo = match needed_for(name, l.copies, here) { .Ok(v) => move v, .Err(e) => return (move got, e) }
+    let all: u64 = 0u64
+    for c in todo { all = all + c.size }
+    let done: u64 = 0u64
+    for c in todo {
+        let from = done
+        let err = fetch(p, roots, backup_dir, c, { (n: u64) -> bool => tell(from + n, all) })
+        if !err.is_empty() { return (move got, err) }
+        got.push(c.name.clone())
+        // It is the user's now: the job that once made it does not delete it again.
+        let kept = ddd.state.load_brought_back(backup_dir)
+        kept.insert(c.name.clone(), "1")
+        let _ = ddd.state.save_brought_back(backup_dir, kept)
+        done = done + c.size
+    }
+    (move got, "")
+}
+
+/// What is there now, for people and agents.
+pub fn show(p: Place) -> (Vec<Copy>, str) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if !p.usable() { return ([], if p.is_set { p.error.clone() } else { "No offsite storage is set" }) }
+    let (roots, why) = load_roots(p)
+    if !why.is_empty() { return ([], why) }
+    let l = list(p, roots)
+    (l.copies.clone(), l.error.clone())
+}

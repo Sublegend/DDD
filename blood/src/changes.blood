@@ -1,0 +1,293 @@
+namespace ddd.changes;
+
+// Backups that hold only what changed since an earlier full one.
+//
+// A full backup leaves an index behind: for every file what identified it on disk, and its hash. The next small backup
+// compares. What is the same is only listed and stays in the full archive; everything else is copied.
+
+/// A file that changed this shortly before the full backup is copied again: what a program wrote through mapped memory
+/// can reach the file up to half a minute later without a new time.
+const SETTLED_NS: i64 = 60000000000i64;
+const FLUSH_BYTES: u64 = 1048576u64;
+
+/// What tells on disk whether a file is still the same. The system sets the change time with every change to the
+/// contents, the owner or the mode, and no program can choose it.
+pub struct Stamp {
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    ctime: i64,
+}
+
+pub fn stamp_of(st: std.sys.CStat) -> Stamp {
+    let m = std.sys.stat_meta(st)
+    let c = std.sys.stat_ctime(st)
+    Stamp { ino: std.sys.stat_ino(st), size: m.len, mtime: m.modified.ns, ctime: c.sec * 1000000000i64 + c.nsec }
+}
+
+pub struct Known {
+    stamp: Stamp,
+    sha256: str,
+}
+
+/// The files of the full backup by their path in the archive. Empty when there is none.
+pub struct Earlier {
+    files: std.SecureMap<str, Known>,
+    before: i64, // whatever changed later than this is copied again
+}
+
+/// The hash of a file that is still what the full backup holds, empty when it has to be copied.
+pub fn hash_if_same(e: Earlier, path: str, now: Stamp) -> str {
+    let k = try { e.files.get(path)?.clone() } catch { _ => return "" }
+    let same = k.stamp.ino == now.ino && k.stamp.size == now.size && k.stamp.mtime == now.mtime && k.stamp.ctime == now.ctime
+    if same && now.ctime < e.before { k.sha256 } else { "" }
+}
+
+/// Collects the index of a full backup. Without a path it does nothing.
+pub struct IndexWriter {
+    path: str,
+    buf: std.bytes.Bytes,
+    ok: bool,
+}
+
+pub fn index_writer(path: str) -> IndexWriter { IndexWriter { path: path.clone(), buf: std.bytes.Bytes.new(), ok: !path.is_empty() } }
+
+pub fn note(mut w: IndexWriter, path: str, s: Stamp, sha256: str) needs { std.sys.Fs } {
+    if !w.ok { return }
+    w.buf.push_str("${s.ino} ${s.size} ${s.mtime} ${s.ctime} ${ddd.tar_gzip.format_checksum_line(sha256, path)}")
+    if w.buf.len() >= FLUSH_BYTES { flush(mut w) }
+}
+
+pub fn flush(mut w: IndexWriter) needs { std.sys.Fs } {
+    if !w.ok { return }
+    w.ok = try {
+        let fd = std.sys.Fs.open(w.path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, w.buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    w.buf.clear()
+}
+
+fn parse_line(line: str) -> Option<(str, Known)> {
+    let parts = Vec.new<str>()
+    let rest = line.clone()
+    for _ in 0u64..4u64 {
+        let p = try { rest.split_once(" ")? } catch { _ => return .None }
+        parts.push(p.before.clone())
+        rest = p.after.clone()
+    }
+    let f = match ddd.tar_gzip.parse_checksum_line(rest) { .Some(l) => move l, .None => return .None }
+    try {
+        .Some((f.path.clone(), Known {
+            stamp: Stamp { ino: std.num.parse_u64(parts[0u64])?, size: std.num.parse_u64(parts[1u64])?, mtime: std.num.parse_i64(parts[2u64])?, ctime: std.num.parse_i64(parts[3u64])? },
+            sha256: f.sha256.clone(),
+        }))
+    } catch { _ => .None }
+}
+
+/// Read the index of a full backup that began at `started_ns`. A line that cannot be read, or an index that is gone,
+/// only means that more is copied.
+pub fn load_index(path: str, started_ns: i64) -> Earlier needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno } {
+    let e = Earlier { files: std.SecureMap.with_key<str, Known>(std.crypto.SipKey.random()?), before: started_ns - SETTLED_NS }
+    if path.is_empty() { return e }
+    let _ = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(262144u64)
+        let line = std.bytes.Bytes.new()
+        while true {
+            buf.clear()
+            let n = std.sys.Fs.read_some_max(fd, mut buf, 262144u64)?
+            if n == 0u64 { break }
+            let data = buf.view_of()
+            let start: u64 = 0u64
+            for i in 0u64..n {
+                if data[i] != 10u8 { continue }
+                line.push_bytes(data[start..i])
+                start = i + 1u64
+                if parse_line(try { line.to_str()? } catch { _ => "" }) is .Some((p, k)) { e.files.insert(p, k) }
+                line.clear()
+            }
+            line.push_bytes(data[start..n])
+        }
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    e
+}
+
+// ---------------------------------------------------------------- file names
+
+// A small backup is called `<name>_<time>~<time of its full backup>`, so what depends on what can be seen without
+// opening a file. Docker allows no "~" in names.
+
+fn is_number(s: view str) -> bool {
+    let sb: [u8] = s
+    for i in 0u64..sb.len() { if sb[i] < 48u8 || sb[i] > 57u8 { return false } }
+    !sb.is_empty()
+}
+
+/// The full backup that this one builds on, judged by its name; empty when it is a full one itself.
+pub fn base_in_name(filename: str) -> str {
+    let end = ddd.posix.archive_ending(filename)
+    if end.is_empty() { return "" }
+    let stem: view str = filename[0u64..(filename.len() - end.len())]
+    let parts = stem.to_owned().split("~")
+    if parts.len() != 2u64 || !is_number(parts[1u64]) { return "" }
+    let words = parts[0u64].split("_")
+    let time = words[words.len() - 1u64].clone()
+    if words.len() < 2u64 || !is_number(time) { return "" }
+    let name: view str = parts[0u64][0u64..(parts[0u64].len() - time.len())]
+    "${name}${parts[1u64]}${end}"
+}
+
+/// The end of a small backup's name, which names its full backup. Empty when that has a name of its own kind, such as
+/// one the user gave it: then it cannot be protected and is not built upon.
+pub fn time_in_name(filename: str) -> str {
+    let end = ddd.posix.archive_ending(filename).len()
+    if end == 0u64 { return "" }
+    let stem: view str = filename[0u64..(filename.len() - end)]
+    let words = stem.to_owned().split("_")
+    let last = words[words.len() - 1u64].clone()
+    if words.len() > 1u64 && is_number(last) { last } else { "" }
+}
+
+/// The creation Unix epoch embedded in DDD's own archive filename (`<name>_<epoch>` or `<name>_<epoch>~<base>`),
+/// or 0 when the filename does not carry a plausible timestamp (e.g. a renamed upload).
+pub fn created_epoch_in_name(filename: str) -> u64 {
+    let end = ddd.posix.archive_ending(filename).len()
+    if end == 0u64 { return 0u64 }
+    let stem_v: view str = filename[0u64..(filename.len() - end)]
+    let stem = stem_v.to_owned()
+    let left = try { stem.split_once("~")?.before.clone() } catch { _ => stem }
+    let words = left.split("_")
+    if words.len() < 2u64 { return 0u64 }
+    let last = words[words.len() - 1u64].clone()
+    if !is_number(last) { return 0u64 }
+    let ts = try { std.num.parse_u64(last)? } catch { _ => return 0u64 }
+    if ts >= 1577836800u64 && ts <= 4102444800u64 { ts } else { 0u64 }
+}
+
+// ---------------------------------------------------------------- which full backup to build on
+
+// The index of a full backup is a folder of its own, `.ddd/index/<archive>/`, with two files per container: the list of
+// files and a note about its archive.
+
+@derive(std.Json)
+pub struct BaseNote {
+    sha256: str,       // of the container's archive
+    started_ns: i64,
+    image: str = "",   // fingerprint of the image in it
+    header: str = "",  // of an encrypted archive, which tells whether today's keys open it
+}
+
+@derive(std.Json)
+struct ArchiveNote {
+    size: u64,
+    modified_ns: i64,
+}
+
+pub struct Base {
+    archive: str, // empty: there is none to build on
+    dir: str,
+    why: str,     // what to tell the user in that case
+}
+
+/// Below this, a small backup may be as large as its full one.
+const RENEW_BYTES: u64 = 67108864u64;
+
+fn index_home(backup_dir: str) -> str { "${backup_dir}/.ddd/index" }
+
+fn archive_note(path: str) -> Option<ArchiveNote> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(ArchiveNote { size: st.len, modified_ns: st.modified.ns })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The newest full backup of a container or stack that left an index and is still the file it was.
+pub fn find_base(backup_dir: str, kind: str, name: str) -> Base needs { std.sys.Fs, ddd.crypt.Keys } {
+    let none = Base { archive: "", dir: "", why: "There was no full backup to build on yet, so this is one" }
+    let items = ddd.orchestrator.list_backup_archives(backup_dir)
+    for i in items.clone() {
+        if i.kind != kind || i.target_name != name || !i.base.is_empty() || time_in_name(i.filename).is_empty() { continue }
+        let dir = "${index_home(backup_dir)}/${i.filename}"
+        let noted = try { std.json.decode<ArchiveNote>(std.sys.Fs.read_text("${dir}/archive.json")?)? } catch { _ => continue }
+        let now = match archive_note(i.path) { .Some(n) => move n, .None => continue }
+        if now.size != noted.size || now.modified_ns != noted.modified_ns { continue }
+        if ddd.posix.is_sealed_name(i.filename) != ddd.crypt.Keys.is_on() {
+            none.why = if ddd.crypt.Keys.is_on() { "The last full backup is not encrypted, so this is a new full one" } else { "The last full backup is encrypted and DDD has no key any more, so this is a new full one" }
+            return none
+        }
+        if !can_open(dir) {
+            none.why = "DDD no longer has the key of the last full backup, so this is a new full one"
+            return none
+        }
+        // The list is sorted: the first one that builds on it is the latest.
+        for small in items.clone() {
+            if small.base != i.filename { continue }
+            if small.size_bytes >= RENEW_BYTES && small.size_bytes / 4u64 >= i.size_bytes / 5u64 {
+                none.why = "The last small backup was almost as large as the full one, so this is a new full one"
+                return none
+            }
+            break
+        }
+        return Base { archive: i.filename.clone(), dir: dir, why: "" }
+    }
+    none
+}
+
+/// Do today's keys open every archive of this full backup?
+fn can_open(dir: str) -> bool needs { std.sys.Fs, ddd.crypt.Keys } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if !e.name.ends_with(".json") || e.name == "archive.json" { continue }
+        let who: view str = e.name[0u64..(e.name.len() - 5u64)]
+        if read_note(dir, who.to_owned()) is .Some(n) {
+            if !n.header.is_empty() { if ddd.crypt.Keys.unlock(n.header) is .Err(_) { return false } }
+        }
+    }
+    true
+}
+
+pub fn read_note(dir: str, container: str) -> Option<BaseNote> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    try { .Some(std.json.decode<BaseNote>(std.sys.Fs.read_text("${dir}/${container}.json")?)?) } catch { _ => .None }
+}
+
+/// Which container's archive in the full backup has this image; empty when none does.
+pub fn who_has_image(dir: str, fingerprint: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() || fingerprint.is_empty() { return "" }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return "" }
+    for e in entries {
+        if !e.name.ends_with(".json") || e.name == "archive.json" { continue }
+        let v: view str = e.name[0u64..(e.name.len() - 5u64)]
+        let who = v.to_owned()
+        if read_note(dir, who) is .Some(n) { if n.image == fingerprint { return who } }
+    }
+    ""
+}
+
+/// Put the index of a new full backup in its place. Only the newest one of each container or stack is of use.
+pub fn adopt_index(backup_dir: str, from_dir: str, archive: str) needs { std.sys.Fs } {
+    let note = match archive_note("${backup_dir}/${archive}") { .Some(n) => move n, .None => return }
+    if !ddd.orchestrator.write_file("${from_dir}/archive.json", std.json.encode(note)) { return }
+    let home = index_home(backup_dir)
+    let _ = try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.rename(from_dir, "${home}/${archive}")?
+    } catch { std.sys.IoError { .. } => return }
+    let items = ddd.orchestrator.list_backup_archives(backup_dir)
+    let mine = ""
+    for i in items { if i.filename == archive { mine = "${i.kind}:${i.target_name}" } }
+    let entries = try { std.sys.Fs.list(home)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name == archive { continue }
+        let useful = false
+        for i in items { if i.filename == e.name && "${i.kind}:${i.target_name}" != mine { useful = true } }
+        if !useful { let _ = try { std.sys.Fs.remove_tree("${home}/${e.name}")? } catch { std.sys.IoError { .. } => () } }
+    }
+}

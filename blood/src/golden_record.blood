@@ -1,0 +1,3370 @@
+namespace ddd.golden_record;
+
+@derive(std.Json)
+pub struct MountInfo {
+    mount_type: str,   // "volume" | "bind"
+    source: str,       // volume name or host path
+    destination: str,  // container path
+    read_only: bool = false,
+    subpath: str = "",     // the part of a volume that is mounted, when not all of it
+    device: str = "",      // where a volume with driver options really keeps its data, such as an NFS share
+    labels_json: str = "", // labels of a volume
+    driver: str = "",      // of a volume that Docker does not simply keep in a folder of its own
+    driver_opts: Vec<str> = [], // its options, as "key=value"
+    propagation: str = "", // non-default bind mount propagation (e.g. "rslave", "rshared")
+}
+
+/// A mount of a restored container.
+pub struct TargetMount {
+    kind: str, // "volume" | "bind"
+    source: str,
+    destination: str,
+    read_only: bool,
+    subpath: str = "",
+    propagation: str = "",
+}
+
+pub struct NetworkAttachment {
+    name: str,
+    aliases: Vec<str>,
+    ipam_json: str = "", // static addresses, empty when Docker chooses
+    links: Vec<str> = [], // "container:name": names that this container alone has for others
+    mac: str = "",
+    mac_is_seen: bool = false, // other computers in the network see this address, so routers may know it
+    more_json: str = "", // a JSON object with other options of this connection, or empty
+}
+
+@derive(std.Json)
+pub struct PortBinding {
+    container_port: str, // e.g. "5432/tcp"
+    host_ip: str = "",
+    host_port: str = "",
+}
+
+@derive(std.Json)
+pub struct DbConfig {
+    db_type: str = "",      // "postgres" | "mysql" | "mariadb" | "mongodb" | "redis" | "sqlite" | … | ""
+    username: str = "",
+    password: str = "",
+    database: str = "",
+    db_path: str = "",
+    version: str = "",      // of the server program, such as "15.8"
+}
+
+@derive(std.Json)
+pub struct DependsOnEntry {
+    service: str,
+    condition: str = "service_started",
+}
+
+@derive(std.Json)
+pub struct DeviceMapping {
+    path_on_host: str,
+    path_in_container: str,
+    cgroup_permissions: str = "rwm",
+}
+
+@derive(std.Json)
+pub struct HealthcheckSpec {
+    cmd_test: Vec<str> = [],
+    interval_ns: i64 = 0i64,
+    timeout_ns: i64 = 0i64,
+    retries: i64 = 0i64,
+    start_period_ns: i64 = 0i64,
+    start_interval_ns: i64 = 0i64,
+}
+
+@derive(std.Json)
+pub struct SvcTargetMapping {
+    service_name: str,
+    orig_name: str,
+    restored_name: str,
+    restored_id: str = "",
+    tried: bool = false, // its turn is over; without an id it does not run
+}
+
+pub struct ExtractedContainer {
+    container_id: str,
+    name: str,
+    image: str,
+    image_digest: str,
+    image_id: str,
+    image_fingerprint: str,
+    auto_remove: bool,
+    state_status: str,
+    mounts: Vec<MountInfo>,
+    ports: Vec<PortBinding>,
+    networks: Vec<str>,
+    network_mode: str,
+    cap_add: Vec<str>,
+    cap_drop: Vec<str>,
+    devices: Vec<DeviceMapping>,
+    privileged: bool,
+    shm_size: i64,
+    device_requests_json: str,
+    healthcheck: HealthcheckSpec,
+    depends_on: Vec<DependsOnEntry>,
+    env: Vec<str>,
+    cmd: Vec<str>,
+    entrypoint: Vec<str>,
+    restart_policy: str,
+    user_spec: str,
+    runtime_uid: str,
+    runtime_gid: str,
+    working_dir: str,
+    hostname: str,
+    db: DbConfig,
+    compose_config_file: str,
+    compose_service: str,
+    stack_name: str,
+    golden_record_json: str,
+}
+
+@derive(std.Json)
+pub struct PreflightIssue {
+    severity: str, // "error" | "warning" | "info"
+    code: str,     // "name_collision" | "running_collision" | "port_collision" | "missing_network" | "arch_mismatch" | "uid_notice"
+    message: str,
+}
+
+@derive(std.Json)
+pub struct BindPathOverride {
+    container_path: str = "",
+    target_host_path: str = "",
+    source_path: str = "", // the original host path; names one folder even when services mount several at the same path
+}
+
+@derive(std.Json)
+pub struct PreflightReport {
+    ok: bool,
+    can_direct_restore: bool,
+    original_name: str = "",
+    original_exists: bool = false,
+    original_running: bool = false,
+    target_name: str,
+    suggested_sandbox_name: str,
+    planned_volumes: Vec<str> = [],
+    bind_mounts: Vec<MountInfo>,
+    issues: Vec<PreflightIssue>,
+}
+
+fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+/// Strict Docker container/volume/network name validator: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+pub fn is_valid_docker_name(name: str) -> bool {
+    let sb: [u8] = name
+    if sb.is_empty() || sb.len() > 128u64 {
+        return false
+    }
+    if !is_ascii_alnum(sb[0u64]) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < sb.len() {
+        let c = sb[i]
+        if !is_ascii_alnum(c) && c != 95u8 && c != 46u8 && c != 45u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Convert any arbitrary string into a safe Docker name (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`).
+pub fn sanitize_docker_name(raw: str) -> str {
+    let sb: [u8] = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(sb.len() + 8u64)
+    let prev_dash = false
+    let i: u64 = 0u64
+    while i < sb.len() && b.len() < 120u64 {
+        let c = sb[i]
+        if is_ascii_alnum(c) || (b.len() > 0u64 && (c == 95u8 || c == 46u8)) {
+            b.push_byte(c)
+            prev_dash = false
+        } else if b.len() > 0u64 && !prev_dash {
+            b.push_byte(45u8)
+            prev_dash = true
+        }
+        i = i + 1u64
+    }
+    let s = try { b.to_str()? } catch { _ => "ddd-item" }
+    while s.ends_with("-") && s.len() > 1u64 {
+        let v: view str = s[0..(s.len() - 1u64)]
+        s = v.to_owned()
+    }
+    if s.is_empty() || !is_valid_docker_name(s) { "ddd-item" } else { s }
+}
+
+/// Return `""` if valid, or a clear user-facing explanation with a sanitized suggestion.
+pub fn validate_docker_name_reason(name: str) -> str {
+    if name.is_empty() {
+        return "Docker container name cannot be empty."
+    }
+    if is_valid_docker_name(name) {
+        return ""
+    }
+    let suggestion = sanitize_docker_name(name)
+    if name.contains(" ") {
+        "Invalid Docker container name '${name}': spaces are not allowed (try '${suggestion}'). Use only letters, numbers, '-', '_', '.'."
+    } else {
+        "Invalid Docker container name '${name}': must start with a letter or number and use only letters, numbers, '-', '_', '.' (try '${suggestion}')."
+    }
+}
+
+fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+/// Pick the first free sandbox clone name: `<orig>-restored`, `<orig>-restored-2`, `<orig>-restored-3`, ...
+pub fn suggest_unique_clone_name(orig_name: str, existing_containers: Vec<str>) -> str {
+    let base = "${orig_name}-restored"
+    if !vec_contains_str(existing_containers, base) {
+        return base
+    }
+    let n: u64 = 2u64
+    while n < 100u64 {
+        let cand = "${base}-${n}"
+        if !vec_contains_str(existing_containers, cand) {
+            return cand
+        }
+        n = n + 1u64
+    }
+    "${base}-new"
+}
+
+/// Derive a unique sandbox volume name from `target_container`, never colliding with any existing/live volume!
+pub fn derive_sandbox_volume_name(
+    orig_vol: str,
+    orig_container: str,
+    target_container: str,
+    existing_volumes: Vec<str>,
+) -> str {
+    let suffix = if !target_container.is_empty()
+        && target_container.starts_with(orig_container)
+        && target_container.len() > orig_container.len()
+    {
+        let sv: view str = target_container[orig_container.len()..target_container.len()]
+        sv.to_owned()
+    } else if !target_container.is_empty() && target_container != orig_container {
+        "-${sanitize_docker_name(target_container)}"
+    } else {
+        "-restored"
+    }
+    let raw_cand = "${orig_vol}${suffix}"
+    let base = if is_valid_docker_name(raw_cand) { raw_cand } else { sanitize_docker_name(raw_cand) }
+    if !vec_contains_str(existing_volumes, base) {
+        return base
+    }
+    let n: u64 = 2u64
+    while n < 100u64 {
+        let cand = "${base}-${n}"
+        if !vec_contains_str(existing_volumes, cand) {
+            return cand
+        }
+        n = n + 1u64
+    }
+    "${base}-clone"
+}
+
+/// Return any target volume names that are currently mounted by a running container.
+pub fn find_live_volume_conflicts(target_volumes: Vec<str>, running_mounted_volumes: Vec<str>) -> Vec<str> {
+    let conflicts = Vec.new<str>()
+    for tv in target_volumes {
+        if vec_contains_str(running_mounted_volumes, tv) && !vec_contains_str(conflicts, tv) {
+            conflicts.push(tv.clone())
+        }
+    }
+    conflicts
+}
+
+pub fn push_jstr(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn get_str_field(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn get_bool_field(v: view std.json.Value, key: str, def: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? def,
+        .None => def,
+    }
+}
+
+pub fn get_i64_field(v: view std.json.Value, key: str, def: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64() ?? def,
+        .None => def,
+    }
+}
+
+/// Returns true when `network_mode` shares another container's namespace or uses host/none.
+pub fn is_shared_or_special_network_mode(nm: str) -> bool {
+    nm.starts_with("service:") || nm.starts_with("container:") || nm == "host" || nm == "none"
+}
+
+/// Returns true when `network_mode` shares another container's network namespace (`service:*` or `container:*`).
+pub fn is_container_sharing_network(nm: str) -> bool {
+    nm.starts_with("service:") || nm.starts_with("container:")
+}
+
+/// Resolve Docker's raw `HostConfig.NetworkMode` into a portable Compose/Golden Record `network_mode`.
+/// Standard bridge/custom networks return `""` (they are represented in `networks`).
+pub fn resolve_network_mode_str(
+    raw_mode: str,
+    my_stack: str,
+    target_name: str,
+    target_stack: str,
+    target_service: str,
+) -> str {
+    let m = raw_mode.trim()
+    if m.is_empty() || m == "default" || m == "bridge" {
+        return ""
+    }
+    if m == "host" || m == "none" || m.starts_with("service:") {
+        return m
+    }
+    if m.starts_with("container:") {
+        if !my_stack.is_empty() && target_stack == my_stack && !target_service.is_empty() {
+            return "service:${target_service}"
+        }
+        if !target_name.is_empty() {
+            return "container:${target_name}"
+        }
+        return m
+    }
+    ""
+}
+
+/// Remap a Golden Record `network_mode` (e.g. `service:gluetun`) into a Docker Engine `NetworkMode`
+/// (`container:<restored_gluetun_name>`) for single-container or Sandbox/Direct stack restore.
+pub fn remap_network_mode_for_stack(network_mode: str, svc_map: Vec<SvcTargetMapping>) -> str {
+    let m = network_mode.trim()
+    if m.is_empty() || m == "host" || m == "none" {
+        return m
+    }
+    if m.starts_with("service:") {
+        let dep_v: view str = m[8..m.len()]
+        let dep = dep_v.to_owned()
+        for entry in svc_map {
+            if entry.service_name == dep || entry.orig_name == dep {
+                return "container:${entry.restored_name}"
+            }
+        }
+        return "container:${dep}"
+    }
+    if m.starts_with("container:") {
+        let dep_v: view str = m[10..m.len()]
+        let dep = dep_v.to_owned()
+        for entry in svc_map {
+            if entry.orig_name == dep || entry.service_name == dep {
+                return "container:${entry.restored_name}"
+            }
+        }
+        return m
+    }
+    ""
+}
+
+/// Parse Docker Compose's `com.docker.compose.depends_on` label
+/// (e.g. `"gluetun:service_healthy:false,db:service_started:true"`).
+pub fn parse_compose_depends_on(raw: str) -> Vec<DependsOnEntry> {
+    let out = Vec.new<DependsOnEntry>()
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let sb: [u8] = trimmed
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= sb.len() {
+        if i == sb.len() || sb[i] == 44u8 {
+            if i > start {
+                let tok_v: view str = trimmed[start..i]
+                let tok = tok_v.to_owned().trim()
+                if !tok.is_empty() {
+                    let svc = tok.clone()
+                    let cond = "service_started"
+                    let p1_opt: Option<std.text.Pair> = try { .Some(tok.split_once(":")?) } catch { _ => .None }
+                    if p1_opt is .Some(p1) {
+                        svc = p1.before.trim()
+                        let rest = p1.after.trim()
+                        let p2_opt: Option<std.text.Pair> = try { .Some(rest.split_once(":")?) } catch { _ => .None }
+                        let raw_cond = match p2_opt {
+                            .Some(p2) => p2.before.trim(),
+                            .None => rest,
+                        }
+                        if !raw_cond.is_empty() {
+                            cond = raw_cond
+                        }
+                    }
+                    if !svc.is_empty() {
+                        let dup = false
+                        for ex in out {
+                            if ex.service == svc { dup = true }
+                        }
+                        if !dup {
+                            out.push(DependsOnEntry { service: svc, condition: cond })
+                        }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Format a nanosecond duration (Docker Healthcheck) into a concise Compose duration string (`30s`, `1m`, `500ms`).
+pub fn format_ns_duration(ns: i64) -> str {
+    if ns <= 0i64 {
+        return ""
+    }
+    if ns % 3600000000000i64 == 0i64 {
+        let h = ns / 3600000000000i64
+        return "${h}h"
+    }
+    if ns % 60000000000i64 == 0i64 {
+        let m = ns / 60000000000i64
+        return "${m}m"
+    }
+    if ns % 1000000000i64 == 0i64 {
+        let s = ns / 1000000000i64
+        return "${s}s"
+    }
+    if ns % 1000000i64 == 0i64 {
+        let ms = ns / 1000000i64
+        return "${ms}ms"
+    }
+    "${ns}ns"
+}
+
+/// Format byte size into a readable Compose `shm_size` string (e.g. `256m`, `1g`).
+pub fn format_shm_size(bytes: i64) -> str {
+    if bytes <= 0i64 {
+        return ""
+    }
+    if bytes % 1073741824i64 == 0i64 {
+        let g = bytes / 1073741824i64
+        return "${g}g"
+    }
+    if bytes % 1048576i64 == 0i64 {
+        let m = bytes / 1048576i64
+        return "${m}m"
+    }
+    if bytes % 1024i64 == 0i64 {
+        let k = bytes / 1024i64
+        return "${k}k"
+    }
+    "${bytes}b"
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let sb: [u8] = s
+    for c in sb { b.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }) }
+    try { b.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let sb: [u8] = s
+    let i: u64 = 0u64
+    while i < sb.len() {
+        let c = sb[i]
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn sanitize_path_name(dest: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(dest.len())
+    let sb: [u8] = dest
+    let start: u64 = 0u64
+    while start < sb.len() && sb[start] == 47u8 { start = start + 1u64 }
+    let end = sb.len()
+    while end > start && sb[end - 1u64] == 47u8 { end = end - 1u64 }
+    let i = start
+    while i < end {
+        let c = sb[i]
+        b.push_byte(if c == 47u8 || c == 92u8 { 95u8 } else { c })
+        i = i + 1u64
+    }
+    let out = try { b.to_str()? } catch { _ => "root" }
+    if out.is_empty() { "root" } else { out }
+}
+
+pub fn convert_windows_path_to_docker_desktop(path: str) -> str {
+    let sb: [u8] = path
+    if sb.len() >= 3u64 && sb[1u64] == 58u8 && (sb[2u64] == 92u8 || sb[2u64] == 47u8) {
+        let drive = sb[0u64]
+        let lower_drive = if drive >= 65u8 && drive <= 90u8 { drive + 32u8 } else { drive }
+        let b = std.bytes.Bytes.with_capacity(path.len() + 24u64)
+        b.push_str("/run/desktop/mnt/host/")
+        b.push_byte(lower_drive)
+        b.push_byte(47u8)
+        let i: u64 = 3u64
+        while i < sb.len() && (sb[i] == 92u8 || sb[i] == 47u8) {
+            i = i + 1u64
+        }
+        let prev_slash = false
+        while i < sb.len() {
+            let c = if sb[i] == 92u8 { 47u8 } else { sb[i] }
+            if c == 47u8 {
+                if !prev_slash {
+                    b.push_byte(47u8)
+                }
+                prev_slash = true
+            } else {
+                b.push_byte(c)
+                prev_slash = false
+            }
+            i = i + 1u64
+        }
+        return try { b.to_str()? } catch { _ => path.clone() }
+    }
+    path.clone()
+}
+
+pub fn split_posix_parent_and_name(path: str) -> (str, str) {
+    let conv = convert_windows_path_to_docker_desktop(path)
+    let sb: [u8] = conv
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if sb[i] == 47u8 {
+            last_slash = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match last_slash {
+        .Some(idx) => {
+            let parent_v: view str = conv[0..idx]
+            let name_v: view str = conv[(idx + 1u64)..conv.len()]
+            (parent_v.to_owned(), name_v.to_owned())
+        }
+        .None => ("", conv),
+    }
+}
+
+pub fn strip_leading_slash(s: str) -> str {
+    if s.starts_with("/") {
+        let v: view str = s[1..s.len()]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn find_env_val(env_list: Vec<str>, key: str) -> str {
+    let prefix = "${key}="
+    for item in env_list {
+        if item.starts_with(prefix) {
+            let v: view str = item[prefix.len()..item.len()]
+            return v.to_owned()
+        }
+    }
+    ""
+}
+
+/// Auto-detect DB type from image name, env vars, or optional labels (ZERO labels required!).
+fn either(env: Vec<str>, a: str, b: str) -> str {
+    let v = find_env_val(env, a)
+    if v.is_empty() { find_env_val(env, b) } else { v }
+}
+
+pub fn detect_database(image_name: str, env_list: Vec<str>, label_db_type: str, label_db_path: str) -> DbConfig {
+    let db = DbConfig {}
+    let dtype = ascii_lower(label_db_type)
+
+    if dtype == "postgresql" { dtype = "postgres" }
+    if dtype == "mongo" { dtype = "mongodb" }
+    if dtype.is_empty() { dtype = ddd.databases.engine_of_image(image_name) }
+    if dtype.is_empty() {
+        // An application with these can also just be using a database elsewhere. The backup asks the container.
+        if !find_env_val(env_list, "POSTGRES_DB").is_empty() || !find_env_val(env_list, "POSTGRES_PASSWORD").is_empty() {
+            dtype = "postgres"
+        } else if !find_env_val(env_list, "MARIADB_ROOT_PASSWORD").is_empty() {
+            dtype = "mariadb"
+        } else if !find_env_val(env_list, "MYSQL_ROOT_PASSWORD").is_empty() {
+            dtype = "mysql"
+        } else if !find_env_val(env_list, "SQLITE_DATABASE").is_empty()
+            || !find_env_val(env_list, "SQLITE_DB").is_empty()
+            || !label_db_path.is_empty()
+        {
+            dtype = "sqlite"
+        }
+    }
+
+    db.db_type = dtype.clone()
+    if dtype == "postgres" {
+        // The second one is Bitnami's.
+        let u = either(env_list, "POSTGRES_USER", "POSTGRESQL_USERNAME")
+        let p = either(env_list, "POSTGRES_PASSWORD", "POSTGRESQL_PASSWORD")
+        let d = either(env_list, "POSTGRES_DB", "POSTGRESQL_DATABASE")
+        db.username = if u.is_empty() { "postgres" } else { u }
+        db.password = p
+        db.database = if d.is_empty() { db.username.clone() } else { d }
+    } else if dtype == "mysql" || dtype == "mariadb" {
+        let rp = find_env_val(env_list, "MYSQL_ROOT_PASSWORD")
+        if rp.is_empty() { rp = find_env_val(env_list, "MARIADB_ROOT_PASSWORD") }
+        if !rp.is_empty() {
+            db.username = "root"
+            db.password = rp
+        } else {
+            let u = find_env_val(env_list, "MYSQL_USER")
+            if u.is_empty() { u = find_env_val(env_list, "MARIADB_USER") }
+            let p = find_env_val(env_list, "MYSQL_PASSWORD")
+            if p.is_empty() { p = find_env_val(env_list, "MARIADB_PASSWORD") }
+            db.username = if u.is_empty() { "root" } else { u }
+            db.password = p
+        }
+        let d = find_env_val(env_list, "MYSQL_DATABASE")
+        if d.is_empty() { d = find_env_val(env_list, "MARIADB_DATABASE") }
+        db.database = d
+    } else if dtype == "sqlite" {
+        let dp = find_env_val(env_list, "SQLITE_DATABASE")
+        if dp.is_empty() { dp = find_env_val(env_list, "SQLITE_DB") }
+        if dp.is_empty() { dp = label_db_path.clone() }
+        db.db_path = dp.clone()
+        db.database = dp
+    }
+    db
+}
+
+pub fn read_str_array(v: view std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v.get_view(key) is .Some(arr) {
+        match arr {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let s = items[i].as_str() ?? ""
+                    out.push(s)
+                    i = i + 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Returns true when an environment variable key (case-insensitive) indicates a secret/credential.
+pub fn is_secret_env_key(key: str) -> bool {
+    if is_system_env_key(key) {
+        return false
+    }
+    let k = ascii_lower(key)
+    k.contains("password")
+        || k.contains("passwd")
+        || k.contains("passphrase")
+        || k.contains("pgpass")
+        || k.contains("_pwd")
+        || k.contains("pwd_")
+        || k.contains("_pass")
+        || k.contains("pass_")
+        || k == "pass"
+        || k.contains("secret")
+        || k.contains("token")
+        || k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("private_key")
+        || k.contains("access_key")
+        || k.contains("credential")
+        || k.contains("auth")
+        || k.contains("jwt")
+        || k.contains("cookie")
+        || k.contains("session")
+        || k.contains("dsn")
+        || k.contains("database_url")
+        || k.contains("connection_string")
+        || k.contains("wireguard")
+        || k.contains("openvpn")
+        || k.contains("vpn_")
+        || k.contains("smtp_pass")
+        || k.contains("client_secret")
+        || k.contains("key_")
+        || k.ends_with("_key")
+        || k.ends_with("_keys")
+        || k.contains("webhook") // whoever knows the address may use it
+        || k.contains("_cred")
+        || k.contains("bearer")
+}
+
+const HIDDEN: str = "***REDACTED***"
+
+/// Does an option of a command, or a label, name a secret? Narrower than for the environment: most options are settings
+/// that the container does not start without.
+fn is_secret_option(name: str) -> bool {
+    let k = std.text.replace(std.text.replace(ascii_lower(name), "-", "_"), ".", "_")
+    if k.ends_with("_file") || k.ends_with("_path") { return false }
+    for w in ["password", "passwd", "passphrase", "secret", "token", "api_key", "apikey", "access_key", "private_key", "masterauth", "basicauth_users"] { if k.contains(w) { return true } }
+    k.ends_with("pass")
+}
+
+/// A path, a variable or a switch is no secret.
+fn may_be_secret(v: str) -> bool { !v.is_empty() && !v.starts_with("/") && !v.starts_with("$") && v != "true" && v != "false" }
+
+/// Does this byte end a value, as in `--pw=<value>` or `user:<value>@`? A dash, a dot or a slash does not: the password
+/// "postgres" is no part of "postgres-exporter" or "/usr/bin/postgres".
+fn ends_value(c: u8) -> bool {
+    for e in [32u8, 34u8, 38u8, 39u8, 40u8, 41u8, 44u8, 58u8, 59u8, 60u8, 61u8, 62u8, 64u8, 124u8] { if c == e { return true } }
+    false
+}
+
+/// Take a secret out of a word where it stands as a whole value.
+fn hide_value(word: str, secret: str) -> str {
+    let w: [u8] = word
+    let k: [u8] = secret
+    if k.len() == 0u64 || !word.contains(secret) { return word.clone() }
+    let b = std.bytes.Bytes.with_capacity(w.len() + 16u64)
+    let i: u64 = 0u64
+    while i < w.len() {
+        let end = i + k.len()
+        // MySQL takes the password right after its option: -phunter2
+        let begins = i == 0u64 || ends_value(w[i - 1u64]) || (i == 2u64 && word.starts_with("-p"))
+        let whole = begins && end <= w.len() && (end == w.len() || ends_value(w[end]))
+        if whole {
+            for j in 0u64..k.len() { if w[i + j] != k[j] { whole = false; break } }
+        }
+        if whole {
+            b.push_str(HIDDEN)
+            i = end
+        } else {
+            b.push_byte(w[i])
+            i = i + 1u64
+        }
+    }
+    try { b.to_str()? } catch { _ => HIDDEN.clone() }
+}
+
+/// After these words of a shell, or of a health check, comes the name of a program.
+fn starts_program(w: str) -> bool {
+    w.ends_with(";") || ["&&", "||", "|", "&", "(", "{", "!", "exec", "then", "else", "do", "if", "while", "env", "CMD", "CMD-SHELL"].to_vec().contains(w)
+}
+
+/// A command without the passwords in it: after an option that names one, in an address, or known from the environment.
+/// A restore has to start this command, so the name of a program always stays, even when it is also a password.
+pub fn scrub_words(words: Vec<str>, known: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let next = false
+    let program = true
+    let shell = !words.is_empty() && words[0u64].ends_with("sh")
+    let before = ""
+    for word in words {
+        let w = word.clone()
+        let runs = program || (shell && before == "-c")
+        before = w.clone()
+        if next && !w.starts_with("-") && may_be_secret(w) {
+            out.push(HIDDEN.clone())
+            next = false
+            continue
+        }
+        if w.contains("\n") || w.contains(" ") {
+            // A script, or a line of one
+            for k in known { if k.contains(" ") { w = hide_value(w, k) } }
+            let by = if w.contains("\n") { "\n" } else { " " }
+            let parts = Vec.new<str>()
+            if by == " " { parts = scrub_words(w.split(" "), known) } else { for line in w.split("\n") { parts.push(scrub_words([line.clone()].to_vec(), known)[0u64].clone()) } }
+            out.push(std.text.join(parts, by))
+            next = false
+            program = false
+            continue
+        }
+        let (name, value) = try { let p = w.split_once("=")?; (p.before.clone(), p.after.clone()) } catch { _ => (w.clone(), "") }
+        next = w.starts_with("-") && value.is_empty() && is_secret_option(name)
+        let shown = if has_embedded_url_credentials(w) { HIDDEN.clone() } else if is_secret_option(name) && may_be_secret(value) { "${name}=${HIDDEN}" } else { w.clone() }
+        if !runs || w.contains("=") { for k in known { shown = hide_value(shown, k) } }
+        // Settings can stand before the program: PGPASSWORD=x psql
+        program = starts_program(w) || (runs && (w.is_empty() || (w.contains("=") && !w.starts_with("-"))))
+        out.push(shown)
+    }
+    out
+}
+
+/// The secrets of an environment that are worth looking for elsewhere: long enough, and not to be read in the backup
+/// anyway. With the password "postgres", hiding that word would protect nothing and only break the command.
+pub fn secret_values(env: Vec<str>, image: str, container: str) -> Vec<str> {
+    let open = [container.clone()].to_vec()
+    for part in std.text.replace(std.text.replace(image, ":", "/"), "@", "/").split("/") { open.push(part.clone()) }
+    let found = Vec.new<str>()
+    for item in env {
+        let (name, value) = try { let p = item.split_once("=")?; (p.before.clone(), p.after.clone()) } catch { _ => continue }
+        if !is_secret_env(name, value) { open.push(value) } else if value.len() >= 6u64 { found.push(value) }
+    }
+    found.retain { (v: str) -> bool => !open.contains(v) }
+    found.sort_by { (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) }
+    found
+}
+
+pub fn scrub_labels(labels_json: str) -> str {
+    let v = try { std.json.Value.parse(labels_json)? } catch { _ => return labels_json.clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let text = values[i].as_str() ?? ""
+                if i > 0u64 { b.push_str(",") }
+                push_jstr(mut b, keys[i])
+                b.push_str(":")
+                if (is_secret_option(keys[i]) && may_be_secret(text)) || has_embedded_url_credentials(text) { push_jstr(mut b, HIDDEN) } else { b.push_str(values[i].encode()) }
+            }
+        }
+        _ => ()
+    }
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+/// Returns true when `val` contains embedded URL credentials like `https://user:pass@host`, `redis://:pass@cache` or
+/// `https://token@host`.
+pub fn has_embedded_url_credentials(val: str) -> bool {
+    let sb: [u8] = val
+    if sb.len() < 7u64 {
+        return false
+    }
+    let low = ascii_lower(val)
+    let i: u64 = 0u64
+    while i + 3u64 < sb.len() {
+        // Look for "://"
+        if sb[i] == 58u8 && sb[i + 1u64] == 47u8 && sb[i + 2u64] == 47u8 {
+            let j = i + 3u64
+            let colon_pos: Option<u64> = .None
+            while j < sb.len() {
+                let c = sb[j]
+                // Stop scanning authority at '/', '?', '#', whitespace
+                if c == 47u8 || c == 63u8 || c == 35u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                    break
+                }
+                if c == 58u8 && colon_pos is .None {
+                    colon_pos = .Some(j)
+                } else if c == 64u8 {
+                    // '@' found: credentials exist if ':' preceded '@' with at least one password byte
+                    if colon_pos is .Some(cp) {
+                        if j > cp + 1u64 {
+                            return true
+                        }
+                    } else if j > i + 3u64 && (low.contains("http://") || low.contains("https://")) {
+                        return true
+                    }
+                    break
+                }
+                j = j + 1u64
+            }
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+/// Returns true when an env var (`key=val`) should be redacted under `include_secrets: false`.
+pub fn is_secret_env(key: str, val: str) -> bool {
+    // DB_PASSWORD_FILE=/run/secrets/db only says where the secret is.
+    if ascii_lower(key).ends_with("_file") && val.starts_with("/") { return false }
+    is_secret_env_key(key) || has_embedded_url_credentials(val)
+}
+
+/// The settings for the container that loads a dump. It gets a password of its own where the backup has none, or only the
+/// name of a file with it, which need not be here. The dump then brings the real ones.
+pub fn helper_env(env: Vec<str>, password: str, mounts: Vec<TargetMount>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in env {
+        let (key, val) = try { let p = item.split_once("=")?; (p.before.clone(), p.after.clone()) } catch { _ => (item.clone(), "") }
+        let open = try { std.text.strip_suffix(key, "_FILE")? } catch { _ => "" }
+        if !open.is_empty() && open.ends_with("_PASSWORD") {
+            out.push("${open}=${password}")
+            continue
+        }
+        // A name in a file that is not here: the image's own name does as well.
+        if !open.is_empty() && (open.ends_with("_USER") || open.ends_with("_USERNAME") || open.ends_with("_DB") || open.ends_with("_DATABASE")) {
+            let there = false
+            for m in mounts { if ddd.posix.is_within(val, m.destination) { there = true } }
+            if !there {
+                if open == "MONGO_INITDB_ROOT_USERNAME" { out.push("${open}=root") }
+                continue
+            }
+        }
+        out.push(if val == "***REDACTED***" { "${key}=${password}" } else { item.clone() })
+    }
+    out
+}
+
+/// Smart secret scrubbing when `include_secrets` is unchecked:
+/// redacts only secret/credential keys or values with embedded URL credentials,
+/// preserving harmless runtime config vars like `PUID`, `PGID`, `TZ`, `UMASK`, `S6_*`, `POSTGRES_DB`, etc.
+pub fn scrub_env_secrets(env_list: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(env_list.len())
+    for item in env_list {
+        let pair_opt: Option<std.text.Pair> = try { .Some(item.split_once("=")?) } catch { _ => .None }
+        match pair_opt {
+            .Some(pair) => {
+                if is_secret_env(pair.before, pair.after) {
+                    out.push("${pair.before}=***REDACTED***")
+                } else {
+                    out.push(item.clone())
+                }
+            }
+            .None => out.push(item.clone()),
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Settings carried from Docker to the Golden Record and back
+// ============================================================================
+
+/// Docker HostConfig settings kept under Docker's own names. Anything not listed here or stored in a field of its own
+/// is lost in a restore.
+pub fn carried_host_keys() -> Vec<str> {
+    ["ReadonlyRootfs", "SecurityOpt", "Tmpfs", "Memory", "MemoryReservation", "MemorySwap", "NanoCpus", "CpuShares",
+     "CpuPeriod", "CpuQuota", "CpusetCpus", "CpusetMems", "PidsLimit", "Ulimits", "Sysctls", "ExtraHosts", "Dns",
+     "DnsOptions", "DnsSearch", "LogConfig", "Init", "GroupAdd", "OomScoreAdj", "OomKillDisable", "DeviceCgroupRules",
+     "BlkioWeight", "Runtime", "UsernsMode", "CgroupnsMode", "PidMode", "IpcMode", "UTSMode", "StorageOpt", "Annotations", "PublishAllPorts", "Links"].to_vec()
+}
+
+pub fn is_valid_propagation(p: str) -> bool {
+    p == "private" || p == "rprivate" || p == "shared" || p == "rshared" || p == "slave" || p == "rslave"
+}
+
+pub fn carried_config_keys() -> Vec<str> {
+    ["Domainname", "ExposedPorts", "Tty", "OpenStdin", "StdinOnce", "StopSignal", "StopTimeout", "MacAddress"].to_vec()
+}
+
+/// Capabilities that reach no further than the container's own namespaces, besides those Docker gives everyone.
+fn is_contained_capability(cap: str) -> bool {
+    let c = std.text.replace(std.text.ascii_upper_str(cap), "CAP_", "")
+    ["AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP",
+     "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT", "NET_ADMIN", "IPC_LOCK", "SYS_NICE"].to_vec().contains(c)
+}
+
+fn is_tightening_security_opt(opt: str) -> bool {
+    opt == "no-new-privileges" || opt == "no-new-privileges:true" || opt == "no-new-privileges=true"
+}
+
+/// The settings of a backup that let a container act on the host itself. A clone does not get them.
+pub fn host_powers(gr: view std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let hc = match gr.get_view("host_config") { .Some(h) => h, .None => return out }
+    if get_bool_field(hc, "privileged", false) { out.push("privileged mode") }
+    for c in read_str_array(hc, "cap_add") { if !is_contained_capability(c) { out.push("capability ${c}") } }
+    if hc.get_view("devices") is .Some(dv) {
+        for i in 0u64..dv.len() {
+            if dv.at_view(i) is .Some(d) { out.push("device ${get_str_field(d, "path_on_host")}") }
+        }
+    }
+    if hc.get_view("device_requests") is .Some(d) { if d.len() > 0u64 { out.push("graphics cards") } }
+    for m in read_mounts(gr) {
+        if m.mount_type == "bind" && (m.propagation == "shared" || m.propagation == "rshared") {
+            out.push("mount propagation ${m.propagation} (${m.destination})")
+        }
+    }
+    if hc.get_view("docker") is .Some(d) {
+        for o in read_str_array(d, "SecurityOpt") { if !is_tightening_security_opt(o) { out.push("security option ${ddd.posix.clip(o, 80u64)}") } }
+        if !read_str_array(d, "DeviceCgroupRules").is_empty() { out.push("device rules") }
+        let runtime = get_str_field(d, "Runtime")
+        if !runtime.is_empty() && runtime != "runc" { out.push("runtime ${runtime}") }
+        if !read_str_array(d, "GroupAdd").is_empty() { out.push("groups of the host") }
+        if !logs_stay_here(d) { out.push("logs sent elsewhere") }
+        for k in ["PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"] {
+            if get_str_field(d, k) == "host" { out.push("${k} host") }
+        }
+    }
+    out
+}
+
+/// Do the logs stay on this computer?
+pub fn logs_stay_here(d: view std.json.Value) -> bool {
+    let kind = match d.get_view("LogConfig") { .Some(l) => get_str_field(l, "Type"), .None => "" }
+    kind.is_empty() || kind == "json-file" || kind == "local" || kind == "none"
+}
+
+/// What of `cap_add` and `SecurityOpt` a clone keeps.
+pub fn contained_capabilities(hc: view std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    for c in read_str_array(hc, "cap_add") { if is_contained_capability(c) { out.push(c.clone()) } }
+    out
+}
+
+pub fn tightening_security_opts(d: view std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    for o in read_str_array(d, "SecurityOpt") { if is_tightening_security_opt(o) { out.push(o.clone()) } }
+    out
+}
+
+/// True for values that say nothing: null, false, 0, "" and empty lists or objects.
+fn is_blank(v: view std.json.Value) -> bool {
+    match v {
+        std.json.Value.Null => true,
+        std.json.Value.Bool { value } => !value,
+        std.json.Value.Number { .. } => (v.as_f64() ?? 0.0) == 0.0,
+        std.json.Value.Str { value } => value.is_empty(),
+        std.json.Value.List { items } => items.len() == 0u64,
+        std.json.Value.Object { keys, .. } => keys.len() == 0u64,
+    }
+}
+
+/// Docker's own defaults. Writing them down would only pin the restored container to them.
+fn is_docker_default(key: str, v: view std.json.Value) -> bool {
+    let s = v.as_str() ?? ""
+    if key == "IpcMode" { return s == "private" || s == "shareable" }
+    if key == "CgroupnsMode" { return s == "private" }
+    if key == "Runtime" { return s == "runc" }
+    if key == "LogConfig" {
+        if get_str_field(v, "Type") != "json-file" { return false }
+        return match v.get_view("Config") {
+            .Some(c) => is_blank(c),
+            .None => true,
+        }
+    }
+    false
+}
+
+/// A JSON object with the listed keys of `src` that say something.
+/// Labels as JSON, without those that DDD gives. It deletes what carries `ddd.drill`, and removes what belongs to a clone,
+/// so no archive may hand them out. Those that people set stay: without them the next backup could miss a database.
+pub fn foreign_labels(labels: view std.json.Value) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{")
+    match labels {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if (keys[i].starts_with("ddd.") && !["ddd.db.type", "ddd.db.path", "ddd.stack"].to_vec().contains(keys[i])) || (values[i].as_str() ?? "") == HIDDEN { continue }
+                if b.len() > 1u64 { b.push_str(",") }
+                push_jstr(mut b, keys[i])
+                b.push_str(":")
+                b.push_str(values[i].encode())
+            }
+        }
+        _ => ()
+    }
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+pub fn copy_settings(src: view std.json.Value, wanted: Vec<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{")
+    for k in wanted {
+        if src.get_view(k) is .Some(v) {
+            if is_blank(v) || is_docker_default(k, v) { continue }
+            if b.len() > 1u64 { b.push_str(",") }
+            push_jstr(mut b, k)
+            b.push_str(":")
+            b.push_str(if k == "Labels" { foreign_labels(v) } else { v.encode() })
+        }
+    }
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+fn carried_settings(src: view std.json.Value, wanted: Vec<str>, include_secrets: bool) -> str {
+    let keys = Vec.with_capacity<str>(wanted.len())
+    for k in wanted {
+        // Log drivers take tokens as options.
+        if k == "LogConfig" && !include_secrets {
+            let opts = match src.get_view("LogConfig") {
+                .Some(lc) => ascii_lower(lc.encode()),
+                .None => "",
+            }
+            if opts.contains("token") || opts.contains("secret") || opts.contains("password") || opts.contains("://") { continue }
+        }
+        keys.push(k.clone())
+    }
+    copy_settings(src, keys)
+}
+
+fn volume_subpath(info: view std.json.Value, destination: str) -> str {
+    if info.get_view("HostConfig") is .Some(hc) {
+        if hc.get_view("Mounts") is .Some(mv) {
+            for i in 0u64..mv.len() {
+                if mv.at_view(i) is .Some(m) {
+                    if get_str_field(m, "Target") != destination { continue }
+                    if m.get_view("VolumeOptions") is .Some(vo) { return get_str_field(vo, "Subpath") }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Options that a mount can have. In a list of them, a password with a comma in it goes on until one of these.
+const MOUNT_OPTIONS: [str; 52] = ["addr", "ip", "port", "vers", "nfsvers", "minorversion", "proto", "sec", "uid", "gid", "file_mode", "dir_mode", "mode", "umask", "size", "user", "username", "domain", "dom", "workgroup", "iocharset", "cache", "rsize", "wsize", "timeo", "retrans", "actimeo", "soft", "hard", "ro", "rw", "nolock", "lock", "noperm", "nobrl", "mfsymlinks", "nounix", "serverino", "noserverino", "seal", "forceuid", "forcegid", "nofail", "_netdev", "noatime", "nodev", "nosuid", "noexec", "tcp", "udp", "bind", "allow_other"]
+
+const YOUR_OWN: str = "<your own>"
+
+fn is_mount_option(name: str) -> bool {
+    for o in MOUNT_OPTIONS { if o == name { return true } }
+    false
+}
+
+fn names_a_login(name: str, value: str) -> bool {
+    let w = std.text.replace(std.text.replace(ascii_lower(name.trim()), "passive", ""), "bypass", "")
+    for s in ["pass", "pwd", "secret", "key", "token", "cred", "authoriz"] { if w.contains(s) { return true } }
+    // "auth" and "basic_auth" hold one, "auth_type" and "env_auth=true" do not.
+    w.ends_with("auth") && !["true", "false", "1", "0"].to_vec().contains(ascii_lower(value))
+}
+
+/// Has this address a login in it, as in "me:password@nas"? `after` is what follows "://". An "@" further back, in the
+/// name of a folder, is none, unless something that is no port comes before it.
+fn has_login(after: str, scheme: bool) -> bool {
+    if !after.contains("@") { return false }
+    let host = after.split("/")[0u64].clone()
+    if host.contains("@") && (scheme || try { host.split_once("@")?.before.contains(":") } catch { _ => false }) { return true }
+    let port = try { host.split_once(":")?.after } catch { _ => return false }
+    // "nas:/films/@backups"
+    if port.is_empty() { return false }
+    let number = try { let _ = port.parse_u64()?; true } catch { _ => false }
+    !number
+}
+
+/// The part of `text` that may stay, when there is an address with a login in it.
+fn before_login(text: str) -> Option<str> {
+    if text.contains("://") {
+        let (scheme, after) = try { let s = text.split_once("://")?; (s.before, s.after) } catch { _ => return .None }
+        return if has_login(after, true) { .Some("${scheme}://") } else { .None }
+    }
+    if text.starts_with("//") { return if has_login(text[2u64..text.len()].clone(), false) { .Some("//") } else { .None } }
+    if has_login(text, false) { .Some("") } else { .None }
+}
+
+/// Options of a volume, with the logins in them left out. Those of a network drive look like "o=username=me,password=x".
+/// When in doubt, more is left out: these go into messages, and into backups without secrets.
+pub fn without_logins(opts: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for o in opts {
+        let (name, value) = try { let s = o.split_once("=")?; (s.before, s.after) } catch { _ => ("", o.clone()) }
+        let head = if name.is_empty() { "" } else { "${name}=" }
+        if names_a_login(name, value) || (ascii_lower(name).starts_with("user") && value.contains("%")) { out.push("${head}${YOUR_OWN}"); continue }
+        // One value, whatever is in it. "Authorization: Basic x" is one too.
+        if name != "o" {
+            let title = try { value.split_once(":")?.before } catch { _ => "" }
+            if !title.is_empty() && !title.contains("=") && names_a_login(title, "") { out.push("${head}${title}:${YOUR_OWN}"); continue }
+            let first = value.split("=")[0u64].clone()
+            if first == value || first.contains("://") {
+                if before_login(value) is .Some(keep) { out.push("${head}${keep}${YOUR_OWN}"); continue }
+            }
+        }
+        // Two commas are one in a password.
+        let parts = std.text.replace(value, ",,", "\u{1}").split(",")
+        let kept = Vec.new<str>()
+        let inside = false     // of something that is left out
+        let address = false    // which is an address, so an "@" can still belong to it
+        for i in 0u64..parts.len() {
+            let part = std.text.replace(parts[i], "\u{1}", ",,")
+            let words = part.split("=")
+            if inside && is_mount_option(ascii_lower(words[0u64])) && !(address && part.contains("@")) { inside = false }
+            if inside { continue }
+            address = false
+            let hit: Option<u64> = .None
+            for k in 0u64..words.len() { if hit is .None && k + 1u64 < words.len() && names_a_login(words[k], words[k + 1u64]) { hit = .Some(k) } }
+            if hit is .Some(h) {
+                kept.push("${std.text.join(words[0u64..(h + 1u64)].to_vec(), "=")}=${YOUR_OWN}")
+                inside = true
+                continue
+            }
+            if part.contains("%") && ascii_lower(words[0u64]).starts_with("user") {
+                // "user=me%password", in the way of Samba
+                kept.push("${words[0u64]}=${YOUR_OWN}")
+                inside = true
+                continue
+            }
+            // The rest of an address with a comma in its login comes in the next parts.
+            let (label, text) = if words.len() > 1u64 && !words[0u64].contains(":") { ("${words[0u64]}=", part[(words[0u64].len() + 1u64)..part.len()].clone()) } else { ("", part.clone()) }
+            let more = text.clone()
+            let split = i + 1u64 < parts.len() && !is_mount_option(ascii_lower(parts[i + 1u64].split("=")[0u64])) || is_open(text)
+            if split && text.contains("//") { for k in (i + 1u64)..parts.len() { more = "${more},${parts[k]}" } }
+            if before_login(more) is .Some(keep) {
+                kept.push("${label}${keep}${YOUR_OWN}")
+                inside = true
+                address = true
+            } else { kept.push(part.clone()) }
+        }
+        out.push("${head}${std.text.join(kept, ",")}")
+    }
+    out
+}
+
+/// Does this end within a login, as in "https://me:pass"? After a host there can only be a port.
+fn is_open(text: str) -> bool {
+    let after = try { text.split_once("://")?.after } catch { _ => return false }
+    if after.contains("/") { return false }
+    let port = try { after.split_once(":")?.after } catch { _ => return false }
+    let number = try { let _ = port.parse_u64()?; true } catch { _ => false }
+    !number
+}
+
+/// Where a volume keeps its data, without a login in it.
+pub fn device_shown(device: str) -> str {
+    let o = without_logins(["device=${device}"].to_vec())[0u64].clone()
+    o[7u64..o.len()].clone()
+}
+
+/// What to say about a volume that does not come back where it was: a restore makes ordinary volumes, because it must
+/// not write to a network drive without being asked. It does use one that is already there. Empty when nothing is to say.
+pub fn elsewhere_note(m: MountInfo, name: str) -> str {
+    if m.mount_type != "volume" || m.driver.is_empty() { return "" }
+    let cmd = "docker volume create"
+    if m.driver != "local" { cmd = "${cmd} --driver ${shell_word(m.driver)}" }
+    for o in without_logins(m.driver_opts) { cmd = "${cmd} --opt ${shell_word(o)}" }
+    "To keep it there, make it before the restore: ${cmd} ${shell_word(name)}"
+}
+
+fn shell_word(w: str) -> str {
+    let sb: [u8] = w
+    let plain = !sb.is_empty()
+    for c in sb { if !(is_ascii_alnum(c) || c == 95u8 || (c >= 43u8 && c <= 47u8) || c == 58u8 || c == 61u8 || c == 64u8) { plain = false } }
+    if plain { w.clone() } else { "'${std.text.replace(w, "'", r#"'\''"#)}'" }
+}
+
+pub fn is_builtin_network(name: str) -> bool {
+    name == "bridge" || name == "host" || name == "none"
+}
+
+/// Docker's short or long container id: 12 or 64 lowercase hex digits.
+fn is_container_id(s: str) -> bool {
+    if s.len() != 12u64 && s.len() != 64u64 { return false }
+    let sb: [u8] = s
+    for i in 0u64..sb.len() {
+        if !((sb[i] >= 48u8 && sb[i] <= 57u8) || (sb[i] >= 97u8 && sb[i] <= 102u8)) { return false }
+    }
+    true
+}
+
+/// The address of a network card to give a restored container again. Docker does not tell a chosen one from one it made
+/// up itself, and neither does harm. Only one that older versions made from the IP address stays behind: another
+/// container may get that IP address now, and with it the same card. Other drivers, such as ipvlan, take no address.
+pub fn kept_mac(connection: view std.json.Value, driver: str) -> str {
+    let mac = ascii_lower(get_str_field(connection, "MacAddress"))
+    if driver != "bridge" && driver != "macvlan" { return "" }
+    let from_ip = "02:42"
+    for part in get_str_field(connection, "IPAddress").split(".") {
+        let n = try { part.parse_u64()? } catch { _ => return mac }
+        if n > 255u64 { return mac }
+        let digits = "0123456789abcdef"
+        from_ip = "${from_ip}:${digits[(n / 16u64)..(n / 16u64 + 1u64)]}${digits[(n % 16u64)..(n % 16u64 + 1u64)]}"
+    }
+    if mac == from_ip { "" } else { mac }
+}
+
+/// The same for a container in Docker's own network `bridge`, or for one that did not run: older versions of Docker
+/// name the chosen address in the settings.
+pub fn main_mac(gr: view std.json.Value) -> str {
+    let mac = ""
+    if gr.get_view("networks") is .Some(nv) {
+        if nv.get_view("bridge") is .Some(b) { mac = kept_mac(b, "bridge") }
+    }
+    if mac.is_empty() {
+        if gr.get_view("config") is .Some(cfg) { if cfg.get_view("docker") is .Some(d) { mac = get_str_field(d, "MacAddress") } }
+    }
+    mac
+}
+
+/// The address in the settings, for a container that was in `network` when nobody could see its card. Only a network
+/// that takes one gets it, and not when it belongs to the card in Docker's own network.
+pub fn chosen_mac(gr: view std.json.Value, network: str) -> str {
+    if gr.get_view("networks") is .Some(nv) { if !(nv.get_view("bridge") is .None) { return "" } }
+    let driver = ""
+    if gr.get_view("network_defs") is .Some(defs) { if defs.get_view(network) is .Some(d) { driver = get_str_field(d, "Driver") } }
+    if driver != "bridge" && driver != "macvlan" { return "" }
+    if gr.get_view("config") is .Some(cfg) { if cfg.get_view("docker") is .Some(d) { return get_str_field(d, "MacAddress") } }
+    ""
+}
+
+/// Links in the old way, for containers in Docker's own network: "container:name".
+pub fn old_links(gr: view std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if gr.get_view("host_config") is .Some(hc) {
+        if hc.get_view("docker") is .Some(d) {
+            // Docker says "/db:/web/name".
+            for l in read_str_array(d, "Links") {
+                let pair = try { l.split_once(":")? } catch { _ => continue }
+                out.push("${strip_leading_slash(pair.before)}:${split_posix_parent_and_name(pair.after).1}")
+            }
+        }
+    }
+    out
+}
+
+/// The hostname someone chose, empty when Docker made it from the container id. In the network of the computer it is the
+/// name of that computer.
+pub fn chosen_hostname(gr: view std.json.Value) -> str {
+    if gr.get_view("host_config") is .Some(hc) { if get_str_field(hc, "network_mode") == "host" { return "" } }
+    let h = match gr.get_view("identity") {
+        .Some(idv) => get_str_field(idv, "hostname"),
+        .None => "",
+    }
+    if is_container_id(h) { "" } else { h }
+}
+
+pub fn read_mounts(gr: view std.json.Value) -> Vec<MountInfo> {
+    let out = Vec.new<MountInfo>()
+    if gr.get_view("host_config") is .Some(hc) {
+        if hc.get_view("mounts") is .Some(mv) {
+            for i in 0u64..mv.len() {
+                if mv.at_view(i) is .Some(m) {
+                    out.push(MountInfo {
+                        mount_type: get_str_field(m, "type"),
+                        source: get_str_field(m, "source"),
+                        destination: get_str_field(m, "destination"),
+                        read_only: get_bool_field(m, "read_only", false),
+                        subpath: get_str_field(m, "subpath"),
+                        device: get_str_field(m, "device"),
+                        driver: get_str_field(m, "driver"),
+                        driver_opts: read_str_array(m, "driver_opts"),
+                        labels_json: match m.get_view("labels") {
+                            .Some(l) => if l.is_object() { l.encode() } else { "" },
+                            .None => "",
+                        },
+                        propagation: {
+                            let p = get_str_field(m, "propagation")
+                            if is_valid_propagation(p) && p != "rprivate" { p } else { "" }
+                        },
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn read_ports(gr: view std.json.Value) -> Vec<PortBinding> {
+    let out = Vec.new<PortBinding>()
+    if gr.get_view("host_config") is .Some(hc) {
+        if hc.get_view("ports") is .Some(pv) {
+            for i in 0u64..pv.len() {
+                if pv.at_view(i) is .Some(p) {
+                    let cp = get_str_field(p, "container_port")
+                    if !cp.is_empty() {
+                        out.push(PortBinding { container_port: cp, host_ip: get_str_field(p, "host_ip"), host_port: get_str_field(p, "host_port") })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The user-defined networks a container was on, with its names there.
+pub fn read_networks(gr: view std.json.Value) -> Vec<NetworkAttachment> {
+    let out = Vec.new<NetworkAttachment>()
+    if gr.get_view("networks") is .Some(nv) {
+        match nv {
+            std.json.Value.Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if is_builtin_network(keys[i]) { continue }
+                    let aliases = Vec.new<str>()
+                    for a in read_str_array(values[i], "Aliases") {
+                        if !is_container_id(a) && !aliases.contains(a) { aliases.push(a.clone()) }
+                    }
+                    let ipam = match values[i].get_view("IPAMConfig") {
+                        .Some(c) => if is_blank(c) { "" } else { c.encode() },
+                        .None => "",
+                    }
+                    let driver = ""
+                    if gr.get_view("network_defs") is .Some(defs) {
+                        if defs.get_view(keys[i]) is .Some(d) { driver = get_str_field(d, "Driver") }
+                    }
+                    let more = copy_settings(values[i], ["DriverOpts", "GwPriority"].to_vec())
+                    out.push(NetworkAttachment { name: keys[i].clone(), aliases: move aliases, ipam_json: ipam, links: read_str_array(values[i], "Links"), mac: kept_mac(values[i], driver), mac_is_seen: driver == "macvlan", more_json: if more == "{}" { "" } else { more } })
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// The network most of a stack talks over: Compose's default one, else the first any service is on.
+pub fn main_stack_network(stack_name: str, golden_records: Vec<str>) -> str {
+    let first = ""
+    for raw in golden_records {
+        let gr = try { std.json.Value.parse(raw)? } catch { _ => continue }
+        for n in read_networks(gr) {
+            if n.name == "${stack_name}_default" { return n.name.clone() }
+            if first.is_empty() { first = n.name.clone() }
+        }
+    }
+    first
+}
+
+/// The networks of one service in a restored stack. `main_from` becomes `main_to`; the others keep their name in an
+/// in-place restore and get the suffix in a clone, so a clone never answers to the original's names.
+pub fn stack_service_networks(gr: view std.json.Value, service: str, suffix: str, main_from: str, main_to: str, always_main: bool) -> Vec<NetworkAttachment> {
+    let out = read_networks(gr)
+    for i in 0u64..out.len() {
+        out[i].name = if out[i].name == main_from { main_to.clone() } else { "${out[i].name}${suffix}" }
+        if !out[i].aliases.contains(service) { out[i].aliases.push(service.clone()) }
+        if !suffix.is_empty() {
+            out[i].ipam_json = ""
+            out[i].mac = ""
+            out[i].more_json = ""
+            let links = Vec.new<str>()
+            for l in out[i].links {
+                let pair = try { l.split_once(":")? } catch { _ => continue }
+                links.push("${pair.before}${suffix}:${pair.after}")
+            }
+            out[i].links = move links
+        }
+    }
+    if out.is_empty() && always_main {
+        out.push(NetworkAttachment { name: main_to.clone(), aliases: [service.clone()].to_vec() })
+    }
+    out
+}
+
+/// Names of environment variables whose values were left out of the backup.
+pub fn redacted_env_names(gr: view std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if gr.get_view("config") is .Some(cfg) {
+        for item in read_str_array(cfg, "env") {
+            if item.ends_with("=***REDACTED***") {
+                let v: view str = item[0..(item.len() - 15u64)]
+                out.push(v.to_owned())
+            }
+        }
+        for (key, what) in [("entrypoint", "a password in its entrypoint"), ("cmd", "a password in its command")] {
+            for w in read_str_array(cfg, key) { if w.contains(HIDDEN) { out.push(what.clone()); break } }
+        }
+        if cfg.get_view("healthcheck") is .Some(h) { if h.encode().contains(HIDDEN) { out.push("a password in its health check") } }
+        if cfg.get_view("labels") is .Some(l) {
+            match l {
+                std.json.Value.Object { keys, values } => { for i in 0u64..keys.len() { if (values[i].as_str() ?? "") == HIDDEN { out.push("the label ${keys[i]}") } } }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+pub fn extract_golden_record(
+    sock_path: str,
+    container_ref: str,
+    timestamp_iso: str,
+) -> ExtractedContainer needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.json.Bad } {
+    extract_golden_record_with_options(sock_path, container_ref, timestamp_iso, true)?
+}
+
+pub fn extract_golden_record_with_options(
+    sock_path: str,
+    container_ref: str,
+    timestamp_iso: str,
+    include_secrets: bool,
+) -> ExtractedContainer needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.json.Bad } {
+    let cref = ddd.docker_api.url_encode_segment(container_ref)
+    let info = ddd.docker_api.get_json(sock_path, "/containers/${cref}/json")?
+    // Docker answers for a missing container as well, with a message in place of the container.
+    if get_str_field(info, "Id").is_empty() { fail std.sys.io_of(2i32, container_ref) }
+    let ver = try { ddd.docker_api.get_json(sock_path, "/version")? } catch { _ => std.json.Value.Null }
+    let dinfo = try { ddd.docker_api.get_json(sock_path, "/info")? } catch { _ => std.json.Value.Null }
+
+    let full_id = get_str_field(info, "Id")
+    let raw_name = get_str_field(info, "Name")
+    let name = strip_leading_slash(raw_name)
+    let state_status = ""
+    if info.get_view("State") is .Some(st) {
+        state_status = get_str_field(st, "Status")
+    }
+
+    let image_name = ""
+    let hostname = ""
+    let working_dir = ""
+    let user_spec = ""
+    let all_env = Vec.new<str>()
+    let cmd_arr = Vec.new<str>()
+    let ep_arr = Vec.new<str>()
+    let labels_json = "{}"
+    let compose_file = ""
+    let compose_svc = ""
+    let stack_name = ""
+    let db_type_label = ""
+    let db_path_label = ""
+    let depends_on = Vec.new<DependsOnEntry>()
+    let healthcheck = HealthcheckSpec {}
+
+    if info.get_view("Config") is .Some(cfg) {
+        image_name = get_str_field(cfg, "Image")
+        hostname = get_str_field(cfg, "Hostname")
+        working_dir = get_str_field(cfg, "WorkingDir")
+        user_spec = get_str_field(cfg, "User")
+        all_env = read_str_array(cfg, "Env")
+        cmd_arr = read_str_array(cfg, "Cmd")
+        ep_arr = read_str_array(cfg, "Entrypoint")
+        if cfg.get_view("Healthcheck") is .Some(hcv) {
+            let hc_test = read_str_array(hcv, "Test")
+            if !hc_test.is_empty() {
+                healthcheck = HealthcheckSpec {
+                    cmd_test: move hc_test,
+                    interval_ns: get_i64_field(hcv, "Interval", 0i64),
+                    timeout_ns: get_i64_field(hcv, "Timeout", 0i64),
+                    retries: get_i64_field(hcv, "Retries", 0i64),
+                    start_period_ns: get_i64_field(hcv, "StartPeriod", 0i64),
+                    start_interval_ns: get_i64_field(hcv, "StartInterval", 0i64),
+                }
+            }
+        }
+        if cfg.get_view("Labels") is .Some(lbls) {
+            labels_json = lbls.encode()
+            compose_file = get_str_field(lbls, "com.docker.compose.project.config_files")
+            compose_svc = get_str_field(lbls, "com.docker.compose.service")
+            let cp = get_str_field(lbls, "com.docker.compose.project")
+            let ds = get_str_field(lbls, "ddd.stack")
+            stack_name = if !cp.is_empty() { cp } else { ds }
+            let dep_lbl = get_str_field(lbls, "com.docker.compose.depends_on")
+            if !dep_lbl.is_empty() {
+                depends_on = parse_compose_depends_on(dep_lbl)
+            }
+            db_type_label = get_str_field(lbls, "ddd.db.type")
+            db_path_label = get_str_field(lbls, "ddd.db.path")
+        }
+    }
+
+    // Image digest
+    let image_id = get_str_field(info, "Image")
+    let digest = ""
+    let fingerprint = ""
+    let image_env = Vec.new<str>()
+    let image_labels_json = "{}"
+    let image_ports = Vec.new<str>()
+    if !image_id.is_empty() {
+        let img_enc = ddd.docker_api.url_encode_segment(image_id)
+        let img_val = try { ddd.docker_api.get_json(sock_path, "/images/${img_enc}/json")? } catch { _ => std.json.Value.Null }
+        if img_val.get_view("Config") is .Some(icfg) {
+            image_env = read_str_array(icfg, "Env")
+            if icfg.get_view("ExposedPorts") is .Some(e) {
+                match e {
+                    std.json.Value.Object { keys, .. } => for i in 0u64..keys.len() { image_ports.push(keys[i].clone()) },
+                    _ => (),
+                }
+            }
+            if icfg.get_view("Labels") is .Some(il) {
+                if il.is_object() { image_labels_json = il.encode() }
+            }
+        }
+        let digests = read_str_array(img_val, "RepoDigests")
+        digest = ddd.images.own_digest(image_name, digests)
+        if digest.is_empty() && !digests.is_empty() { digest = digests[0u64].clone() }
+        fingerprint = ddd.images.fingerprint_of(img_val)
+    }
+
+    // Mounts
+    let mounts = Vec.new<MountInfo>()
+    if info.get_view("Mounts") is .Some(mv) {
+        match mv {
+            std.json.Value.List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let m = items[i]
+                    let mtype = get_str_field(m, "Type")
+                    let dst = get_str_field(m, "Destination")
+                    let ro = !get_bool_field(m, "RW", true)
+                    let src = if mtype == "volume" {
+                        let vn = get_str_field(m, "Name")
+                        if !vn.is_empty() { vn } else { get_str_field(m, "Source") }
+                    } else {
+                        get_str_field(m, "Source")
+                    }
+                    if !dst.is_empty() && (mtype == "volume" || mtype == "bind") {
+                        let device = ""
+                        let labels = ""
+                        let driver = ""
+                        let driver_opts = Vec.new<str>()
+                        if mtype == "volume" {
+                            let vol = try { ddd.docker_api.get_json(sock_path, "/volumes/${ddd.docker_api.url_encode_segment(src)}")? } catch { _ => std.json.Value.Null }
+                            driver = get_str_field(vol, "Driver")
+                            if vol.get_view("Options") is .Some(vo) {
+                                device = get_str_field(vo, "device")
+                                match vo {
+                                    std.json.Value.Object { keys, values } => for k in 0u64..keys.len() { driver_opts.push("${keys[k]}=${values[k].as_str() ?? ""}") },
+                                    _ => (),
+                                }
+                            }
+                            if driver == "local" && driver_opts.is_empty() { driver = "" }
+                            if !include_secrets {
+                                driver_opts = without_logins(driver_opts)
+                                device = device_shown(device)
+                            }
+                            if vol.get_view("Labels") is .Some(vl) {
+                                if vl.is_object() { labels = vl.encode() }
+                            }
+                        }
+                        let raw_prop = if mtype == "bind" { get_str_field(m, "Propagation") } else { "" }
+                        let prop = if is_valid_propagation(raw_prop) && raw_prop != "rprivate" { raw_prop } else { "" }
+                        mounts.push(MountInfo {
+                            mount_type: mtype,
+                            source: src,
+                            subpath: volume_subpath(info, dst),
+                            destination: dst,
+                            read_only: ro,
+                            device: device,
+                            labels_json: labels,
+                            driver: driver,
+                            driver_opts: move driver_opts,
+                            propagation: prop,
+                        })
+                    }
+                    i = i + 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Restart policy, PortBindings, NetworkMode, and hardware/runtime HostConfig fields
+    let restart_policy = "no"
+    let ports = Vec.new<PortBinding>()
+    let raw_network_mode = ""
+    let cap_add = Vec.new<str>()
+    let cap_drop = Vec.new<str>()
+    let devices = Vec.new<DeviceMapping>()
+    let privileged = false
+    let shm_size: i64 = 0i64
+    let device_requests_json = "[]"
+    let restart_retries: i64 = 0i64
+    let tmpfs_mounts = std.bytes.Bytes.new()
+    let docker_host_json = "{}"
+    let docker_config_json = "{}"
+    if info.get_view("Config") is .Some(cfg) { docker_config_json = carried_settings(cfg, carried_config_keys(), include_secrets) }
+
+    if info.get_view("HostConfig") is .Some(hc) {
+        raw_network_mode = get_str_field(hc, "NetworkMode")
+        docker_host_json = carried_settings(hc, carried_host_keys(), include_secrets)
+        if hc.get_view("Mounts") is .Some(mv) {
+            for i in 0u64..mv.len() {
+                if mv.at_view(i) is .Some(m) {
+                    if get_str_field(m, "Type") != "tmpfs" { continue }
+                    if !tmpfs_mounts.is_empty() { tmpfs_mounts.push_str(",") }
+                    tmpfs_mounts.push_str(copy_settings(m, ["Type", "Target", "TmpfsOptions"].to_vec()))
+                }
+            }
+        }
+        cap_add = read_str_array(hc, "CapAdd")
+        cap_drop = read_str_array(hc, "CapDrop")
+        privileged = get_bool_field(hc, "Privileged", false)
+        let raw_shm = get_i64_field(hc, "ShmSize", 0i64)
+        if raw_shm > 0i64 && raw_shm != 67108864i64 {
+            shm_size = raw_shm
+        }
+        if hc.get_view("Devices") is .Some(dv) {
+            match dv {
+                std.json.Value.List { items } => {
+                    let di: u64 = 0u64
+                    while di < items.len() {
+                        let poh = get_str_field(items[di], "PathOnHost")
+                        let pic = get_str_field(items[di], "PathInContainer")
+                        let perms = get_str_field(items[di], "CgroupPermissions")
+                        if !poh.is_empty() && !pic.is_empty() {
+                            devices.push(DeviceMapping {
+                                path_on_host: poh,
+                                path_in_container: pic,
+                                cgroup_permissions: if perms.is_empty() { "rwm" } else { perms },
+                            })
+                        }
+                        di = di + 1u64
+                    }
+                }
+                _ => ()
+            }
+        }
+        if hc.get_view("DeviceRequests") is .Some(drv) {
+            match drv {
+                std.json.Value.List { items } => {
+                    if items.len() > 0u64 {
+                        device_requests_json = drv.encode()
+                    }
+                }
+                _ => ()
+            }
+        }
+        if hc.get_view("RestartPolicy") is .Some(rp) {
+            let rname = get_str_field(rp, "Name")
+            if !rname.is_empty() {
+                restart_policy = rname
+            }
+            restart_retries = get_i64_field(rp, "MaximumRetryCount", 0i64)
+        }
+        if hc.get_view("PortBindings") is .Some(pb) {
+            match pb {
+                std.json.Value.Object { keys, values } => {
+                    let pi: u64 = 0u64
+                    while pi < keys.len() {
+                        let cport = keys[pi].clone()
+                        match values[pi] {
+                            std.json.Value.List { items } => {
+                                let bi: u64 = 0u64
+                                while bi < items.len() {
+                                    let hip = get_str_field(items[bi], "HostIp")
+                                    let hport = get_str_field(items[bi], "HostPort")
+                                    ports.push(PortBinding {
+                                        container_port: cport.clone(),
+                                        host_ip: hip,
+                                        host_port: hport,
+                                    })
+                                    bi = bi + 1u64
+                                }
+                            }
+                            _ => ()
+                        }
+                        pi = pi + 1u64
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Resolve `container:<id>` network_mode to `service:<svc>` (same stack) or `container:<name>`
+    let network_mode = if raw_network_mode.starts_with("container:") {
+        let ref_v: view str = raw_network_mode[10..raw_network_mode.len()]
+        let target_ref = ref_v.to_owned()
+        let t_enc = ddd.docker_api.url_encode_segment(target_ref)
+        let tinfo = try { ddd.docker_api.get_json(sock_path, "/containers/${t_enc}/json")? } catch { _ => std.json.Value.Null }
+        let t_name = strip_leading_slash(get_str_field(tinfo, "Name"))
+        let t_stack = ""
+        let t_svc = ""
+        if tinfo.get_view("Config") is .Some(tcfg) {
+            if tcfg.get_view("Labels") is .Some(tlbls) {
+                let tcp = get_str_field(tlbls, "com.docker.compose.project")
+                let tds = get_str_field(tlbls, "ddd.stack")
+                t_stack = if !tcp.is_empty() { tcp } else { tds }
+                t_svc = get_str_field(tlbls, "com.docker.compose.service")
+            }
+        }
+        resolve_network_mode_str(raw_network_mode, stack_name, t_name, t_stack, t_svc)
+    } else {
+        resolve_network_mode_str(raw_network_mode, stack_name, "", "", "")
+    }
+
+    // Networks
+    let net_names = Vec.new<str>()
+    let networks_raw = "{}"
+    let network_defs = std.bytes.Bytes.new()
+    if info.get_view("NetworkSettings") is .Some(ns) {
+        if ns.get_view("Networks") is .Some(nets) {
+            networks_raw = nets.encode()
+            match nets {
+                std.json.Value.Object { keys, .. } => {
+                    let i: u64 = 0u64
+                    while i < keys.len() {
+                        net_names.push(keys[i].clone())
+                        if !is_builtin_network(keys[i]) {
+                            let net = try { ddd.docker_api.get_json(sock_path, "/networks/${ddd.docker_api.url_encode_segment(keys[i])}")? } catch { _ => std.json.Value.Null }
+                            if !network_defs.is_empty() { network_defs.push_str(",") }
+                            push_jstr(mut network_defs, keys[i])
+                            network_defs.push_str(":")
+                            network_defs.push_str(copy_settings(net, ["Driver", "Internal", "Attachable", "EnableIPv6", "Options", "IPAM", "Labels"].to_vec()))
+                        }
+                        i = i + 1u64
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Runtime UID/GID probe (best-effort if container is running)
+    let runtime_uid = ""
+    let runtime_gid = ""
+    if state_status == "running" {
+        let id_res = try {
+            ddd.docker_api.exec_run(sock_path, full_id, ["id", "-u"])?
+        } catch {
+            _ => ddd.docker_api.ExecResult { exit_code: -1i64, stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        }
+        if id_res.exit_code == 0i64 {
+            let s = try { id_res.stdout.to_str()? } catch { _ => "" }
+            runtime_uid = s.trim()
+        }
+        let gid_res = try {
+            ddd.docker_api.exec_run(sock_path, full_id, ["id", "-g"])?
+        } catch {
+            _ => ddd.docker_api.ExecResult { exit_code: -1i64, stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+        }
+        if gid_res.exit_code == 0i64 {
+            let s = try { gid_res.stdout.to_str()? } catch { _ => "" }
+            runtime_gid = s.trim()
+        }
+    }
+
+    let db = detect_database(image_name, all_env, db_type_label, db_path_label)
+    db.version = ddd.databases.version_in_env(db.db_type, image_env)
+    if state_status == "running" && !db.db_type.is_empty() && db.db_type != "sqlite" {
+        let (present, version) = ddd.databases.ask_version(sock_path, full_id, db.db_type)
+        if !present { db = DbConfig {} }
+        if !version.is_empty() { db.version = version }
+    }
+    let emitted_env = if include_secrets { all_env.clone() } else { scrub_env_secrets(all_env) }
+    let known = if include_secrets { [] } else { secret_values(all_env, image_name, name) }
+    let shown_cmd = if include_secrets { cmd_arr.clone() } else { scrub_words(cmd_arr, known) }
+    let shown_ep = if include_secrets { ep_arr.clone() } else { scrub_words(ep_arr, known) }
+    if !include_secrets {
+        healthcheck.cmd_test = scrub_words(healthcheck.cmd_test, known)
+        labels_json = scrub_labels(labels_json)
+    }
+
+    // Serialize Golden Record JSON
+    let docker_ver = get_str_field(ver, "Version")
+    let api_ver = get_str_field(ver, "ApiVersion")
+    let host_os = get_str_field(dinfo, "OSType")
+    let host_arch = get_str_field(dinfo, "Architecture")
+    let host_kernel = get_str_field(dinfo, "KernelVersion")
+
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\n  \"schema_version\": \"2.2.0\",\n  \"extracted_at\": ")
+    push_jstr(mut b, timestamp_iso)
+    b.push_str(",\n  \"docker_version\": ")
+    push_jstr(mut b, docker_ver)
+    b.push_str(",\n  \"docker_api_version\": ")
+    push_jstr(mut b, api_ver)
+    b.push_str(",\n  \"source_host\": {\"os\": ")
+    push_jstr(mut b, host_os)
+    b.push_str(", \"architecture\": ")
+    push_jstr(mut b, host_arch)
+    b.push_str(", \"kernel_version\": ")
+    push_jstr(mut b, host_kernel)
+    b.push_str(", \"id\": ")
+    push_jstr(mut b, get_str_field(dinfo, "ID"))
+    b.push_str(", \"name\": ")
+    push_jstr(mut b, get_str_field(dinfo, "Name"))
+    b.push_str("},\n  \"image\": {\"name\": ")
+    push_jstr(mut b, image_name)
+    b.push_str(", \"digest\": ")
+    if digest.is_empty() { b.push_str("null") } else { push_jstr(mut b, digest) }
+    b.push_str(", \"id\": ")
+    push_jstr(mut b, image_id)
+    b.push_str(", \"fingerprint\": ")
+    push_jstr(mut b, fingerprint)
+    b.push_str(", \"is_local_build\": ")
+    b.push_str(if digest.is_empty() { "true" } else { "false" })
+    b.push_str("},\n  \"identity\": {\"name\": ")
+    push_jstr(mut b, name)
+    b.push_str(", \"hostname\": ")
+    push_jstr(mut b, hostname)
+    b.push_str(", \"runtime_uid\": ")
+    push_jstr(mut b, runtime_uid)
+    b.push_str(", \"runtime_gid\": ")
+    push_jstr(mut b, runtime_gid)
+    b.push_str("},\n  \"config\": {\"working_dir\": ")
+    push_jstr(mut b, working_dir)
+    b.push_str(", \"user\": ")
+    push_jstr(mut b, user_spec)
+    b.push_str(", \"cmd\": [")
+    let ci: u64 = 0u64
+    while ci < shown_cmd.len() {
+        if ci > 0u64 { b.push_str(",") }
+        push_jstr(mut b, shown_cmd[ci])
+        ci = ci + 1u64
+    }
+    b.push_str("], \"entrypoint\": [")
+    let epi: u64 = 0u64
+    while epi < shown_ep.len() {
+        if epi > 0u64 { b.push_str(",") }
+        push_jstr(mut b, shown_ep[epi])
+        epi = epi + 1u64
+    }
+    b.push_str("], \"env\": [")
+    let ei: u64 = 0u64
+    while ei < emitted_env.len() {
+        if ei > 0u64 { b.push_str(",") }
+        push_jstr(mut b, emitted_env[ei])
+        ei = ei + 1u64
+    }
+    b.push_str("], \"image_env\": [")
+    let shown_image_env = if include_secrets { image_env.clone() } else { scrub_env_secrets(image_env) }
+    for ii in 0u64..shown_image_env.len() {
+        if ii > 0u64 { b.push_str(",") }
+        push_jstr(mut b, shown_image_env[ii])
+    }
+    b.push_str("], \"image_ports\": ${std.json.encode(image_ports)}, \"labels\": ")
+    b.push_str(labels_json)
+    b.push_str(", \"image_labels\": ")
+    b.push_str(image_labels_json)
+    b.push_str(", \"docker\": ")
+    b.push_str(docker_config_json)
+    b.push_str(", \"healthcheck\": ")
+    if healthcheck.cmd_test.is_empty() {
+        b.push_str("null")
+    } else {
+        b.push_str("{\"test\": [")
+        let hti: u64 = 0u64
+        while hti < healthcheck.cmd_test.len() {
+            if hti > 0u64 { b.push_str(",") }
+            push_jstr(mut b, healthcheck.cmd_test[hti])
+            hti = hti + 1u64
+        }
+        b.push_str("], \"interval_ns\": ${healthcheck.interval_ns}, \"timeout_ns\": ${healthcheck.timeout_ns}, \"retries\": ${healthcheck.retries}, \"start_period_ns\": ${healthcheck.start_period_ns}, \"start_interval_ns\": ${healthcheck.start_interval_ns}}")
+    }
+    b.push_str("},\n  \"host_config\": {\"restart_policy\": ")
+    push_jstr(mut b, restart_policy)
+    b.push_str(", \"restart_max_retries\": ${restart_retries}, \"docker\": ")
+    b.push_str(docker_host_json)
+    b.push_str(", \"tmpfs_mounts\": [")
+    b.push_str(try { tmpfs_mounts.to_str()? } catch { _ => "" })
+    b.push_str("]")
+    b.push_str(", \"network_mode\": ")
+    push_jstr(mut b, network_mode)
+    b.push_str(", \"privileged\": ")
+    b.push_str(if privileged { "true" } else { "false" })
+    b.push_str(", \"shm_size\": ${shm_size}, \"cap_add\": [")
+    let cai: u64 = 0u64
+    while cai < cap_add.len() {
+        if cai > 0u64 { b.push_str(",") }
+        push_jstr(mut b, cap_add[cai])
+        cai = cai + 1u64
+    }
+    b.push_str("], \"cap_drop\": [")
+    let cdi: u64 = 0u64
+    while cdi < cap_drop.len() {
+        if cdi > 0u64 { b.push_str(",") }
+        push_jstr(mut b, cap_drop[cdi])
+        cdi = cdi + 1u64
+    }
+    b.push_str("], \"devices\": [")
+    let dvi: u64 = 0u64
+    while dvi < devices.len() {
+        if dvi > 0u64 { b.push_str(",") }
+        let d = devices[dvi]
+        b.push_str("{\"path_on_host\": ")
+        push_jstr(mut b, d.path_on_host)
+        b.push_str(", \"path_in_container\": ")
+        push_jstr(mut b, d.path_in_container)
+        b.push_str(", \"cgroup_permissions\": ")
+        push_jstr(mut b, d.cgroup_permissions)
+        b.push_str("}")
+        dvi = dvi + 1u64
+    }
+    b.push_str("], \"device_requests\": ")
+    b.push_str(device_requests_json)
+    b.push_str(", \"ports\": [")
+    let pi: u64 = 0u64
+    while pi < ports.len() {
+        if pi > 0u64 { b.push_str(",") }
+        let p = ports[pi]
+        b.push_str("{\"container_port\":")
+        push_jstr(mut b, p.container_port)
+        b.push_str(",\"host_ip\":")
+        push_jstr(mut b, p.host_ip)
+        b.push_str(",\"host_port\":")
+        push_jstr(mut b, p.host_port)
+        b.push_str("}")
+        pi = pi + 1u64
+    }
+    b.push_str("], \"mounts\": [")
+    let mi: u64 = 0u64
+    while mi < mounts.len() {
+        if mi > 0u64 { b.push_str(",") }
+        let m = mounts[mi]
+        b.push_str("{\"type\": ")
+        push_jstr(mut b, m.mount_type)
+        b.push_str(", \"source\": ")
+        push_jstr(mut b, m.source)
+        b.push_str(", \"destination\": ")
+        push_jstr(mut b, m.destination)
+        b.push_str(", \"read_only\": ")
+        b.push_str(if m.read_only { "true" } else { "false" })
+        if !m.subpath.is_empty() {
+            b.push_str(", \"subpath\": ")
+            push_jstr(mut b, m.subpath)
+        }
+        if !m.device.is_empty() {
+            b.push_str(", \"device\": ")
+            push_jstr(mut b, m.device)
+        }
+        if !m.driver.is_empty() {
+            b.push_str(", \"driver\": ")
+            push_jstr(mut b, m.driver)
+            b.push_str(", \"driver_opts\": ${std.json.encode(m.driver_opts)}")
+        }
+        if !m.labels_json.is_empty() {
+            b.push_str(", \"labels\": ")
+            b.push_str(m.labels_json)
+        }
+        if !m.propagation.is_empty() {
+            b.push_str(", \"propagation\": ")
+            push_jstr(mut b, m.propagation)
+        }
+        b.push_str("}")
+        mi = mi + 1u64
+    }
+    b.push_str("]},\n  \"networks\": ")
+    b.push_str(networks_raw)
+    b.push_str(",\n  \"network_defs\": {")
+    b.push_str(try { network_defs.to_str()? } catch { _ => "" })
+    b.push_str("}")
+    b.push_str(",\n  \"database\": ")
+    if db.db_type.is_empty() {
+        b.push_str("null")
+    } else {
+        b.push_str("{\"type\": ")
+        push_jstr(mut b, db.db_type)
+        b.push_str(", \"version\": ")
+        push_jstr(mut b, db.version)
+        b.push_str(", \"database\": ")
+        push_jstr(mut b, db.database)
+        b.push_str(", \"username\": ")
+        push_jstr(mut b, db.username)
+        b.push_str(", \"db_path\": ")
+        push_jstr(mut b, db.db_path)
+        b.push_str("}")
+    }
+    b.push_str(",\n  \"stack\": ")
+    if stack_name.is_empty() && depends_on.is_empty() {
+        b.push_str("null")
+    } else {
+        b.push_str("{\"stack_name\": ")
+        push_jstr(mut b, stack_name)
+        b.push_str(", \"service_name\": ")
+        push_jstr(mut b, if compose_svc.is_empty() { name.clone() } else { compose_svc.clone() })
+        b.push_str(", \"depends_on\": [")
+        let depi: u64 = 0u64
+        while depi < depends_on.len() {
+            if depi > 0u64 { b.push_str(",") }
+            b.push_str("{\"service\": ")
+            push_jstr(mut b, depends_on[depi].service)
+            b.push_str(", \"condition\": ")
+            push_jstr(mut b, depends_on[depi].condition)
+            b.push_str("}")
+            depi = depi + 1u64
+        }
+        b.push_str("]}")
+    }
+    b.push_str("\n}\n")
+
+    let gr_str = try { b.to_str()? } catch { _ => "{}" }
+
+    ExtractedContainer {
+        container_id: full_id,
+        name: name,
+        image: image_name,
+        image_digest: digest,
+        image_id: image_id,
+        image_fingerprint: fingerprint,
+        auto_remove: match info.get_view("HostConfig") { .Some(hc) => get_bool_field(hc, "AutoRemove", false), .None => false },
+        state_status: state_status,
+        mounts: move mounts,
+        ports: move ports,
+        networks: move net_names,
+        network_mode: network_mode,
+        cap_add: move cap_add,
+        cap_drop: move cap_drop,
+        devices: move devices,
+        privileged: privileged,
+        shm_size: shm_size,
+        device_requests_json: device_requests_json,
+        healthcheck: move healthcheck,
+        depends_on: move depends_on,
+        env: move all_env,
+        cmd: move cmd_arr,
+        entrypoint: move ep_arr,
+        restart_policy: restart_policy,
+        user_spec: user_spec,
+        runtime_uid: runtime_uid,
+        runtime_gid: runtime_gid,
+        working_dir: working_dir,
+        hostname: hostname,
+        db: db,
+        compose_config_file: compose_file,
+        compose_service: compose_svc,
+        stack_name: stack_name,
+        golden_record_json: gr_str,
+    }
+}
+
+fn is_system_env_key(k: str) -> bool {
+    k == "PATH" || k == "HOSTNAME" || k == "HOME" || k == "TERM"
+        || k == "GOSU_VERSION" || k == "GPG_KEYS" || k == "PG_MAJOR" || k == "PG_VERSION"
+        || k == "PG_SHA256" || k == "LANG" || k == "MARIADB_VERSION"
+}
+
+/// A double-quoted YAML string. Compose replaces `$NAME`, so every dollar sign is doubled.
+fn yaml_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    push_jstr(mut b, s)
+    std.text.replace(try { b.to_str()? } catch { _ => "\"\"" }, "$", r#"$$"#)
+}
+
+/// A name as a YAML key or list item. Archives come from anywhere, and an unquoted line break would add settings.
+/// Without quotes, YAML reads "no" as false, "123" as a number and "1.10" as 1.1.
+pub fn yaml_name(s: str) -> str {
+    let b: [u8] = s
+    let word = ["y", "n", "yes", "no", "on", "off", "true", "false", "null"].to_vec().contains(ascii_lower(s))
+    if is_valid_docker_name(s) && !word && !(b[0u64] >= 48u8 && b[0u64] <= 57u8) { s.clone() } else { yaml_quote(s) }
+}
+
+/// Does `from` need `to`, directly or by way of others?
+pub fn needs_service(needs: Vec<(str, Vec<str>)>, from: str, to: str) -> bool {
+    let todo = [from.clone()].to_vec()
+    let i: u64 = 0u64
+    while i < todo.len() {
+        for (name, all) in needs {
+            if name != todo[i] { continue }
+            for n in all {
+                if n == to { return true }
+                if !todo.contains(n) { todo.push(n.clone()) }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// JSON is valid YAML, so whole lists and maps can be copied as they are.
+fn yaml_value(v: view std.json.Value) -> str {
+    std.text.replace(v.encode(), "$", r#"$$"#)
+}
+
+/// Quote a Compose volume/bind mapping (`source:dest[:ro]`) whenever it contains spaces, backslashes, or YAML-special characters.
+pub fn format_yaml_volume_entry(entry: str) -> str {
+    let sb: [u8] = entry
+    let plain = !sb.is_empty() && (sb[0] == 47u8 || sb[0] == 46u8 || is_ascii_alnum(sb[0]))
+    for i in 0u64..sb.len() {
+        let c = sb[i]
+        // Letters, digits and _ - . / : ( ) + = @ ,
+        if !(is_ascii_alnum(c) || c == 95u8 || (c >= 43u8 && c <= 47u8) || c == 58u8 || c == 40u8 || c == 41u8 || c == 61u8 || c == 64u8) { plain = false }
+    }
+    if plain { entry.clone() } else { yaml_quote(entry) }
+}
+
+/// Read `stack.depends_on` (structured array) from a parsed Golden Record JSON value.
+/// Falls back to `config.labels["com.docker.compose.depends_on"]` for older archives.
+pub fn read_depends_on_from_gr(val: view std.json.Value) -> Vec<DependsOnEntry> {
+    let out = Vec.new<DependsOnEntry>()
+    if val.get_view("stack") is .Some(stv) {
+        if stv.get_view("depends_on") is .Some(dv) {
+            match dv {
+                std.json.Value.List { items } => {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        let svc = get_str_field(items[i], "service")
+                        let cond = get_str_field(items[i], "condition")
+                        if !svc.is_empty() {
+                            out.push(DependsOnEntry {
+                                service: svc,
+                                condition: if cond.is_empty() { "service_started" } else { cond },
+                            })
+                        }
+                        i = i + 1u64
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if out.is_empty() {
+        if val.get_view("config") is .Some(cfg) {
+            if cfg.get_view("labels") is .Some(lbls) {
+                let raw = get_str_field(lbls, "com.docker.compose.depends_on")
+                if !raw.is_empty() {
+                    return parse_compose_depends_on(raw)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn read_healthcheck_from_gr(cfg: view std.json.Value) -> HealthcheckSpec {
+    let hc = HealthcheckSpec {}
+    if cfg.get_view("healthcheck") is .Some(hcv) {
+        let hc_test = read_str_array(hcv, "test")
+        if !hc_test.is_empty() {
+            hc = HealthcheckSpec {
+                cmd_test: move hc_test,
+                interval_ns: get_i64_field(hcv, "interval_ns", 0i64),
+                timeout_ns: get_i64_field(hcv, "timeout_ns", 0i64),
+                retries: get_i64_field(hcv, "retries", 0i64),
+                start_period_ns: get_i64_field(hcv, "start_period_ns", 0i64),
+                start_interval_ns: get_i64_field(hcv, "start_interval_ns", 0i64),
+            }
+        }
+    }
+    hc
+}
+
+/// Compose names for the settings of `carried_host_keys` and `carried_config_keys`.
+fn append_carried_yaml(mut y: std.bytes.Bytes, d: view std.json.Value) {
+    let same = [
+        ("ReadonlyRootfs", "read_only"), ("Init", "init"), ("Tty", "tty"), ("OpenStdin", "stdin_open"),
+        ("OomKillDisable", "oom_kill_disable"), ("SecurityOpt", "security_opt"), ("Memory", "mem_limit"),
+        ("MemoryReservation", "mem_reservation"), ("MemorySwap", "memswap_limit"), ("CpuShares", "cpu_shares"),
+        ("CpuPeriod", "cpu_period"), ("CpuQuota", "cpu_quota"), ("CpusetCpus", "cpuset"), ("PidsLimit", "pids_limit"),
+        ("Sysctls", "sysctls"), ("ExtraHosts", "extra_hosts"), ("Dns", "dns"), ("DnsOptions", "dns_opt"),
+        ("DnsSearch", "dns_search"), ("GroupAdd", "group_add"), ("OomScoreAdj", "oom_score_adj"),
+        ("DeviceCgroupRules", "device_cgroup_rules"), ("Runtime", "runtime"), ("UsernsMode", "userns_mode"),
+        ("CgroupnsMode", "cgroup"), ("PidMode", "pid"), ("IpcMode", "ipc"), ("UTSMode", "uts"),
+        ("StorageOpt", "storage_opt"), ("Annotations", "annotations"), ("Domainname", "domainname"), ("StopSignal", "stop_signal"),
+    ]
+    for (docker_key, compose_key) in same {
+        if d.get_view(docker_key) is .Some(v) {
+            if (v.as_str() ?? "").starts_with("container:") { continue }
+            y.push_str("    ${compose_key}: ${yaml_value(v)}\n")
+        }
+    }
+    let cpus = get_i64_field(d, "NanoCpus", 0i64)
+    if cpus > 0i64 {
+        let frac = std.text.show(1000000000i64 + cpus % 1000000000i64)
+        y.push_str("    cpus: ${cpus / 1000000000i64}.${frac[1..frac.len()]}\n")
+    }
+    let stop_after = get_i64_field(d, "StopTimeout", 0i64)
+    if stop_after > 0i64 { y.push_str("    stop_grace_period: ${stop_after}s\n") }
+    let blkio = get_i64_field(d, "BlkioWeight", 0i64)
+    if blkio > 0i64 { y.push_str("    blkio_config: {weight: ${blkio}}\n") }
+    if d.get_view("Tmpfs") is .Some(t) {
+        match t {
+            std.json.Value.Object { keys, values } => {
+                y.push_str("    tmpfs:\n")
+                for i in 0u64..keys.len() {
+                    let opts = values[i].as_str() ?? ""
+                    y.push_str("      - ${yaml_quote(if opts.is_empty() { keys[i].clone() } else { "${keys[i]}:${opts}" })}\n")
+                }
+            }
+            _ => ()
+        }
+    }
+    if d.get_view("Ulimits") is .Some(uv) {
+        y.push_str("    ulimits:\n")
+        for i in 0u64..uv.len() {
+            if uv.at_view(i) is .Some(u) {
+                y.push_str("      ${yaml_name(get_str_field(u, "Name"))}: {soft: ${get_i64_field(u, "Soft", 0i64)}, hard: ${get_i64_field(u, "Hard", 0i64)}}\n")
+            }
+        }
+    }
+    if d.get_view("LogConfig") is .Some(lc) {
+        y.push_str("    logging:\n      driver: ${yaml_quote(get_str_field(lc, "Type"))}\n")
+        if lc.get_view("Config") is .Some(c) {
+            if !is_blank(c) { y.push_str("      options: ${yaml_value(c)}\n") }
+        }
+    }
+}
+
+fn append_hardware_and_healthcheck_yaml(
+    mut y: std.bytes.Bytes,
+    hc_opt: Option<view std.json.Value>,
+    cfg_opt: Option<view std.json.Value>,
+) {
+    if hc_opt is .Some(hc) {
+        if hc.get_view("docker") is .Some(d) { append_carried_yaml(mut y, d) }
+        if get_bool_field(hc, "privileged", false) {
+            y.push_str("    privileged: true\n")
+        }
+        let shm = get_i64_field(hc, "shm_size", 0i64)
+        if shm > 0i64 && shm != 67108864i64 {
+            y.push_str("    shm_size: ${format_shm_size(shm)}\n")
+        }
+        let cap_add = read_str_array(hc, "cap_add")
+        if !cap_add.is_empty() {
+            y.push_str("    cap_add:\n")
+            for ca in cap_add {
+                y.push_str("      - ${yaml_name(ca)}\n")
+            }
+        }
+        let cap_drop = read_str_array(hc, "cap_drop")
+        if !cap_drop.is_empty() {
+            y.push_str("    cap_drop:\n")
+            for cd in cap_drop {
+                y.push_str("      - ${yaml_name(cd)}\n")
+            }
+        }
+        if hc.get_view("devices") is .Some(dv) {
+            match dv {
+                std.json.Value.List { items } => {
+                    if items.len() > 0u64 {
+                        y.push_str("    devices:\n")
+                        let di: u64 = 0u64
+                        while di < items.len() {
+                            let poh = get_str_field(items[di], "path_on_host")
+                            let pic = get_str_field(items[di], "path_in_container")
+                            let perms = get_str_field(items[di], "cgroup_permissions")
+                            if !poh.is_empty() && !pic.is_empty() {
+                                let spec = if perms.is_empty() || perms == "rwm" {
+                                    "${poh}:${pic}"
+                                } else {
+                                    "${poh}:${pic}:${perms}"
+                                }
+                                y.push_str("      - ${yaml_quote(spec)}\n")
+                            }
+                            di = di + 1u64
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        if hc.get_view("device_requests") is .Some(drv) {
+            match drv {
+                std.json.Value.List { items } => {
+                    if items.len() > 0u64 {
+                        y.push_str("    deploy:\n")
+                        y.push_str("      resources:\n")
+                        y.push_str("        reservations:\n")
+                        y.push_str("          devices:\n")
+                        let ri: u64 = 0u64
+                        while ri < items.len() {
+                            let dr = items[ri]
+                            let drv_name = get_str_field(dr, "Driver")
+                            if drv_name.is_empty() { drv_name = get_str_field(dr, "driver") }
+                            let cnt = get_i64_field(dr, "Count", 0i64)
+                            if cnt == 0i64 { cnt = get_i64_field(dr, "count", 0i64) }
+                            let dids = read_str_array(dr, "DeviceIDs")
+                            if dids.is_empty() { dids = read_str_array(dr, "device_ids") }
+                            let caps = Vec.new<str>()
+                            let caps_v: Option<view std.json.Value> = match dr.get_view("Capabilities") {
+                                .Some(cv) => .Some(cv),
+                                .None => dr.get_view("capabilities"),
+                            }
+                            if caps_v is .Some(cv) {
+                                match cv {
+                                    std.json.Value.List { items: outer_c } => {
+                                        let ci: u64 = 0u64
+                                        while ci < outer_c.len() {
+                                            match outer_c[ci] {
+                                                std.json.Value.List { items: inner_c } => {
+                                                    let cj: u64 = 0u64
+                                                    while cj < inner_c.len() {
+                                                        let cs = inner_c[cj].as_str() ?? ""
+                                                        if !cs.is_empty() && !vec_contains_str(caps, cs) {
+                                                            caps.push(cs)
+                                                        }
+                                                        cj = cj + 1u64
+                                                    }
+                                                }
+                                                std.json.Value.Str { value } => {
+                                                    if !value.is_empty() && !vec_contains_str(caps, value) {
+                                                        caps.push(value.clone())
+                                                    }
+                                                }
+                                                _ => ()
+                                            }
+                                            ci = ci + 1u64
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            if drv_name.is_empty() && vec_contains_str(caps, "gpu") {
+                                drv_name = "nvidia"
+                            }
+                            let wrote_first = false
+                            if !drv_name.is_empty() {
+                                y.push_str("            - driver: ${yaml_name(drv_name)}\n")
+                                wrote_first = true
+                            }
+                            let pfx = if wrote_first { "              " } else { "            - " }
+                            if !dids.is_empty() {
+                                y.push_str("${pfx}device_ids: [")
+                                let di2: u64 = 0u64
+                                while di2 < dids.len() {
+                                    if di2 > 0u64 { y.push_str(", ") }
+                                    y.push_str(yaml_quote(dids[di2]))
+                                    di2 = di2 + 1u64
+                                }
+                                y.push_str("]\n")
+                                wrote_first = true
+                            } else if cnt < 0i64 {
+                                y.push_str("${pfx}count: all\n")
+                                wrote_first = true
+                            } else if cnt > 0i64 {
+                                y.push_str("${pfx}count: ${cnt}\n")
+                                wrote_first = true
+                            }
+                            if !caps.is_empty() {
+                                let pfx2 = if wrote_first { "              " } else { "            - " }
+                                y.push_str("${pfx2}capabilities: [")
+                                let c2: u64 = 0u64
+                                while c2 < caps.len() {
+                                    if c2 > 0u64 { y.push_str(", ") }
+                                    y.push_str(yaml_name(caps[c2]))
+                                    c2 = c2 + 1u64
+                                }
+                                y.push_str("]\n")
+                            }
+                            ri = ri + 1u64
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if cfg_opt is .Some(cfg) {
+        if cfg.get_view("docker") is .Some(d) { append_carried_yaml(mut y, d) }
+        let hcs = read_healthcheck_from_gr(cfg)
+        if !hcs.cmd_test.is_empty() {
+            y.push_str("    healthcheck:\n")
+            if hcs.cmd_test.len() == 1u64 && hcs.cmd_test[0] == "NONE" {
+                y.push_str("      disable: true\n")
+            } else {
+                y.push_str("      test: [")
+                let ti: u64 = 0u64
+                while ti < hcs.cmd_test.len() {
+                    if ti > 0u64 { y.push_str(", ") }
+                    y.push_str(yaml_quote(hcs.cmd_test[ti]))
+                    ti = ti + 1u64
+                }
+                y.push_str("]\n")
+                let iv = format_ns_duration(hcs.interval_ns)
+                if !iv.is_empty() { y.push_str("      interval: ${iv}\n") }
+                let to = format_ns_duration(hcs.timeout_ns)
+                if !to.is_empty() { y.push_str("      timeout: ${to}\n") }
+                if hcs.retries > 0i64 { y.push_str("      retries: ${hcs.retries}\n") }
+                let sp = format_ns_duration(hcs.start_period_ns)
+                if !sp.is_empty() { y.push_str("      start_period: ${sp}\n") }
+                let si = format_ns_duration(hcs.start_interval_ns)
+                if !si.is_empty() { y.push_str("      start_interval: ${si}\n") }
+            }
+        }
+    }
+}
+
+pub fn find_bind_override(overrides: Vec<BindPathOverride>, container_path: str, source_path: str) -> str {
+    for ov in overrides {
+        let same = if ov.source_path.is_empty() { ov.container_path == container_path } else { ov.source_path == source_path }
+        if same && !ov.target_host_path.trim().is_empty() {
+            return ov.target_host_path.trim()
+        }
+    }
+    ""
+}
+
+/// An override with this target puts one folder into a Docker volume while the others go to the host.
+pub const VOLUME_TARGET: str = "volume"
+
+/// The compose files a project was started with: their folder, the names in it, and paths elsewhere.
+pub fn compose_project(config_files: str) -> (str, Vec<str>, Vec<str>) {
+    let dir = ""
+    let names = Vec.new<str>()
+    let elsewhere = Vec.new<str>()
+    for f in config_files.split(",") {
+        if f.trim().is_empty() { continue }
+        let (parent, name) = split_posix_parent_and_name(f.trim())
+        if names.is_empty() { dir = parent.clone() }
+        if parent == dir { names.push(name) } else { elsewhere.push(f.trim()) }
+    }
+    (dir, move names, move elsewhere)
+}
+
+/// Can this be the name of a compose file? The names come from a label, which an archive can fill with anything.
+pub fn is_compose_name(name: str) -> bool {
+    (name.ends_with(".yml") || name.ends_with(".yaml")) && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+}
+
+/// Where the archive keeps the compose file at `index` of a project.
+pub fn compose_file_in_archive(index: u64, name: str) -> str {
+    if index == 0u64 { "original_docker-compose.yml" } else { "original_compose/${name}" }
+}
+
+/// Generate a `docker-compose.yml` + `.env` pair from a Golden Record JSON string.
+pub fn generate_compose_and_env(
+    golden_record_json: str,
+    override_container_name: str,
+    volume_suffix: str,
+) -> (str, str) {
+    let gr = try { std.json.Value.parse(golden_record_json)? } catch {
+        _ => return ("# Unable to parse golden_record.json\n", "")
+    }
+    render_compose(gr, override_container_name, planned_mounts(gr, volume_suffix, []), read_networks(gr), false)
+}
+
+/// Where the mounts go when nothing has been restored yet: volumes with a suffix, bind mounts to their own path.
+fn planned_mounts(gr: view std.json.Value, volume_suffix: str, overrides: Vec<BindPathOverride>) -> Vec<TargetMount> {
+    let out = Vec.new<TargetMount>()
+    for m in read_mounts(gr) {
+        let remapped = find_bind_override(overrides, m.destination, m.source)
+        out.push(TargetMount {
+            kind: m.mount_type.clone(),
+            source: if m.mount_type == "volume" { "${m.source}${volume_suffix}" } else if remapped.is_empty() { m.source.clone() } else { remapped },
+            destination: m.destination.clone(),
+            read_only: m.read_only,
+            subpath: m.subpath.clone(),
+            propagation: if m.mount_type == "bind" { m.propagation.clone() } else { "" },
+        })
+    }
+    out
+}
+
+/// True when a value needs no quoting in an env file, whichever program reads it.
+fn is_plain_env_value(v: str) -> bool {
+    let sb: [u8] = v
+    for i in 0u64..sb.len() {
+        let c = sb[i]
+        if !(is_ascii_alnum(c) || c == 45u8 || c == 95u8 || c == 46u8 || c == 47u8 || c == 58u8 || c == 44u8 || c == 64u8 || c == 43u8 || c == 37u8) { return false }
+    }
+    true
+}
+
+/// The environment someone set, without what the image brings along itself.
+fn own_env(gr: view std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if gr.get_view("config") is .Some(cfg) {
+        let from_image = read_str_array(cfg, "image_env")
+        for item in read_str_array(cfg, "env") {
+            let pair = try { item.split_once("=")? } catch { _ => continue }
+            if pair.after == "***REDACTED***" { continue }
+            let dull = if from_image.is_empty() { is_system_env_key(pair.before) } else { from_image.contains(item) }
+            if !dull { out.push(item.clone()) }
+        }
+    }
+    out
+}
+
+/// One service of a compose file.
+struct ComposeService {
+    service: str,
+    container_name: str,
+    env_file_too: bool, // plain values are in .env and need no second copy here
+    depends_on: Vec<DependsOnEntry>,
+    network_mode: str,
+    networks: Vec<NetworkAttachment>,
+    static_addresses: bool,
+}
+
+fn append_service(mut y: std.bytes.Bytes, gr: view std.json.Value, s: ComposeService, mounts: Vec<TargetMount>) {
+    let image = match gr.get_view("image") { .Some(iv) => get_str_field(iv, "name"), .None => "" }
+    y.push_str("  ${yaml_name(s.service)}:\n")
+    y.push_str("    image: ${yaml_quote(image)}\n")
+    y.push_str("    container_name: ${yaml_quote(s.container_name)}\n")
+    let hostname = chosen_hostname(gr)
+    if !hostname.is_empty() && (s.network_mode.is_empty() || s.network_mode == "none") { y.push_str("    hostname: ${yaml_quote(hostname)}\n") }
+
+    let restart = "no"
+    let retries: i64 = 0i64
+    if gr.get_view("host_config") is .Some(hc) {
+        restart = get_str_field(hc, "restart_policy")
+        retries = get_i64_field(hc, "restart_max_retries", 0i64)
+    }
+    let restart_text = if restart.is_empty() { "no" } else if restart == "on-failure" && retries > 0i64 { "on-failure:${retries}" } else { restart }
+    if gr.get_view("config") is .Some(cfg) {
+        let user = get_str_field(cfg, "user")
+        if !user.is_empty() { y.push_str("    user: ${yaml_quote(user)}\n") }
+        let dir = get_str_field(cfg, "working_dir")
+        if !dir.is_empty() { y.push_str("    working_dir: ${yaml_quote(dir)}\n") }
+    }
+    y.push_str("    restart: ${yaml_quote(restart_text)}\n")
+    if !s.network_mode.is_empty() { y.push_str("    network_mode: ${yaml_quote(s.network_mode)}\n") }
+
+    let conditional = false
+    for d in s.depends_on { if d.condition != "service_started" { conditional = true } }
+    if !s.depends_on.is_empty() { y.push_str("    depends_on:\n") }
+    for d in s.depends_on {
+        let on = yaml_name(d.service)
+        let when = if d.condition == "service_healthy" || d.condition == "service_completed_successfully" { d.condition.clone() } else { "service_started" }
+        y.push_str(if conditional { "      ${on}:\n        condition: ${when}\n" } else { "      - ${on}\n" })
+    }
+
+    if gr.get_view("config") is .Some(cfg) {
+        // An entrypoint clears the image's command, so an empty command stays empty.
+        let ep = read_str_array(cfg, "entrypoint")
+        if !ep.is_empty() { y.push_str("    entrypoint:\n") }
+        for e in ep { y.push_str("      - ${yaml_quote(e)}\n") }
+        let cmd = read_str_array(cfg, "cmd")
+        if !cmd.is_empty() { y.push_str("    command:\n") }
+        for c in cmd { y.push_str("      - ${yaml_quote(c)}\n") }
+    }
+
+    let inline_env = Vec.new<str>()
+    let in_file = false
+    for item in own_env(gr) {
+        if s.env_file_too && fits_env_file(item) { in_file = true } else { inline_env.push(item.clone()) }
+    }
+    if in_file { y.push_str("    env_file:\n      - .env\n") }
+    if !inline_env.is_empty() { y.push_str("    environment:\n") }
+    for item in inline_env { y.push_str("      - ${yaml_quote(item)}\n") }
+
+    if gr.get_view("config") is .Some(cfg) {
+        if cfg.get_view("labels") is .Some(lv) {
+            match lv {
+                std.json.Value.Object { keys, values } => {
+                    let wrote = false
+                    for i in 0u64..keys.len() {
+                        let text = values[i].as_str() ?? ""
+                        if keys[i].starts_with("com.docker.") || keys[i].starts_with("desktop.docker.io/") || keys[i].starts_with("ddd.restored") { continue }
+                        if cfg.get_view("image_labels") is .Some(il) {
+                            if il.get_view(keys[i]) is .Some(same) { if (same.as_str() ?? "") == text { continue } }
+                        }
+                        if !wrote { y.push_str("    labels:\n") }
+                        wrote = true
+                        y.push_str("      - ${yaml_quote("${keys[i]}=${text}")}\n")
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let ports = read_ports(gr)
+    let (exposed, all_open) = exposed_ports(gr)
+    let open = Vec.new<str>()
+    let inside = Vec.new<str>()
+    for e in exposed {
+        let bound = false
+        for p in ports { if p.container_port == e.0 { bound = true } }
+        if bound { continue }
+        // Docker chose a port of the computer for each of these, and Compose does so for one without a number.
+        if all_open { open.push(e.0.clone()) } else if !e.1 { inside.push(e.0.clone()) }
+    }
+    if !inside.is_empty() && s.network_mode.is_empty() { y.push_str("    expose: ${std.json.encode(inside)}\n") }
+    if (!ports.is_empty() || !open.is_empty()) && s.network_mode.is_empty() {
+        y.push_str("    ports:\n")
+        for o in open { y.push_str("      - ${yaml_quote(o)}\n") }
+        for p in ports {
+            let ip = if p.host_ip.is_empty() || p.host_ip == "0.0.0.0" { "" } else if p.host_ip.contains(":") { "[${p.host_ip}]:" } else { "${p.host_ip}:" }
+            let host = if p.host_port.is_empty() && ip.is_empty() { "" } else { "${p.host_port}:" }
+            y.push_str("      - ${yaml_quote("${ip}${host}${p.container_port}")}\n")
+        }
+    }
+
+    let tmpfs = Vec.new<str>()
+    if gr.get_view("host_config") is .Some(hc) {
+        if hc.get_view("tmpfs_mounts") is .Some(tv) {
+            for i in 0u64..tv.len() {
+                if tv.at_view(i) is .Some(t) {
+                    let (size, mode) = match t.get_view("TmpfsOptions") { .Some(o) => (get_i64_field(o, "SizeBytes", 0i64), get_i64_field(o, "Mode", 0i64)), .None => (0i64, 0i64) }
+                    let opts = Vec.new<str>()
+                    if size > 0i64 { opts.push("size: ${size}") }
+                    if mode > 0i64 { opts.push("mode: ${mode}") }
+                    tmpfs.push("      - type: tmpfs\n        target: ${yaml_quote(get_str_field(t, "Target"))}\n${if opts.is_empty() { "" } else { "        tmpfs: {${std.text.join(opts, ", ")}}\n" }}")
+                }
+            }
+        }
+    }
+    if !mounts.is_empty() || !tmpfs.is_empty() { y.push_str("    volumes:\n") }
+    for m in mounts {
+        if m.subpath.is_empty() {
+            let opt = if m.kind == "bind" && is_valid_propagation(m.propagation) && m.propagation != "rprivate" {
+                ":${if m.read_only { "ro" } else { "rw" }},${m.propagation}"
+            } else if m.read_only {
+                ":ro"
+            } else {
+                ""
+            }
+            let entry = "${m.source}:${m.destination}${opt}"
+            y.push_str("      - ${format_yaml_volume_entry(entry)}\n")
+        } else {
+            y.push_str("      - type: volume\n        source: ${yaml_quote(m.source)}\n        target: ${yaml_quote(m.destination)}\n")
+            if m.read_only { y.push_str("        read_only: true\n") }
+            y.push_str("        volume: {subpath: ${yaml_quote(m.subpath)}}\n")
+        }
+    }
+    for t in tmpfs { y.push_str(t) }
+
+    append_hardware_and_healthcheck_yaml(mut y, gr.get_view("host_config"), gr.get_view("config"))
+
+    let links = Vec.new<str>()
+    let mac = if s.networks.is_empty() && s.network_mode.is_empty() { main_mac(gr) } else { "" }
+    for n in s.networks {
+        for l in n.links { if !links.contains(l) { links.push(l.clone()) } }
+        if mac.is_empty() && !n.mac_is_seen { mac = n.mac.clone() }
+    }
+    if !links.is_empty() { y.push_str("    external_links: ${std.text.replace(std.json.encode(links), "$", r#"$$"#)}\n") }
+    if s.static_addresses && !mac.is_empty() { y.push_str("    # Docker may have made this address up. A program whose licence depends on it needs it:\n    # mac_address: ${yaml_quote(mac)}\n") }
+
+    if !s.networks.is_empty() {
+        let detailed = false
+        for n in s.networks {
+            for a in n.aliases { if a != s.service && a != s.container_name { detailed = true } }
+            if s.static_addresses && (!n.ipam_json.is_empty() || !n.more_json.is_empty() || (n.mac_is_seen && !n.mac.is_empty())) { detailed = true }
+        }
+        y.push_str("    networks:\n")
+        for n in s.networks {
+            if !detailed {
+                y.push_str("      - ${yaml_name(n.name)}\n")
+                continue
+            }
+            y.push_str("      ${yaml_name(n.name)}:\n")
+            let extra = Vec.new<str>()
+            for a in n.aliases { if a != s.service && a != s.container_name { extra.push(a.clone()) } }
+            if !extra.is_empty() { y.push_str("        aliases: ${std.text.replace(std.json.encode(extra), "$", r#"$$"#)}\n") }
+            if s.static_addresses && n.mac_is_seen && !n.mac.is_empty() { y.push_str("        mac_address: ${yaml_quote(n.mac)}\n") }
+            if s.static_addresses && !n.more_json.is_empty() {
+                let more = try { std.json.Value.parse(n.more_json)? } catch { _ => std.json.Value.Null }
+                if more.get_view("DriverOpts") is .Some(o) { y.push_str("        driver_opts: ${yaml_value(o)}\n") }
+                if more.get_view("GwPriority") is .Some(o) { y.push_str("        gw_priority: ${yaml_value(o)}\n") }
+            }
+            if s.static_addresses && !n.ipam_json.is_empty() {
+                let ipam = try { std.json.Value.parse(n.ipam_json)? } catch { _ => std.json.Value.Null }
+                let v4 = get_str_field(ipam, "IPv4Address")
+                let v6 = get_str_field(ipam, "IPv6Address")
+                if !v4.is_empty() { y.push_str("        ipv4_address: ${yaml_quote(v4)}\n") }
+                if !v6.is_empty() { y.push_str("        ipv6_address: ${yaml_quote(v6)}\n") }
+            }
+        }
+    }
+}
+
+/// The ports a container says it listens on, each with whether its image says so already, and whether Docker opened all of
+/// them on the computer (`-P`).
+fn exposed_ports(gr: view std.json.Value) -> (Vec<(str, bool)>, bool) {
+    let out = Vec.new<(str, bool)>()
+    let all = false
+    if gr.get_view("host_config") is .Some(hc) { if hc.get_view("docker") is .Some(d) { all = get_bool_field(d, "PublishAllPorts", false) } }
+    if gr.get_view("config") is .Some(cfg) {
+        // Older backups do not know what the image says, and then it is not worth a line.
+        let known = cfg.get_view("image_ports") is .Some(_)
+        let from_image = read_str_array(cfg, "image_ports")
+        if cfg.get_view("docker") is .Some(d) {
+            if d.get_view("ExposedPorts") is .Some(e) {
+                match e {
+                    std.json.Value.Object { keys, .. } => for i in 0u64..keys.len() { out.push((keys[i].clone(), !known || from_image.contains(keys[i]))) },
+                    _ => (),
+                }
+            }
+        }
+    }
+    (move out, all)
+}
+
+/// Compose reads .env itself as well, so names that steer Compose stay out of it.
+fn fits_env_file(item: str) -> bool {
+    let pair = try { item.split_once("=")? } catch { _ => return false }
+    let kb: [u8] = pair.before
+    if kb.is_empty() { return false }
+    for i in 0u64..kb.len() { if !is_ascii_alnum(kb[i]) && kb[i] != 95u8 && kb[i] != 45u8 && kb[i] != 46u8 { return false } }
+    !pair.before.starts_with("COMPOSE_") && !pair.before.starts_with("DOCKER_") && is_plain_env_value(pair.after)
+}
+
+/// Volumes and networks at the end of the file. A restore creates them first, which makes them external.
+fn append_volumes_and_networks(mut y: std.bytes.Bytes, volumes: Vec<str>, networks: Vec<str>, external_networks: bool) {
+    if !volumes.is_empty() { y.push_str("\nvolumes:\n") }
+    for v in volumes { y.push_str("  ${yaml_name(v)}:\n    external: true\n") }
+    if !networks.is_empty() { y.push_str("\nnetworks:\n") }
+    for n in networks { y.push_str("  ${yaml_name(n)}:\n    name: ${yaml_name(n)}\n${if external_networks { "    external: true\n" } else { "" }}") }
+}
+
+fn note_volumes(mounts: Vec<TargetMount>, mut volumes: Vec<str>) {
+    for m in mounts {
+        if m.kind == "volume" && !volumes.contains(m.source) { volumes.push(m.source.clone()) }
+    }
+}
+
+/// A compose file for one container on its own. `mounts` says where its data is now.
+pub fn render_compose(gr: view std.json.Value, name_override: str, mounts: Vec<TargetMount>, attached: Vec<NetworkAttachment>, external_networks: bool) -> (str, str) {
+    let orig_name = match gr.get_view("identity") { .Some(idv) => get_str_field(idv, "name"), .None => "" }
+    if orig_name.is_empty() { orig_name = "restored-service" }
+    let cname = if name_override.is_empty() { orig_name.clone() } else { name_override.clone() }
+    let service = match gr.get_view("stack") { .Some(st) => get_str_field(st, "service_name"), .None => "" }
+    if service.is_empty() || cname != orig_name { service = cname.clone() }
+
+    // Services this one leaned on are not in the file, so they are not named as dependencies either.
+    let mode = match gr.get_view("host_config") { .Some(hc) => get_str_field(hc, "network_mode"), .None => "" }
+    if mode.starts_with("service:") { mode = "container:${mode[8..mode.len()]}" }
+    let networks = if mode.is_empty() { attached.clone() } else { [] }
+
+    let env_b = std.bytes.Bytes.new()
+    for item in own_env(gr) {
+        if fits_env_file(item) { env_b.push_str("${item}\n") }
+    }
+    let y = std.bytes.Bytes.with_capacity(2048u64)
+    y.push_str("# Generated by DDD ${ddd.version.label()}\nservices:\n")
+    let net_names = Vec.new<str>()
+    for n in networks { net_names.push(n.name.clone()) }
+    append_service(mut y, gr, ComposeService {
+        service: service,
+        container_name: cname,
+        env_file_too: true,
+        depends_on: [],
+        network_mode: mode,
+        networks: move networks,
+        static_addresses: external_networks,
+    }, mounts)
+    let volumes = Vec.new<str>()
+    note_volumes(mounts, mut volumes)
+    append_volumes_and_networks(mut y, volumes, net_names, external_networks)
+    (try { y.to_str()? } catch { _ => "" }, try { env_b.to_str()? } catch { _ => "" })
+}
+
+/// Pure pre-flight conflict checker (easy to unit-test with mocked live state!).
+/// A port of this computer that a running container has.
+pub struct UsedPort {
+    ip: str,
+    port: u64,
+    proto: str,
+    by: str,
+}
+
+/// Does listening on this address take the port of the other one too? Nothing stands for all of them, and `0.0.0.0` and
+/// `::` for those of one kind.
+fn covers(ip: str, other: str) -> bool {
+    ip.is_empty() || ip == other || (ip == "0.0.0.0" && !other.contains(":")) || (ip == "::" && other.contains(":"))
+}
+
+/// Which running container has the port that another one wants, empty when it is free. Of a range such as "8000-8010",
+/// Docker takes one that is free.
+pub fn port_taken(ip: str, wanted: str, container_port: str, used: Vec<UsedPort>) -> str {
+    if wanted.is_empty() { return "" }
+    let proto = try { container_port.split_once("/")?.after } catch { _ => "tcp" }
+    let ends = wanted.split("-")
+    let first = try { ends[0u64].parse_u64()? } catch { _ => return "" }
+    let last = if ends.len() > 1u64 { try { ends[1u64].parse_u64()? } catch { _ => return "" } } else { first }
+    if first == 0u64 || last < first || last > 65535u64 { return "" }
+    let by = ""
+    for p in first..(last + 1u64) {
+        let here = ""
+        for u in used {
+            if u.port == p && u.proto == proto && (covers(u.ip, ip) || covers(ip, u.ip)) { here = u.by.clone() }
+        }
+        if here.is_empty() { return "" }
+        by = here
+    }
+    by
+}
+
+pub fn evaluate_preflight(
+    golden_record_json: str,
+    target_name_override: str,
+    existing_containers: Vec<str>,
+    running_containers: Vec<str>,
+    used_host_ports: Vec<UsedPort>,
+    existing_networks: Vec<str>,
+    host_os: str,
+    host_arch: str,
+) -> PreflightReport {
+    evaluate_preflight_with_volumes(
+        golden_record_json,
+        target_name_override,
+        existing_containers,
+        running_containers,
+        used_host_ports,
+        existing_networks,
+        [],
+        host_os,
+        host_arch,
+    )
+}
+
+pub fn evaluate_preflight_with_volumes(
+    golden_record_json: str,
+    target_name_override: str,
+    existing_containers: Vec<str>,
+    running_containers: Vec<str>,
+    used_host_ports: Vec<UsedPort>,
+    existing_networks: Vec<str>,
+    existing_volumes: Vec<str>,
+    host_os: str,
+    host_arch: str,
+) -> PreflightReport {
+    let issues = Vec.new<PreflightIssue>()
+    let val = try { std.json.Value.parse(golden_record_json)? } catch {
+        _ => {
+            issues.push(PreflightIssue {
+                severity: "error",
+                code: "invalid_golden_record",
+                message: "Archive does not contain a valid golden_record.json",
+            })
+            return PreflightReport {
+                ok: false,
+                can_direct_restore: false,
+                original_name: "",
+                target_name: target_name_override.clone(),
+                suggested_sandbox_name: "restored",
+                bind_mounts: [],
+                issues: move issues,
+            }
+        }
+    }
+
+    let orig_name = "restored-container"
+    let runtime_uid = ""
+    let runtime_gid = ""
+    if val.get_view("identity") is .Some(idv) {
+        let n = get_str_field(idv, "name")
+        if !n.is_empty() { orig_name = n }
+        runtime_uid = get_str_field(idv, "runtime_uid")
+        runtime_gid = get_str_field(idv, "runtime_gid")
+    }
+    let target = if target_name_override.is_empty() { orig_name.clone() } else { target_name_override.clone() }
+    let suggested = suggest_unique_clone_name(orig_name, existing_containers)
+
+    let can_direct = true
+
+    // 0. Strict Docker container name validation
+    let name_err = validate_docker_name_reason(target)
+    if !name_err.is_empty() {
+        can_direct = false
+        issues.push(PreflightIssue {
+            severity: "error",
+            code: "invalid_name",
+            message: name_err,
+        })
+    }
+
+    // 1. Running / existing container name collision (both original and target)
+    let orig_running = false
+    let is_running = false
+    for r in running_containers {
+        if r == orig_name { orig_running = true }
+        if r == target { is_running = true }
+    }
+    let orig_existing = false
+    let is_existing = false
+    for ex in existing_containers {
+        if ex == orig_name { orig_existing = true }
+        if ex == target { is_existing = true }
+    }
+    if is_running {
+        can_direct = false
+        issues.push(PreflightIssue {
+            severity: "error",
+            code: "running_collision",
+            message: "Container '${target}' is currently RUNNING. DDD refuses to clobber a running container — use Sandbox/Rename ('${suggested}') or stop it first.",
+        })
+    } else if is_existing {
+        can_direct = false
+        issues.push(PreflightIssue {
+            severity: "warning",
+            code: "name_collision",
+            message: "Stopped container '${target}' already exists. Choose Sandbox/Rename ('${suggested}') or remove the existing container.",
+        })
+    }
+
+    // 2. Host port collisions
+    if val.get_view("host_config") is .Some(hc) {
+        if hc.get_view("ports") is .Some(pv) {
+            match pv {
+                std.json.Value.List { items } => {
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        let hp = get_str_field(items[i], "host_port")
+                        let by = port_taken(get_str_field(items[i], "host_ip"), hp, get_str_field(items[i], "container_port"), used_host_ports)
+                        if !by.is_empty() {
+                            issues.push(PreflightIssue {
+                                severity: "warning",
+                                code: "port_collision",
+                                message: "Host port ${hp} is used by the running container '${by}'",
+                            })
+                        }
+                        i = i + 1u64
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // 3. Missing custom Docker networks
+    if val.get_view("networks") is .Some(nv) {
+        match nv {
+            std.json.Value.Object { keys, .. } => {
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    let nk = keys[i]
+                    if nk != "bridge" && nk != "host" && nk != "none" {
+                        let found = false
+                        for en in existing_networks {
+                            if en == nk { found = true }
+                        }
+                        if !found {
+                            issues.push(PreflightIssue {
+                                severity: "warning",
+                                code: "missing_network",
+                                message: "Docker network '${nk}' does not exist on this host (DDD can auto-create it on restore).",
+                            })
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // 4. OS / Architecture compatibility check
+    if val.get_view("source_host") is .Some(sh) {
+        let src_os = get_str_field(sh, "os")
+        let src_arch = get_str_field(sh, "architecture")
+        if !src_os.is_empty() && !host_os.is_empty() && src_os != host_os {
+            issues.push(PreflightIssue {
+                severity: "warning",
+                code: "os_mismatch",
+                message: "Archive host OS '${src_os}' differs from target host '${host_os}'.",
+            })
+        }
+        if !src_arch.is_empty() && !host_arch.is_empty() && src_arch != host_arch {
+            issues.push(PreflightIssue {
+                severity: "warning",
+                code: "arch_mismatch",
+                message: "Archive architecture '${src_arch}' differs from target host '${host_arch}'.",
+            })
+        }
+    }
+
+    // 5. Runtime non-root UID/GID notice
+    if !runtime_uid.is_empty() && runtime_uid != "0" {
+        issues.push(PreflightIssue {
+            severity: "info",
+            code: "uid_notice",
+            message: "Original container ran as UID:GID ${runtime_uid}:${runtime_gid}. DDD worker will restore numeric ownership directly.",
+        })
+    }
+
+    // 6. Settings that reach the host. Harmless in one's own backup, a warning sign in someone else's.
+    let powers = host_powers(val)
+    if !powers.is_empty() {
+        issues.push(PreflightIssue {
+            severity: "warning",
+            code: "host_access",
+            message: "This container has access to the host: ${std.text.join(powers, ", ")}. Restore it in place only if you trust where the backup came from; a sandbox clone starts without these.",
+        })
+    }
+
+    // 7. Volumes that would not come back where they were
+    if target == orig_name {
+        for m in read_mounts(val) {
+            let how = elsewhere_note(m, m.source)
+            if ddd.netdrives.is_one(m) && !existing_volumes.contains(m.source) {
+                issues.push(PreflightIssue { severity: "info", code: "network_drive", message: "Volume '${m.source}' is the network drive ${device_shown(m.device)}. A restore in place connects it again and writes nothing to it" })
+                continue
+            }
+            if how.is_empty() || existing_volumes.contains(m.source) { continue }
+            issues.push(PreflightIssue {
+                severity: "warning",
+                code: "volume_driver",
+                message: "Volume '${m.source}' was not kept on that computer's own disk${if m.device.is_empty() { "" } else { ", but in ${device_shown(m.device)}" }}. A restore puts it into an ordinary Docker volume here. ${how}",
+            })
+        }
+    }
+
+    // Collect bind mounts and compute unique planned volume names for preview
+    let bind_mounts = Vec.new<MountInfo>()
+    let planned_vols = Vec.new<str>()
+    let used_vols = Vec.new<str>()
+    for ev in existing_volumes { used_vols.push(ev.clone()) }
+    let effective_target = if !target_name_override.is_empty() {
+        target.clone()
+    } else if orig_running || orig_existing {
+        suggested.clone()
+    } else {
+        orig_name.clone()
+    }
+    if val.get_view("host_config") is .Some(hc) {
+        if hc.get_view("mounts") is .Some(mv) {
+            match mv {
+                std.json.Value.List { items } => {
+                    let mi: u64 = 0u64
+                    while mi < items.len() {
+                        let mt = get_str_field(items[mi], "type")
+                        let src = get_str_field(items[mi], "source")
+                        let dst = get_str_field(items[mi], "destination")
+                        if mt == "bind" {
+                            bind_mounts.push(MountInfo {
+                                mount_type: mt,
+                                source: src,
+                                destination: dst,
+                                read_only: get_bool_field(items[mi], "read_only", false),
+                            })
+                        } else if mt == "volume" {
+                            let pv = if effective_target != orig_name {
+                                derive_sandbox_volume_name(src, orig_name, effective_target, used_vols)
+                            } else {
+                                src.clone()
+                            }
+                            used_vols.push(pv.clone())
+                            planned_vols.push("${pv} -> ${dst}")
+                        }
+                        mi = mi + 1u64
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let has_err = false
+    for iss in issues {
+        if iss.severity == "error" { has_err = true }
+    }
+
+    PreflightReport {
+        ok: !has_err,
+        can_direct_restore: can_direct,
+        original_name: orig_name,
+        original_exists: orig_existing,
+        original_running: orig_running,
+        target_name: target,
+        suggested_sandbox_name: suggested,
+        planned_volumes: move planned_vols,
+        bind_mounts: move bind_mounts,
+        issues: move issues,
+    }
+}
+
+// ============================================================================
+// Stack Dependency Ordering & Unified Multi-Service Compose Generator
+// ============================================================================
+
+@derive(std.Json)
+pub struct StackOrderItem {
+    name: str,
+    service_name: str,
+    db_type: str,
+    image: str,
+    tier: u64 = 1u64, // 0 = database / state store, 1 = application
+    network_mode: str = "",
+    depends_on: Vec<DependsOnEntry> = [],
+}
+
+pub fn classify_service_tier(db_type: str, image: str) -> u64 {
+    if !db_type.is_empty() {
+        return 0u64
+    }
+    if ddd.databases.engine_of_image(image).is_empty() { 1u64 } else { 0u64 }
+}
+
+fn find_order_item_idx(items: Vec<StackOrderItem>, dep_ref: str, self_idx: u64) -> Option<u64> {
+    let j: u64 = 0u64
+    while j < items.len() {
+        if j != self_idx && (items[j].service_name == dep_ref || items[j].name == dep_ref) {
+            return .Some(j)
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+/// Sort stack services into deterministic topological dependency restore order:
+/// explicit `depends_on` and `network_mode: service:<dep>` dependencies always boot first,
+/// with Tier 0 (databases & data stores) prioritized over Tier 1 (apps), alphabetical within ready set.
+pub fn sort_stack_services_for_restore(items: Vec<StackOrderItem>) -> Vec<StackOrderItem> {
+    let n = items.len()
+    let norm = Vec.with_capacity<StackOrderItem>(n)
+    for it in items {
+        let t = classify_service_tier(it.db_type, it.image)
+        norm.push(StackOrderItem {
+            name: it.name.clone(),
+            service_name: it.service_name.clone(),
+            db_type: it.db_type.clone(),
+            image: it.image.clone(),
+            tier: t,
+            network_mode: it.network_mode.clone(),
+            depends_on: it.depends_on.clone(),
+        })
+    }
+    if n <= 1u64 {
+        return norm
+    }
+
+    // Build dependency list per node: deps[i] = indices of nodes that must boot BEFORE i
+    let deps = Vec.with_capacity<Vec<u64>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let my_deps = Vec.new<u64>()
+        for d in norm[i].depends_on {
+            if find_order_item_idx(norm, d.service, i) is .Some(j) {
+                let dup = false
+                for ex in my_deps { if ex == j { dup = true } }
+                if !dup { my_deps.push(j) }
+            }
+        }
+        let nm = norm[i].network_mode
+        if nm.starts_with("service:") {
+            let dv: view str = nm[8..nm.len()]
+            let dsvc = dv.to_owned()
+            if find_order_item_idx(norm, dsvc, i) is .Some(j) {
+                let dup = false
+                for ex in my_deps { if ex == j { dup = true } }
+                if !dup { my_deps.push(j) }
+            }
+        } else if nm.starts_with("container:") {
+            let dv: view str = nm[10..nm.len()]
+            let dcont = dv.to_owned()
+            if find_order_item_idx(norm, dcont, i) is .Some(j) {
+                let dup = false
+                for ex in my_deps { if ex == j { dup = true } }
+                if !dup { my_deps.push(j) }
+            }
+        }
+        deps.push(move my_deps)
+        i = i + 1u64
+    }
+
+    let placed = Vec.with_capacity<bool>(n)
+    let k: u64 = 0u64
+    while k < n { placed.push(false); k = k + 1u64 }
+
+    let out = Vec.with_capacity<StackOrderItem>(n)
+    let step: u64 = 0u64
+    while step < n {
+        // Count remaining unplaced dependencies for each unplaced node
+        let best_idx: Option<u64> = .None
+        let best_unmet: u64 = 999999u64
+        let idx: u64 = 0u64
+        while idx < n {
+            if !placed[idx] {
+                let unmet: u64 = 0u64
+                for d_idx in deps[idx] {
+                    if !placed[d_idx] {
+                        unmet = unmet + 1u64
+                    }
+                }
+                let take = match best_idx {
+                    .None => true,
+                    .Some(bi) => {
+                        if unmet != best_unmet {
+                            unmet < best_unmet
+                        } else if norm[idx].tier != norm[bi].tier {
+                            norm[idx].tier < norm[bi].tier
+                        } else {
+                            norm[idx].name.cmp(norm[bi].name) is std.Ordering.Less
+                        }
+                    }
+                }
+                if take {
+                    best_idx = .Some(idx)
+                    best_unmet = unmet
+                }
+            }
+            idx = idx + 1u64
+        }
+        if best_idx is .Some(chosen) {
+            placed[chosen] = true
+            out.push(norm[chosen].clone())
+        }
+        step = step + 1u64
+    }
+    out
+}
+
+/// Generate ONE unified multi-service `docker-compose.yml` + `.env` for an entire stack, before anything is restored.
+pub fn generate_stack_compose_and_env(
+    stack_name: str,
+    golden_records: Vec<str>,
+    target_suffix: str,
+    network_name: str,
+    bind_overrides: Vec<BindPathOverride>,
+) -> (str, str) {
+    let mounts = Vec.new<Vec<TargetMount>>()
+    for raw in golden_records {
+        let gr = try { std.json.Value.parse(raw)? } catch { _ => std.json.Value.Null }
+        mounts.push(planned_mounts(gr, target_suffix, bind_overrides))
+    }
+    render_stack_compose(stack_name, golden_records, mounts, target_suffix, network_name, false)
+}
+
+/// `mounts[i]` says where the data of `golden_records[i]` is.
+pub fn render_stack_compose(
+    stack_name: str,
+    golden_records: Vec<str>,
+    mounts: Vec<Vec<TargetMount>>,
+    target_suffix: str,
+    network_name: str,
+    external_networks: bool,
+) -> (str, str) {
+    let y = std.bytes.Bytes.with_capacity(4096u64)
+    let env_b = std.bytes.Bytes.with_capacity(1024u64)
+    y.push_str("# Unified Stack Compose generated by DDD ${ddd.version.label()}\n# Stack: ${sanitize_docker_name(stack_name)}\n")
+    if !target_suffix.is_empty() {
+        y.push_str("# Published ports are the original ones: stop the original stack first, or change them.\n")
+    }
+    y.push_str("services:\n")
+
+    let services = Vec.new<str>()
+    let db_services = Vec.new<str>()
+    let containers = Vec.new<str>()
+    for raw in golden_records {
+        let gr = try { std.json.Value.parse(raw)? } catch { _ => std.json.Value.Null }
+        let name = stack_service_name(gr)
+        let img = match gr.get_view("image") { .Some(iv) => get_str_field(iv, "name"), .None => "" }
+        let dbt = match gr.get_view("database") { .Some(dv) => get_str_field(dv, "type"), .None => "" }
+        let own_name = match gr.get_view("identity") { .Some(idv) => get_str_field(idv, "name"), .None => "" }
+        // Two containers of one service: only one can have its name.
+        if services.contains(name) && !own_name.is_empty() && !services.contains(own_name) { name = own_name.clone() }
+        if classify_service_tier(dbt, img) == 0u64 { db_services.push(name.clone()) }
+        services.push(name)
+        containers.push(own_name)
+    }
+    // What each service says that it needs
+    let needs = Vec.new<(str, Vec<str>)>()
+    for gi in 0u64..golden_records.len() {
+        let gr = try { std.json.Value.parse(golden_records[gi])? } catch { _ => std.json.Value.Null }
+        let all = Vec.new<str>()
+        for d in read_depends_on_from_gr(gr) { all.push(d.service.clone()) }
+        let mode = match gr.get_view("host_config") { .Some(hc) => within_stack(get_str_field(hc, "network_mode"), services, containers), .None => "" }
+        if mode.starts_with("service:") { let v: view str = mode[8..mode.len()]; all.push(v.to_owned()) }
+        needs.push((services[gi].clone(), move all))
+    }
+
+    let main_from = main_stack_network(stack_name, golden_records)
+    let main_to = if network_name.is_empty() { "${stack_name}${target_suffix}" } else { network_name.clone() }
+    let volumes = Vec.new<str>()
+    let networks = Vec.new<str>()
+
+    for gi in 0u64..golden_records.len() {
+        let gr = try { std.json.Value.parse(golden_records[gi])? } catch { _ => continue }
+        let service = services[gi].clone()
+        let orig_name = match gr.get_view("identity") { .Some(idv) => get_str_field(idv, "name"), .None => service.clone() }
+        let mode = match gr.get_view("host_config") { .Some(hc) => within_stack(get_str_field(hc, "network_mode"), services, containers), .None => "" }
+
+        let deps = Vec.new<DependsOnEntry>()
+        for d in read_depends_on_from_gr(gr) {
+            if services.contains(d.service) && d.service != service { deps.push(d.clone()) }
+        }
+        if mode.starts_with("service:") {
+            let v: view str = mode[8..mode.len()]
+            let on = v.to_owned()
+            let known = false
+            for d in deps { if d.service == on { known = true } }
+            if !services.contains(on) {
+                mode = "container:${on}"
+            } else if !known && on != service {
+                deps.push(DependsOnEntry { service: on, condition: "service_started" })
+            }
+        }
+        if deps.is_empty() && !db_services.contains(service) {
+            // Not one that itself waits for this service, such as a database behind a VPN.
+            for d in db_services { if !needs_service(needs, d, service) { deps.push(DependsOnEntry { service: d.clone(), condition: "service_started" }) } }
+        }
+
+        let attached = if mode.is_empty() { stack_service_networks(gr, service, target_suffix, main_from, main_to, true) } else { [] }
+        for n in attached { if !networks.contains(n.name) { networks.push(n.name.clone()) } }
+
+        append_service(mut y, gr, ComposeService {
+            service: service.clone(),
+            container_name: "${orig_name}${target_suffix}",
+            env_file_too: false, // services may use the same name for different values
+            depends_on: move deps,
+            network_mode: mode,
+            networks: move attached,
+            static_addresses: external_networks && target_suffix.is_empty(),
+        }, mounts[gi])
+        note_volumes(mounts[gi], mut volumes)
+
+        let env = own_env(gr)
+        if !env.is_empty() { env_b.push_str("# --- ${sanitize_docker_name(service)} ---\n") }
+        for item in env {
+            if fits_env_file(item) { env_b.push_str("# ${item}\n") }
+        }
+    }
+    append_volumes_and_networks(mut y, volumes, networks, external_networks)
+
+    let e_s = try { env_b.to_str()? } catch { _ => "" }
+    if !e_s.is_empty() { e_s = "# For reference only: docker-compose.yml already holds these values.\n${e_s}" }
+    (try { y.to_str()? } catch { _ => "" }, e_s)
+}
+
+/// "container:vpn" for a container of the same stack is its service, so that a copy does not use the original's network.
+fn within_stack(mode: str, services: Vec<str>, containers: Vec<str>) -> str {
+    if !mode.starts_with("container:") { return mode.clone() }
+    let on: view str = mode[10..mode.len()]
+    for i in 0u64..containers.len() { if containers[i] == on { return "service:${services[i]}" } }
+    mode.clone()
+}
+
+fn stack_service_name(gr: view std.json.Value) -> str {
+    let s = match gr.get_view("stack") { .Some(st) => get_str_field(st, "service_name"), .None => "" }
+    if !s.is_empty() { return s }
+    match gr.get_view("identity") { .Some(idv) => get_str_field(idv, "name"), .None => "service" }
+}

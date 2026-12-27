@@ -1,0 +1,828 @@
+#!/usr/bin/env node
+/**
+ * Browser E2E + Layout Guard for DDD Web UI (zero npm deps — Node 22+ native fetch/WebSocket + Edge/Chrome CDP).
+ *
+ * Spins up an isolated DinD container (`ddd-ui-e2e`) so real host containers are never touched.
+ * Usage:
+ *   docker build -t ddd:drill -f blood/Dockerfile blood
+ *   node blood/drill/ui_e2e.mjs
+ */
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const HOST_NAME = 'ddd-ui-e2e';
+const PORT = 18094;
+const CDP_PORT = 9341;
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+const PASSWORD = 'e2e-test-password';
+const IMAGE = process.env.DDD_IMAGE || 'ddd:drill';
+
+const results = [];
+const consoleErrors = [];
+let signedIn = false; // a 401 is expected only while the login screen is due
+const pageErrors = [];
+
+function check(name, ok, detail = '') {
+  results.push({ name, ok: !!ok });
+  console.log((ok ? '  ok    ' : '  FAIL  ') + name + (ok ? '' : `   <- ${String(detail).slice(0, 400)}`));
+}
+
+function sh(cmd, args, opts = {}) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts });
+  if (opts.check !== false && r.status !== 0) {
+    throw new Error(`${cmd} ${args.join(' ')} failed (${r.status}): ${r.stdout || ''}${r.stderr || ''}`);
+  }
+  return (r.stdout || '').trim();
+}
+
+const dind = (...args) => sh('docker', ['exec', '-i', HOST_NAME, 'docker', ...args]);
+const onHost = (...args) => sh('docker', ['exec', '-i', HOST_NAME, ...args]);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function waitFor(label, fn, timeoutMs = 45000) {
+  const end = Date.now() + timeoutMs;
+  let lastErr = '';
+  while (Date.now() < end) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch (e) {
+      lastErr = e.message;
+    }
+    await sleep(250);
+  }
+  throw new Error(`Timed out waiting for ${label}${lastErr ? ': ' + lastErr : ''}`);
+}
+
+function findBrowser() {
+  if (process.env.DDD_BROWSER) return process.env.DDD_BROWSER;
+  const candidates = process.platform === 'win32'
+    ? [
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      ]
+    : ['google-chrome', 'microsoft-edge', 'chromium', 'chromium-browser'];
+  for (const c of candidates) {
+    if (process.platform === 'win32') {
+      if (fs.existsSync(c)) return c;
+    } else {
+      const r = spawnSync('which', [c], { encoding: 'utf8' });
+      if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+    }
+  }
+  throw new Error('No Chromium/Edge binary found for headless UI E2E');
+}
+
+function loadImageToDind(img) {
+  if (img !== IMAGE && !sh('docker', ['images', '-q', img])) {
+    sh('docker', ['pull', '-q', img]);
+  }
+  const save = spawn('docker', ['save', img], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const load = spawn('docker', ['exec', '-i', HOST_NAME, 'docker', 'load'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  save.stdout.pipe(load.stdin);
+  return new Promise((resolve, reject) => {
+    let err = '';
+    load.stderr.on('data', d => { err += d; });
+    save.stderr.on('data', d => { err += d; });
+    load.on('close', code => code === 0 ? resolve() : reject(new Error(`load ${img}: ${err}`)));
+  });
+}
+
+async function setupDind() {
+  sh('docker', ['rm', '-fv', HOST_NAME], { check: false });
+  sh('docker', [
+    'run', '-d', '--privileged', '--name', HOST_NAME,
+    '-p', `127.0.0.1:${PORT}:8080`,
+    'docker:dind', 'dockerd', '--host=unix:///var/run/docker.sock',
+  ]);
+  await waitFor('dind dockerd', () => {
+    try { return !!dind('version'); } catch { return false; }
+  });
+  await loadImageToDind(IMAGE);
+  await loadImageToDind('alpine:3.19');
+
+  // Generate an age key for encryption E2E
+  const keygen = dind('run', '--rm', IMAGE, 'keygen');
+  const secretKey = keygen.split(/\r?\n/).find(l => l.startsWith('AGE-SECRET-KEY-')).trim();
+
+  // Start a standalone container and a 2-service compose stack inside DinD
+  dind('run', '-d', '--name', 'app-one', '-v', 'app_one_data:/data', 'alpine:3.19', 'sleep', 'infinity');
+  dind('exec', 'app-one', 'sh', '-c', 'mkdir -p /data/sub && echo hello-e2e > /data/hello.txt && echo deep-e2e > /data/sub/deep.txt');
+
+  const stackCompose = `
+name: demo-stack
+services:
+  web:
+    image: alpine:3.19
+    command: ["sleep", "infinity"]
+    volumes: ["web_data:/data"]
+  worker:
+    image: alpine:3.19
+    command: ["sleep", "infinity"]
+    volumes: ["web_data:/data:ro"]
+volumes: { web_data: {} }
+`;
+  sh('docker', ['exec', '-i', HOST_NAME, 'sh', '-c', 'mkdir -p /srv/demo-stack && cat > /srv/demo-stack/docker-compose.yml'], { input: stackCompose });
+  dind('compose', '-f', '/srv/demo-stack/docker-compose.yml', 'up', '-d');
+  dind('exec', 'demo-stack-web-1', 'sh', '-c', 'echo stack-ok > /data/stack.txt');
+
+  // Names come from labels, so anyone who can start a container chooses them.
+  dind('run', '-d', '--name', 'evil', '--label', 'com.docker.compose.project="><img src=x onerror=window.pwned=1>', '--label', 'com.docker.compose.service=evil', 'alpine:3.19', 'sleep', 'infinity');
+
+  // Start DDD with password + encryption
+  const startDdd = () => {
+    dind('rm', '-fv', 'ddd');
+    dind('run', '-d', '--name', 'ddd', '-p', '8080:8080',
+      '-v', '/var/run/docker.sock:/var/run/docker.sock',
+      '-v', 'ddd_backups:/backups',
+      '-e', `DDD_PASSWORD=${PASSWORD}`,
+      '-e', `DDD_ENCRYPTION_KEY=${secretKey}`,
+      IMAGE);
+  };
+  startDdd();
+  await waitFor('ddd health', async () => {
+    const r = await fetch(`${BASE_URL}/api/health`);
+    const j = await r.json();
+    return j.ok && j.auth_enabled;
+  });
+  return { secretKey, restartDdd: async () => {
+    startDdd();
+    await waitFor('ddd restarted', async () => {
+      const r = await fetch(`${BASE_URL}/api/health`);
+      return (await r.json()).ok;
+    });
+  }};
+}
+
+async function launchBrowser() {
+  const bin = findBrowser();
+  const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'ddd-ui-e2e-'));
+  const proc = spawn(bin, [
+    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    // A CI computer is thrown away afterwards, and may not let the browser build its sandbox. Everywhere else it stays on.
+    ...(process.env.CI ? ['--no-sandbox'] : []),
+    `--user-data-dir=${prof}`, `--remote-debugging-port=${CDP_PORT}`, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let said = '', gone = '';
+  proc.stderr.on('data', d => { said = (said + d).slice(-4000); });
+  proc.on('error', e => { gone = e.message; });
+  proc.on('exit', (code, signal) => { if (code || signal) gone = `ended with ${code ?? signal}`; });
+
+  const wsUrl = await waitFor('CDP websocket', async () => {
+    if (gone) return 'gone';
+    const list = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
+    const page = list.find(t => t.type === 'page');
+    return page && page.webSocketDebuggerUrl;
+  }, process.env.CI ? 45000 : 15000).catch(e => { gone = e.message; });
+  if (gone) {
+    proc.kill();
+    throw new Error(`${bin} did not start: ${gone}\n${said}`);
+  }
+
+  const ws = new WebSocket(wsUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  let seq = 0;
+  const pending = new Map();
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.id && pending.has(m.id)) {
+      pending.get(m.id)(m);
+      pending.delete(m.id);
+    } else if (m.method === 'Runtime.exceptionThrown') {
+      const d = m.params?.exceptionDetails;
+      pageErrors.push(d?.exception?.description || d?.text || 'page exception');
+    } else if (m.method === 'Runtime.consoleAPICalled' && m.params?.type === 'error') {
+      const txt = (m.params.args || []).map(a => a.value ?? a.description ?? '').join(' ');
+      if (signedIn || !/401|Unauthorized/.test(txt)) consoleErrors.push(txt);
+    }
+  };
+  const send = (method, params = {}) => new Promise((res, rej) => {
+    const id = ++seq;
+    pending.set(id, m => m.error ? rej(new Error(`${method}: ${m.error.message}`)) : res(m.result));
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  await send('Page.enable');
+  await send('Runtime.enable');
+
+  const evalJs = async expr => {
+    const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+    return r.result?.value;
+  };
+  const setViewport = (width, height, mobile = false) =>
+    send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile });
+  const click = selector => evalJs(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) throw new Error('Missing element: ' + ${JSON.stringify(selector)});
+    el.click();
+    return true;
+  })()`);
+  const hover = async selector => {
+    // Scrolling hides a tooltip, and its event comes a frame later. So it has to be over before the mouse arrives.
+    await evalJs(`document.querySelector(${JSON.stringify(selector)})?.scrollIntoView({ block: 'center' })`);
+    await sleep(150);
+    const box = await evalJs(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) throw new Error('Missing hover target: ' + ${JSON.stringify(selector)});
+      el.scrollIntoView({ block: 'center' });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y });
+    await sleep(120);
+  };
+
+  return {
+    send, evalJs, setViewport, click, hover,
+    close: async () => {
+      try { ws.close(); } catch {}
+      try { proc.kill(); } catch {}
+      await sleep(300);
+      try { fs.rmSync(prof, { recursive: true, force: true }); } catch {}
+    },
+  };
+}
+
+async function main() {
+  let browser = null;
+  try {
+    console.log('== UI E2E + Layout Guard (DinD) ==');
+    const env = await setupDind();
+    browser = await launchBrowser();
+    await browser.setViewport(1280, 800, false);
+    await browser.send('Page.navigate', { url: BASE_URL });
+
+    // 1. Auth flow: login screen visible, wrong password rejected, valid password signs in
+    await waitFor('login screen', () => browser.evalJs(`!document.getElementById('login').hidden`));
+    check('login screen shown when DDD_PASSWORD is set', true);
+    await browser.evalJs(`document.getElementById('loginPassword').value = 'wrong-pw'; document.getElementById('loginForm').requestSubmit();`);
+    const badMsg = await waitFor('login error', () => browser.evalJs(`!document.getElementById('loginErr').hidden && document.getElementById('loginErr').textContent`));
+    check('wrong password shows inline error', /invalid/i.test(badMsg), badMsg);
+    await browser.evalJs(`document.getElementById('loginPassword').value = ${JSON.stringify(PASSWORD)}; document.getElementById('loginForm').requestSubmit();`);
+    await waitFor('app signed in', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .row').length >= 3`));
+    signedIn = true;
+    const authUi = await browser.evalJs(`({ unlockedHidden: document.getElementById('unlocked').hidden, signOutVisible: !document.getElementById('signOut').hidden })`);
+    check('signed in hides unlocked warning and shows Sign out', authUi.unlockedHidden && authUi.signOutVisible, JSON.stringify(authUi));
+
+    // 2. End-to-end backup #1 of app-one from Docker tab (also verifies async mount sizes!)
+    await browser.click('button[data-act="backup"][data-name="app-one"]');
+    await waitFor('backup drawer open', () => browser.evalJs(`document.getElementById('drawer').classList.contains('open') && !!document.querySelector('button[data-act="start-backup"]')`));
+    const mountSizeTxt = await waitFor('async mount size', () => browser.evalJs(`(() => { const el = document.querySelector('#dBody [data-msize]'); return el && /\\d+\\s*(B|KiB|MiB|GiB)/.test(el.textContent) ? el.textContent.trim() : ''; })()`), 15000);
+    check('backup drawer asynchronously displays mount size', /\d+\s*(B|KiB|MiB|GiB)/.test(mountSizeTxt), mountSizeTxt);
+    await browser.click('button[data-act="start-backup"]');
+    await waitFor('backup #1 done', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('dBody').textContent)`), 30000);
+    const arc1 = await browser.evalJs(`document.getElementById('dBody').textContent`);
+    check('backup #1 completed encrypted and verified', /\.tar\.gz\.age/.test(arc1), arc1.slice(0, 200));
+    await browser.click('#dFoot button[data-act="close-drawer"]');
+
+    // 3. Restart DDD while browser tab stays open -> re-login -> backup #2 must NOT freeze at 5%
+    signedIn = false;
+    await env.restartDdd();
+    await browser.click('#signOut');
+    await waitFor('login after restart', () => browser.evalJs(`!document.getElementById('login').hidden`));
+    await browser.evalJs(`document.getElementById('loginPassword').value = ${JSON.stringify(PASSWORD)}; document.getElementById('loginForm').requestSubmit();`);
+    await waitFor('re-signed in', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .row').length >= 3`));
+    signedIn = true;
+    await browser.click('button[data-act="backup"][data-name="app-one"]');
+    await waitFor('backup drawer #2 open', () => browser.evalJs(`!!document.querySelector('button[data-act="start-backup"]')`));
+    await browser.click('button[data-act="start-backup"]');
+    await waitFor('backup #2 done after restart', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('dBody').textContent)`), 30000);
+    check('backup #2 settles cleanly after server restart (no job_1 freeze)', true);
+    await browser.click('#dFoot button[data-act="close-drawer"]');
+
+    // 4. Backups tab: target-first grouping, no filename clutter, hover tip, click-anywhere older row -> Inspect
+    await browser.click('button[data-act="tab"][data-view="backups"]');
+    await waitFor('grouped app-one row', () => browser.evalJs(`!!document.querySelector('tr.grp button[data-act="b-fold"][data-key="container:app-one"]')`));
+    const grpCheck = await browser.evalJs(`(() => {
+      const tr = document.querySelector('tr.grp');
+      const pill = tr.querySelector('.tag.act')?.textContent.trim() || '';
+      const meta = tr.querySelector('.meta')?.textContent || '';
+      return { pill, hasTarInMeta: /\.tar(\.gz)?/.test(meta), meta };
+    })()`);
+    check('target-first group shows "2 backups" pill and omits raw filename from subtitle', grpCheck.pill === '2 backups' && !grpCheck.hasTarInMeta, JSON.stringify(grpCheck));
+
+    // Hover name shows filename tooltip inside viewport
+    await browser.hover('tr.grp .name-btn');
+    const tipState = await browser.evalJs(`(() => {
+      const t = document.querySelector('.tip-pop');
+      const r = t.getBoundingClientRect();
+      return { visible: !t.hidden, text: t.textContent, inBounds: r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight };
+    })()`);
+    check('hovering backup name shows .tar.gz.age tooltip within viewport', tipState.visible && /\.tar\.gz\.age$/.test(tipState.text) && tipState.inBounds, JSON.stringify(tipState));
+
+    const top = await browser.evalJs(`(async () => {
+      const row = document.querySelector('tr.grp:has([data-key="container:app-one"])'), del = row.querySelector('[data-act="delete"]'), real = confirmBox, asked = [];
+      confirmBox = async (...a) => { asked.push(a); return false; };
+      await deleteArchive(del.dataset.file);
+      const first = state.backups.filter(b => b.target_name === 'app-one').at(-1);
+      await deleteArchive(first.filename);
+      confirmBox = real;
+      return { says: row.querySelector('.only-top')?.innerText, tip: del.title, asked, solo: document.querySelectorAll('tr.solo .only-top').length };
+    })()`);
+    check('a closed group says that its buttons are only about the latest backup', top.says === 'Latest only' && /latest/.test(top.tip) && !top.solo, JSON.stringify(top));
+    check('deleting says which backup goes, in few words', top.asked[0][0] === 'Delete the latest backup of app-one?' && top.asked[1][0] === 'Delete this backup of app-one?' && top.asked.every(a => /^app-one_\S+\n.*20\d\d.{0,40}$/.test(a[1]) && a[2] === 'Delete'), JSON.stringify(top.asked));
+
+    // Expand group, click middle of a row -> opens Inspect on Files tab
+    await browser.click('tr.grp button[data-act="b-fold"][data-key="container:app-one"]');
+    await waitFor('rows of the group visible', () => browser.evalJs(`!!document.querySelector('tr.in-grp')`));
+    const opened = await browser.evalJs(`(() => {
+      const head = document.querySelector('tr.grp:has([data-key="container:app-one"])'), rows = [...head.parentElement.querySelectorAll('tr.in-grp')];
+      const files = rows.map(r => r.querySelector('[data-act="restore"]').dataset.file), at = files.map(f => state.backups.find(b => b.filename === f).modified_epoch);
+      return { files: new Set(files).size, newestFirst: at[0] >= at[1], latest: rows.map(r => /Latest/.test(r.innerText)), acts: [...head.querySelectorAll('[data-act]:not([data-act="b-fold"])')].map(e => e.dataset.act).join() };
+    })()`);
+    check('an open group lists every backup, the newest first, below a heading that is only about all of them', opened.files === 2 && opened.newestFirst && opened.latest.join() === 'true,false' && opened.acts === 'delete-all', JSON.stringify(opened));
+    await browser.click('tr.in-grp td:nth-child(2)');
+    await waitFor('Inspect Files loaded', () => browser.evalJs(`document.getElementById('drawer').classList.contains('open') && !!document.querySelector('.ftree button[data-act="ins-fold"]')`), 20000);
+    check('clicking middle of nested backup row opens Inspect on Files tab', true);
+
+    // 5. Selective file restore: single primary button invariant + stays in Inspect drawer
+    await browser.click('.ftree button[data-act="ins-fold"]');
+    await waitFor('hello.txt listed', () => browser.evalJs(`!!document.querySelector('input[data-pick$="/hello.txt"]')`), 15000);
+    await browser.click('input[data-pick$="/hello.txt"]');
+    await waitFor('button for the chosen file', () => browser.evalJs(`!!document.getElementById('insAsk')`));
+    const buttons = () => browser.evalJs(`(() => {
+      const seen = document.getElementById('dFoot').getBoundingClientRect();
+      return { primaries: [...document.querySelectorAll('#drawer .btn.primary')].map(b => b.textContent.trim()), whole: !!document.querySelector('#dFoot button[data-act="restore"]'), inView: seen.bottom <= innerHeight + 1 };
+    })()`);
+    const chosen = await buttons();
+    check('with a file chosen, the one main button is about that file and always in view',
+      chosen.primaries.length === 1 && chosen.primaries[0] === 'Restore 1 item…' && !chosen.whole && chosen.inView, JSON.stringify(chosen));
+    await browser.click('#insAsk');
+    await waitFor('where the file goes', () => browser.evalJs(`!!document.getElementById('insGo')`));
+    const where = await browser.evalJs(`({ tree: !!document.querySelector('.ftree'), home: document.querySelector('input[name=insTo][value=""]').checked, text: document.getElementById('dBody').textContent })`);
+    check('the next step shows only where the file goes', !where.tree && where.home && where.text.includes('hello.txt'), JSON.stringify(where));
+    await browser.click('[data-act="ins-back"]');
+    check('going back keeps the choice', await browser.evalJs(`!!document.querySelector('input[data-pick$="/hello.txt"]:checked') && !!document.getElementById('insAsk')`));
+    // A search can be answered before the list of the folders is there
+    await browser.evalJs(`(() => { ins.roots = []; ins.nodes = {}; searchFiles('hello'); })()`);
+    await waitFor('search result', () => browser.evalJs(`!!(ins.nodes['?'] && document.querySelector('input[data-pick$="/hello.txt"]'))`), 15000);
+    check('a search alone also knows which folder a file is from', await browser.evalJs(`!!rootOf(document.querySelector('input[data-pick$="/hello.txt"]').dataset.pick) && !noWayBack()`));
+    const leftover = await browser.evalJs(`(() => {
+      const load = loadFolder, was = { services: ins.services, svc: ins.svc, pick: new Map(ins.pick), roots: ins.roots };
+      window.loadFolder = () => {};
+      Object.assign(ins, { services: ['', 'b'], typed: 'hello' });
+      renderInspect();
+      const sel = document.getElementById('insSvc');
+      sel.value = 'b';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      const left = document.getElementById('insSearch').value;
+      window.loadFolder = load;
+      Object.assign(ins, was);
+      return left;
+    })()`);
+    check('another service starts with an empty search', leftover === '', leftover);
+    await browser.evalJs(`(async () => { await loadFolder(ins, ''); toggleFolder(ins.roots[0].path); })()`);
+    await waitFor('hello.txt listed again', () => browser.evalJs(`!!document.querySelector('.ftree input[data-pick$="/hello.txt"]:checked')`), 15000);
+    // The files of a database only work together, so they cannot be chosen
+    const dbFiles = await browser.evalJs(`(() => {
+      const root = ins.roots.find(r => rootOf([...ins.pick.keys()][0]) === r), was = root.database;
+      const boxes = () => [...document.querySelectorAll('input[data-pick]')].filter(b => rootOf(b.dataset.pick) === root).length;
+      const before = boxes();
+      root.database = 'postgres';
+      renderInspect();
+      const after = boxes(), listed = !!document.querySelector('.ftree .fname[title="hello.txt"]'), named = document.querySelector('.ftree').textContent.includes('Postgres database');
+      root.database = was;
+      renderInspect();
+      return { before, after, listed, named };
+    })()`);
+    check('files of a database are listed but cannot be chosen', dbFiles.before > 1 && dbFiles.after === 0 && dbFiles.listed && dbFiles.named, JSON.stringify(dbFiles));
+    await browser.click('#insAsk');
+    await waitFor('where the file goes', () => browser.evalJs(`!!document.getElementById('insGo')`));
+
+    // Overwrite restore -> confirm dialog -> stays in Inspect with success message
+    await browser.click('#insOver');
+    await browser.click('#insGo');
+    await waitFor('confirm dialog', () => browser.evalJs(`!document.getElementById('dialog').hidden`));
+    await browser.click('#dlgYes');
+    await waitFor('file restore success in Inspect', () => browser.evalJs(`/put back into/i.test(document.getElementById('dBody').textContent)`), 25000);
+    const stillInspect = await browser.evalJs(`document.getElementById('drawer').classList.contains('open') && !!document.getElementById('it-files')`);
+    check('file restore finishes cleanly inside Inspect drawer (never jumps to clone wizard)', stillInspect);
+    await browser.click('#dHead button[data-act="close-drawer"], .d-head button[data-act="close-drawer"]');
+
+    // 6. Create a job (so Job column is active) + back up demo-stack + restore safe clone + verify column alignment + remove clone
+    await browser.click('button[data-act="tab"][data-view="jobs"]');
+    await browser.click('#schAdd');
+    await browser.click('#schList');
+    const evil = await browser.evalJs(`({ shown: document.getElementById('schTargets').textContent.includes('onerror'), images: document.querySelectorAll('#schTargets img').length, odd: (() => { state.madeBy.x = 'odd'; state.schedules.push({ id: 'odd', name: '<img src=x onerror=window.pwned=2>' }); const h = backupMeta({ filename: 'x', modified_epoch: 1, size_bytes: 1 }); state.schedules.pop(); delete state.madeBy.x; return h; })() })`);
+    await sleep(300);
+    check('a stack name from a label cannot put HTML into the job form', evil.shown && !evil.images && !(await browser.evalJs('window.pwned || 0')), JSON.stringify(evil));
+    check('a job name cannot put HTML into the backups table', evil.odd.includes('&lt;img') && !evil.odd.includes('<img'), evil.odd);
+    await browser.click('#schAll');
+    // Everything is backed up by default. Media is pointed out once, and the answer is kept with the stack.
+    const withMedia = `(() => {
+      const mount = destination => ({ mount_type: 'bind', source: '/srv' + destination, destination }), c = (name, stack_name, ...m) => ({ name, stack_name, image: 'x', state: 'running', db_type: '', mount_details: m.map(mount), volumes: [], binds: [], ports: [] });
+      state.discovery = { stacks: [{ name: 'arr', containers: [c('sonarr', 'arr', '/config', '/tv'), c('radarr', 'arr', '/config', '/movies')] }], standalone: [c('player', '', '/config', '/music')] };
+      renderTargets();
+      return { asks: [...document.querySelectorAll('.ask')].map(a => a.innerText.replace(/\\s+/g, ' ')), rows: document.getElementById('schTargets').innerText, off: sf.off.size };
+    })()`;
+    const asked = await browser.evalJs(withMedia);
+    check('A job includes everything and points out media once per stack', asked.asks.length === 2 && asked.asks[0].includes('/tv, /movies') && asked.off === 0 && !asked.rows.includes('skips'), JSON.stringify(asked));
+    if (process.env.DDD_SHOTS) { await browser.evalJs(`document.getElementById('schTargets').scrollIntoView()`); fs.writeFileSync(path.join(process.env.DDD_SHOTS, 'job.png'), Buffer.from((await browser.send('Page.captureScreenshot', { format: 'png' })).data, 'base64')); }
+    await browser.click('[data-act="media-skip"][data-target="stack:arr"]');
+    await waitFor('the answer for arr', () => browser.evalJs(`!!ownOf('stack:arr')`));
+    await browser.evalJs(withMedia);
+    await browser.click('[data-act="media-keep"][data-target="container:player"]');
+    await waitFor('the answer for player', () => browser.evalJs(`!!ownOf('container:player')`));
+    const told = await browser.evalJs(`(() => { const r = ${withMedia}; return { ...r, arr: ownOf('stack:arr').exclude, keep: ownOf('container:player') }; })()`);
+    check('The answers are kept and not asked for again', told.asks.length === 0 && told.arr.join() === 'sonarr:/tv,radarr:/movies' && told.keep.media_ok && !told.keep.exclude.length && told.rows.includes('skips 2 folders'), JSON.stringify(told));
+    if (process.env.DDD_SHOTS) fs.writeFileSync(path.join(process.env.DDD_SHOTS, 'job2.png'), Buffer.from((await browser.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    const cleared = await browser.evalJs(`(async () => { sf.off = new Set(['web:/x']); renderScheduleItems(); const shown = document.getElementById('schItems').innerText; document.querySelector('[data-act="sch-own-clear"]').click(); for (const t of ['stack:arr', 'container:player']) await post('/api/container-settings', { target: t }); await loadContainers(); return { shown, left: sf.off.size, hidden: document.getElementById('schItems').hidden }; })()`);
+    check('What an older job leaves out by itself is shown and can be included again', cleared.shown.includes('web:/x') && cleared.left === 0 && cleared.hidden, JSON.stringify(cleared));
+    await browser.evalJs(`document.getElementById('schName').value = 'Nightly'; document.getElementById('schForm').requestSubmit();`);
+    await waitFor('Nightly job saved', () => browser.evalJs(`/Nightly/.test(document.getElementById('schedules').textContent)`));
+
+    await browser.click('button[data-act="tab"][data-view="docker"]');
+    await browser.click('button[data-act="backup-stack"][data-name="demo-stack"]');
+    await waitFor('stack backup btn', () => browser.evalJs(`!!document.querySelector('button[data-act="start-backup"]')`));
+    await browser.click('button[data-act="start-backup"]');
+    await waitFor('stack backup done', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('dBody').textContent)`), 30000);
+    await browser.click('#dFoot button[data-act="view-backups"]');
+
+    await waitFor('demo-stack backup row', () => browser.evalJs(`!!document.querySelector('button[data-act="restore"][aria-label="Restore demo-stack"]')`));
+    await browser.click('button[data-act="restore"][aria-label="Restore demo-stack"]');
+    await waitFor('restore start ready', () => browser.evalJs(`(() => { const b = document.getElementById('rStart'); return b && !b.disabled; })()`), 20000);
+    await browser.click('#rStart');
+    await waitFor('stack clone running', () => browser.evalJs(`/running in Docker/i.test(document.getElementById('dBody').textContent)`), 45000);
+    const hasRmInFooter = await browser.evalJs(`!!document.querySelector('#dFoot button[data-act="rm-sandbox"]')`);
+    check('Restore Result drawer offers Remove clone button for sandbox clone', hasRmInFooter);
+    await browser.click('#dFoot button[data-act="view-docker"]');
+    await waitFor('clone row in Docker', () => browser.evalJs(`!!document.querySelector('#dockerList button[data-act="rm-sandbox"]')`), 15000);
+
+    // Desktop column alignment invariant with clone trash icon present!
+    const align = await browser.evalJs(`(() => {
+      const rows = [...document.querySelectorAll('#dockerList .row')];
+      const lefts = sel => rows.map(r => r.querySelector(sel)).filter(Boolean).map(e => Math.round(e.getBoundingClientRect().left));
+      const spread = xs => xs.length ? Math.max(...xs) - Math.min(...xs) : 0;
+      const headStatus = Math.round(document.querySelector('#dockerList .cols .status').getBoundingClientRect().left);
+      const headJob = Math.round(document.querySelector('#dockerList .cols .jcol').getBoundingClientRect().left);
+      const stL = lefts('.status'), jL = lefts('.jcol'), aL = lefts('.acts');
+      return {
+        rowCount: rows.length,
+        jSpread: spread(jL), stSpread: spread(stL), aSpread: spread(aL),
+        headJobDelta: Math.abs(headJob - jL[0]), headStatusDelta: Math.abs(headStatus - stL[0]),
+      };
+    })()`);
+    check('desktop Docker columns stay aligned when sandbox clone adds trash icon',
+      align.rowCount >= 4 && align.jSpread <= 1 && align.stSpread <= 1 && align.aSpread <= 1 && align.headJobDelta <= 2 && align.headStatusDelta <= 2,
+      JSON.stringify(align));
+
+    // Remove clone via UI trash button
+    await browser.click('#dockerList button[data-act="rm-sandbox"]');
+    await waitFor('remove clone confirm', () => browser.evalJs(`!document.getElementById('dialog').hidden`));
+    await browser.click('#dlgYes');
+    await waitFor('clone removed from Docker list', () => browser.evalJs(`!document.querySelector('#dockerList button[data-act="rm-sandbox"]')`), 15000);
+    check('Remove clone button cleanly removes stack clone from UI and Docker', !dind('ps', '-aq', '-f', 'name=demo-stack-.*-restored'));
+
+    // What the page says when only some services of a stack came back
+    // A backup of another kind of computer: one place for the app, and only what has none here is asked for.
+    const places = await browser.evalJs(`(() => {
+      const f = (source, rest) => ({ source, host: source, used_by: ['web:' + source.slice(source.lastIndexOf('/'))], is_file: false, archived: true, state: 'missing', plan: 'volume', note: '', lost: true, in_app: source.startsWith('/home/me/shed/'), needs_volume: false, machine: false, ...rest });
+      rs = { file: 'stack_shed_1700000000.tar', item: { filename: 'stack_shed_1700000000.tar', target_name: 'shed', kind: 'stack' }, isStack: true, phase: 'config', mode: 'direct', name: '', suffix: '', net: '', svcOff: new Set(), binds: {}, beside: {}, drives: {}, app: undefined, inside: false, replace: false, dbSource: 'auto', plans: {}, error: '', verified: true,
+        data: { services: [{ name: 'web', image: 'x', verified: true, files_verified: 1, volumes: ['films -> /films', 'own -> /own'] }], guide: { same_host: 'no', source_host: 'a', this_host: 'b', windows: true, app_folder: '/home/me/shed', app_suggested: '/run/desktop/mnt/host/c/Docker/shed', app_lost: true, app_state: 'missing', compose_dir: '/home/me/shed', images: [], databases: [],
+          folders: [f('/home/me/shed/conf'), f('/home/me/shed/db', { needs_volume: true }), f('/mnt/x/conf'), f('/etc/localtime', { machine: true, lost: false, plan: 'as_is' })],
+          drives: [{ name: 'films', address: '//nas/films', used_by: ['web:/films'], needs_login: true, windows_share: true, here: false }] } } };
+      openDrawer('restore', 'Restore shed', 'Compose stack');
+      renderRestore();
+      const type = (id, v) => { $(id).value = v; $(id).dispatchEvent(new Event('input', { bubbles: true })); };
+      const at = () => placeable(rs).map(x => placeOf(rs, x)), out = { app: $('rApp').value, first: at(), ask: $('rNote').textContent, vols: $('rVols').innerText, off: $('rStart').disabled };
+      document.querySelector('[data-act="folder-beside"]').click();
+      out.beside = at()[2]; out.login = $('rNote').textContent;
+      type('rd-user-0', 'me'); type('rd-password-0', 'pw');
+      out.ready = !$('rStart').disabled;
+      type('rApp', 'D:\\\\Apps\\\\shed');
+      const tv = { ...f('/run/desktop/mnt/host/e/tv'), archived: false, lost: false, state: 'empty', plan: 'as_is' };
+      rs.data.guide.folders.push(tv);
+      out.tv = [placeable(rs).includes(tv), folderChip(rs, tv)[1]];
+      rs.binds[tv.source] = 'E:\\\\shows'; out.tv.push(folderChip(rs, tv)[1]);
+      rs.data.guide.folders.pop(); delete rs.binds[tv.source];
+      rs.data.guide.not_saved = [{ name: 'cache', used_by: ['web:/cache'], here: true }, { name: 'logs', used_by: ['web:/logs'], here: false }, { name: 'far', used_by: ['other:/far'], here: true }];
+      renderRestore();
+      out.saved = $('dBody').innerText;
+      out.moved = at(); out.shown = $('rb-0').value;
+      rs.mode = 'sandbox'; out.copy = placeOf(rs, placeable(rs)[2]); rs.mode = 'direct';
+      out.wsl = pathProblem(rs, '/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/ab12/app');
+      type('rApp', 'shed'); out.bad = $('rStart').disabled;
+      type('rApp', 'D:\\\\Apps\\\\shed');
+      document.querySelector('[data-act="folder-volume"]').click();
+      out.volume = [$('rb-2').value, $('rb-2').placeholder];
+      const look = i => ({ red: $('rb-' + i).classList.contains('bad'), text: $('rc-' + i).textContent, off: $('rStart').disabled, note: $('rNote').textContent });
+      type('rb-2', 'sdfg afg'); out.typed = look(2);
+      type('rb-2', '/srv/x'); out.memory = look(2);
+      type('rb-2', 'E:\\\\conf'); out.good = look(2);
+      type('rb-0', 'E:\\\\taken'); $('rInside').open = false; rs.inside = false;
+      rs.result = { ok: false, error: '/run/desktop/mnt/host/e/taken is a file on this host, but /conf needs a folder. Remove it or choose another folder' };
+      rs.mode = 'direct'; keepAnswers(rs, rs); renderRestore(); showWrong(rs);
+      out.back = { ...look(0), open: $('rInside').open, at: document.activeElement.id, other: look(2).red };
+      type('rb-0', 'E:\\\\taken2'); out.fixed = look(0);
+      closeDrawer(); rs = null;
+      return out;
+    })()`);
+    check('A restore on another kind of computer suggests one folder for the app', places.app === 'C:\\Docker\\shed' && places.first[0] === 'C:\\Docker\\shed\\conf' && places.first[1] === '', JSON.stringify(places));
+    check('It asks for a folder that has no place here, and one click puts it beside the others', places.off && places.ask.includes('/mnt/x/conf') && places.beside === 'C:\\Docker\\shed\\conf-2', JSON.stringify(places));
+    check('It asks for the missing login of a network drive, and does not list it as restored', places.login.includes('login of films') && places.ready && /own/.test(places.vols) && !/films/.test(places.vols), JSON.stringify(places));
+    check('It says what is not in the backup, and what becomes of it', /used as it is: cache\n/.test(places.saved) && places.saved.includes('this volume starts empty: logs') && !places.saved.includes('far'), places.saved);
+    check('All folders follow the folder of the app', places.moved[0] === 'D:\\Apps\\shed\\conf' && places.moved[2] === 'D:\\Apps\\shed\\conf-2' && places.shown === places.moved[0] && places.bad, JSON.stringify(places));
+
+    check('A folder that is not in the backup and empty here can be chosen again', places.tv[0] && /empty here/.test(places.tv[1]) && /used as it is/.test(places.tv[2]), JSON.stringify(places.tv));
+    check('A place chosen for the original is not used for a copy', !places.copy.includes('conf-2'), places.copy);
+    check('A folder of a Linux on Windows can be used', places.wsl === '', places.wsl);
+    check('A folder that goes into a Docker volume says so in its field', places.volume[0] === '' && places.volume[1] === 'Docker volume', JSON.stringify(places.volume));
+    check('A path that cannot work is marked before the restore can start', places.typed.red && places.typed.off && /full path/.test(places.typed.text) && /conf/.test(places.typed.note) && places.memory.red && !places.good.red && !places.good.off, JSON.stringify([places.typed, places.memory, places.good]));
+    check('After a refusal the form leads to the field and says why, until it is changed', places.back.red && places.back.open && places.back.at === 'rb-0' && /is a file/.test(places.back.text) && !places.back.other && !places.fixed.red, JSON.stringify([places.back, places.fixed]));
+
+    const show = r => browser.evalJs(`(() => {
+      openDrawer('restore', 'Restore shop', 'Compose stack');
+      rs = { phase: 'failed', isStack: true, mode: 'direct', svcOff: new Set(), result: ${JSON.stringify(r)} };
+      renderRestoreResult();
+      return document.getElementById('dBody').innerText;
+    })()`);
+    const db = { ok: true, restored_container_name: 'shop-db' }, web = { ok: false, restored_container_name: '', error: 'no such <image>' };
+    const part = await show({ ok: false, stack_name: 'shop', error: 'shop-web: no such <image>', logs: [], restored_services: [db, web] });
+    check('a partly restored stack says what is back and what is not', /Only part of shop is restored/.test(part) && /1 of 2/.test(part) && /shop-db/.test(part) && /no such <image>/.test(part), part);
+    const undone = await show({ ok: false, undone: true, stack_name: 'shop', error: 'shop-web: no such <image>. The whole stack was put back as it was before', logs: [], restored_services: [] });
+    check('a stack that was put back says so', /shop is not restored/.test(undone) && /put back as it was/.test(undone), undone);
+    await browser.evalJs(`closeDrawer()`);
+
+    // Typing into the search: spaces stay, and the caret does not jump
+    const typed = await browser.evalJs(`(() => {
+      openDrawer('inspect', 'x', 'x', true);
+      ins = { file: 'x', item: { kind: 'container', target_name: 'x' }, tab: 'files', scan: { ok: true, files_verified: 1, checksums_expected: 1, golden_record_json: '{}', manifest_json: '{}' }, error: '', svc: '', services: null, nodes: { '': { ok: true, items: [], total: 0 } }, open: new Set(), pick: new Map(), search: '', typed: '', to: '', msg: null };
+      renderInspect();
+      const type = (text, at) => { const i = document.getElementById('insSearch'); i.focus(); i.value = text; i.setSelectionRange(at, at); i.dispatchEvent(new Event('input', { bubbles: true })); return document.getElementById('insSearch'); };
+      const first = type('Tax ', 4).value, i = type('Tax Return', 2);
+      const out = { first, second: i.value, caret: i.selectionStart, focused: document.activeElement === i };
+      clearTimeout(insTimer);
+      closeDrawer();
+      return out;
+    })()`);
+    check('file search keeps spaces and the caret', typed.first === 'Tax ' && typed.second === 'Tax Return' && typed.caret === 2 && typed.focused, JSON.stringify(typed));
+
+    const found = await browser.evalJs(`(async () => {
+      const real = api;
+      api = async () => ({ jobs: [{ id: 'job_e2e', kind: 'backup', target: 'app-one', status: 'running', progress_pct: 40 }, { id: 'job_old', kind: 'backup', target: 'app-one', status: 'complete' }] });
+      await findJobs();
+      api = real;
+      const out = { running: !!state.jobs.job_e2e, bar: document.getElementById('jobbar').innerText, old: !!state.jobs.job_old };
+      delete state.jobs.job_e2e;
+      renderJobbar();
+      return out;
+    })()`);
+    check('a job that began before the page was open is shown', found.running && /app-one/.test(found.bar) && !found.old, JSON.stringify(found));
+
+    const bar = await browser.evalJs(`(async () => {
+      const el = document.getElementById('jobbar'), job = more => ({ id: 'job_bar', kind: 'drill', target: 'app-one', status: 'running', progress_pct: 30, stage: 'Restoring a copy', started_epoch: Math.floor(Date.now() / 1000) - 125, ...more });
+      onJob(job());
+      const first = el.querySelector('.track'), text = el.innerText;
+      onJob(job());
+      const out = { text, moves: first.classList.contains('indet'), same: el.querySelector('.track') === first };
+      setConn(false); tickSince();
+      out.lost = el.innerText; out.held = getComputedStyle(el.querySelector('.track i')).animationPlayState;
+      setConn(true); tickSince();
+      out.back = el.innerText;
+      delete state.jobs.job_bar;
+      onJob(job({ kind: 'offsite_fetch', progress_pct: 42 }));
+      out.fetch = el.innerText; out.width = el.querySelector('.track i').style.width;
+      delete state.jobs.job_bar;
+      renderJobbar();
+      return out;
+    })()`);
+    check('a running job shows how long it runs, not a made-up percentage', /2 min \d+ s/.test(bar.text) && !/%/.test(bar.text) && bar.moves, JSON.stringify(bar));
+    check('the moving bar does not start over with every message', bar.same, JSON.stringify(bar));
+    check('the bar stands still while the connection is gone', /Reconnecting/.test(bar.lost) && bar.held === 'paused' && /2 min/.test(bar.back), JSON.stringify(bar));
+    check('bringing a copy back shows its real percentage', /42%/.test(bar.fetch) && bar.width === '42%', JSON.stringify(bar));
+
+    const locked = await browser.evalJs(`(() => {
+      const kept = state.jobs;
+      showLogin(true);
+      const out = { text: document.getElementById('login').innerText, field: document.getElementById('loginPassword').offsetParent !== null };
+      showLogin();
+      hideLogin();
+      state.jobs = kept;
+      connectSSE();
+      return out;
+    })()`);
+    check('with access tokens only, no password is asked for', /DDD_PASSWORD/.test(locked.text) && !locked.field, JSON.stringify(locked));
+
+    // 7. Settings tooltips + Responsive Layout Guard across Desktop / Tablet / Phone
+    await browser.click('button[data-act="tab"][data-view="settings"]');
+    await waitFor('sysInfo loaded', () => browser.evalJs(`/age1/.test(document.getElementById('sysInfo').textContent)`));
+    await browser.hover('#sysInfo .tip');
+    const sysTip = await browser.evalJs(`(() => {
+      const t = document.querySelector('.tip-pop'), r = t.getBoundingClientRect();
+      return { visible: !t.hidden, text: t.textContent, inBounds: r.left >= 0 && r.right <= window.innerWidth };
+    })()`);
+    const said = await browser.evalJs(`(() => {
+      const kept = state.drills, b = state.backups.find(b => b.target_name === 'app-one'), text = 'This backup is encrypted. Set DDD_ENCRYPTION_KEY to open it. ' + 'And a long reason. '.repeat(12);
+      state.drills = [{ kind: b.kind, target: b.target_name, archive_name: b.filename, ok: false, message: text, at_epoch: 1 }];
+      renderDrills();
+      const el = [...document.querySelectorAll('#drills td div')].find(d => d.textContent.includes('encrypted')), out = { all: !!el && el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight, wide: document.documentElement.scrollWidth > innerWidth };
+      state.drills = kept;
+      renderDrills();
+      return out;
+    })()`);
+    check('why a restore test failed can be read in full', said.all && !said.wide, JSON.stringify(said));
+    check('Settings ? tooltip renders inside viewport', sysTip.visible && sysTip.text.length > 10 && sysTip.inBounds, JSON.stringify(sysTip));
+
+    for (const [label, w, h, mob] of [['desktop', 1280, 800, false], ['tablet', 820, 800, false], ['phone', 390, 844, true]]) {
+      await browser.setViewport(w, h, mob);
+      for (const view of ['docker', 'backups', 'jobs', 'settings']) {
+        await browser.evalJs(`switchView(${JSON.stringify(view)})`);
+        await sleep(150);
+        const m = await browser.evalJs(`({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })`);
+        check(`no horizontal overflow on ${view} at ${label} (${w}x${h})`, m.sw <= m.cw, JSON.stringify(m));
+      }
+      if (mob) {
+        await browser.evalJs(`switchView('backups')`);
+        await sleep(150);
+        const bNames = await browser.evalJs(`[...document.querySelectorAll('#backupList .name-btn')].map(b => ({ t: b.textContent.trim(), w: Math.round(b.getBoundingClientRect().width), trunc: b.scrollWidth > b.clientWidth + 1 }))`);
+        check('mobile Backups target names are readable (not squeezed below 80px)', bNames.length > 0 && bNames.every(x => !x.trunc || x.w >= 80), JSON.stringify(bNames));
+        await browser.evalJs(`switchView('docker')`);
+        await sleep(150);
+        const dWidths = await browser.evalJs(`[...document.querySelectorAll('#dockerList .row .main')].map(e => Math.round(e.getBoundingClientRect().width))`);
+        check('mobile Docker container names have readable width (>= 140px)', dWidths.length > 0 && Math.min(...dWidths) >= 140, JSON.stringify(dWidths));
+      }
+    }
+
+    // 8. Blood mode toggle: artifact strip, 4x8 synth pads, 2D gravity tray, Chaos Levels 1-4, responsive layout, clean return to Calm
+    await browser.setViewport(1280, 800, false);
+    await browser.evalJs(`switchView('docker')`);
+    await browser.click('#bloodToggle');
+    await sleep(200);
+    const bloodOn = await browser.evalJs(`({
+      attr: document.documentElement.dataset.blood,
+      strip: !document.getElementById('bloodStrip').hidden,
+      seq: !document.getElementById('bloodSeqTray').hidden,
+      phys: !document.getElementById('bloodPhysDock').hidden,
+      pads: document.querySelectorAll('#bloodSeqGrid .blood-seq-pad').length,
+      bricks: blood.bricks.length,
+      radioOn: blood.radioOn,
+      playTxt: document.getElementById('bloodPlay').textContent,
+      bumperSub: document.getElementById('bloodBumperSub').textContent,
+      bumperSubHidden: document.getElementById('bloodBumperSub').hidden
+    })`);
+    check('Blood mode toggle activates theme, 3D oracle strip, 32 synth pads, gravity tray, music, and title-only bumper',
+      bloodOn.attr === '1' && bloodOn.strip && bloodOn.seq && bloodOn.phys && bloodOn.pads === 32 && bloodOn.bricks >= 2
+      && bloodOn.radioOn && bloodOn.playTxt.includes('STOP') && bloodOn.bumperSub === '' && bloodOn.bumperSubHidden,
+      JSON.stringify(bloodOn));
+
+    // Colours that say something stay apart, also on the row below the mouse
+    const tones = `(() => { const s = getComputedStyle(document.querySelector('#dockerList .row')); return ['--ok', '--warn', '--err'].map(v => s.getPropertyValue(v).trim()).concat(s.backgroundColor); })()`;
+    await browser.hover('#dockerList .row .name');
+    await sleep(400);
+    const hovered = await browser.evalJs(tones);
+    const plain = await browser.evalJs(`(() => { const s = getComputedStyle(document.documentElement); return ['--ok', '--warn', '--err'].map(v => s.getPropertyValue(v).trim()); })()`);
+    check('Blood mode: ok, warning and error have colours of their own', new Set(plain).size === 3 && plain[0] !== '#dc1f3a', JSON.stringify(plain));
+    check('Blood mode: they can be seen on the row below the mouse', hovered[3] === 'rgb(233, 255, 79)' && new Set(hovered.slice(0, 3)).size === 3 && !hovered.includes('#e9ff4f'), JSON.stringify(hovered));
+    await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    check('Blood mode: nothing flashes when less motion is asked for', await browser.evalJs(`getComputedStyle(document.querySelector('.brand-mark')).animationName`) === 'none');
+    await browser.send('Emulation.setEmulatedMedia', { features: [] });
+    // It is still on after a reload, and the lists are filled as always
+    await browser.send('Page.reload');
+    await waitFor('page after a reload', () => browser.evalJs(`document.readyState === 'complete' && document.querySelectorAll('#dockerList .row').length > 0`), 20000);
+    const again = await browser.evalJs(`({ on: blood.on, strip: !document.getElementById('bloodStrip').hidden, bricks: blood.bricks.length, live: !!blood.raf })`);
+    check('Blood mode is still on after a reload', again.on && again.strip && again.bricks > 0 && again.live, JSON.stringify(again));
+    await browser.send('Page.bringToFront');
+    let drawn = null;
+    for (let i = 0; i < 40 && !(drawn && drawn.oracle && drawn.tray); i++) {
+      await sleep(100);
+      drawn = await browser.evalJs(`(() => { const ink = id => { const c = document.getElementById(id); return c.getContext('2d').getImageData(0, 0, c.width, c.height).data.some(v => v > 0); }; return { oracle: ink('bloodMonolith'), tray: ink('bloodPhysCv'), hidden: document.hidden, frames: blood.raf }; })()`);
+    }
+    check('Blood mode: the Oracle and the tray are drawn after a reload', drawn.oracle && drawn.tray, JSON.stringify(drawn));
+    if (process.env.DDD_SHOTS) for (const v of ['docker', 'backups']) {
+      await browser.evalJs(`switchView('${v}')`);
+      await sleep(600);
+      fs.writeFileSync(path.join(process.env.DDD_SHOTS, `blood-${v}.png`), Buffer.from((await browser.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    }
+    await browser.evalJs(`switchView('docker')`);
+
+    // Cycle DO NOT PRESS through Chaos Levels 1..4 and reset (5th press)
+    const chaosSeq = [];
+    for (let i = 0; i < 5; i++) {
+      await browser.click('#bloodDnp');
+      await sleep(100);
+      chaosSeq.push(await browser.evalJs(`({ c: blood.chaos, crook: !!document.documentElement.dataset.bloodCrooked, weird: blood.weird, zine: !!document.documentElement.dataset.bloodZine })`));
+    }
+    check('DO NOT PRESS cycles crooked -> honest statuses -> avalanche -> xerox zine -> reset',
+      chaosSeq[0].crook && chaosSeq[1].weird && chaosSeq[2].c === 3 && chaosSeq[3].zine && chaosSeq[4].c === 0 && !chaosSeq[4].zine && !chaosSeq[4].crook,
+      JSON.stringify(chaosSeq));
+
+    for (const [label, w, h, mob] of [['desktop', 1280, 800, false], ['phone', 390, 844, true]]) {
+      await browser.setViewport(w, h, mob);
+      for (const view of ['docker', 'backups', 'jobs', 'settings']) {
+        await browser.evalJs(`switchView(${JSON.stringify(view)})`);
+        await sleep(120);
+        const m = await browser.evalJs(`({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })`);
+        check(`Blood mode: no horizontal overflow on ${view} at ${label}`, m.sw <= m.cw, JSON.stringify(m));
+      }
+    }
+    await browser.click('#bloodToggle');
+    await sleep(150);
+    const bloodOff = await browser.evalJs(`({ attr: document.documentElement.dataset.blood || '', stripHidden: document.getElementById('bloodStrip').hidden, physHidden: document.getElementById('bloodPhysDock').hidden, radioOn: blood.radioOn })`);
+    check('toggling Blood mode off cleanly restores Calm Utility UI', !bloodOff.attr && bloodOff.stripHidden && bloodOff.physHidden && !bloodOff.radioOn, JSON.stringify(bloodOff));
+
+    await browser.setViewport(1280, 800, false);
+
+    // Upload: how far it is, what is wrong with the file, and what to do with it
+    const sending = await browser.evalJs(`(async () => {
+      const real = XMLHttpRequest, seen = { aborted: 0 }, win = document.getElementById('upWin'), label = document.getElementById('uploadLabel');
+      let x;
+      window.XMLHttpRequest = class { constructor() { x = this; this.upload = {}; } open() {} send() {} abort() { seen.aborted++; } };
+      window.pick = (name, data) => { const d = new DataTransfer(); d.items.add(new File([data], name)); const i = document.getElementById('uploadInput'); i.files = d.files; i.dispatchEvent(new Event('change', { bubbles: true })); };
+      pick('big_1700000100.tar.gz', 'x');
+      up.at -= 10000;
+      x.upload.onprogress({ loaded: 400 * 1048576, total: 1000 * 1048576, lengthComputable: true });
+      seen.bar = document.getElementById('upBar').style.width; seen.text = document.getElementById('upBody').innerText;
+      document.querySelector('[data-act="up-close"]').click();
+      seen.hidden = win.hidden; seen.label = label.textContent; seen.usable = !document.getElementById('app').inert;
+      document.getElementById('uploadBtn').click();
+      seen.again = !win.hidden;
+      document.querySelector('[data-act="up-stop"]').click();
+      seen.gone = win.hidden && up === null; seen.after = label.textContent;
+      window.XMLHttpRequest = real;
+      return seen;
+    })()`);
+    check('the upload window shows how far it is', sending.bar === '40%' && /400\.0 MiB of 1000\.0 MiB/.test(sending.text) && /40%/.test(sending.text) && /left/.test(sending.text), JSON.stringify(sending));
+    check('it can be hidden, shown again and cancelled', sending.hidden && sending.usable && sending.label === 'Uploading 40%' && sending.again && sending.aborted === 1 && sending.gone && sending.after === 'Upload', JSON.stringify(sending));
+    const upReady = () => waitFor('the upload is checked', () => browser.evalJs(`!!up && up.phase === 'ready'`), 20000);
+    const upText = () => browser.evalJs(`document.getElementById('upWin').innerText`);
+    await browser.evalJs(`(async () => { const f = state.backups.find(b => b.target_name === 'app-one').filename; window.blob1 = await (await fetch('/api/backups/' + encodeURIComponent(f) + '/download')).blob(); pick('app-one_1700000100.tar.gz.age', blob1); })()`);
+    await upReady();
+    const good = await upText();
+    check('an uploaded backup is checked, and can be restored, looked into or kept', /app-one is uploaded/.test(good) && /intact/.test(good) && /Just keep it/.test(good) && /Look inside/.test(good) && /Restore/.test(good), good);
+    await browser.click('[data-act="up-restore"]');
+    check('Restore leads to the restore of that backup', await browser.evalJs(`drawer === 'restore' && rs.file === 'app-one_1700000100.tar.gz.age' && document.getElementById('upWin').hidden && !document.getElementById('drawer').inert`));
+    await browser.evalJs(`closeDrawer()`);
+    await browser.evalJs(`pick('app-one_1700000100.tar.gz.age', blob1)`);
+    const twice = await upText();
+    check('a backup that is here already is not sent again', /already here/.test(twice) && await browser.evalJs(`!up.xhr`), twice);
+    await browser.click('[data-act="up-look"]');
+    check('Look inside opens the files', await browser.evalJs(`drawer === 'inspect' && ins.file === 'app-one_1700000100.tar.gz.age'`));
+    await browser.evalJs(`closeDrawer(); pick('junk_1700000100.tar.gz', 'this is no archive')`);
+    await upReady();
+    const junk = await upText();
+    check('a file that is no backup is called that at once', /can’t be restored/.test(junk) && /Delete it/.test(junk) && !/Look inside/.test(junk), junk);
+    const lost = await browser.evalJs(`(() => { up.item = { ...up.item, kind: 'container', base: 'junk_1600000000.tar.gz' }; up.scan = { ok: false, error: 'x' }; renderUpload(); return document.getElementById('upWin').innerText; })()`);
+    check('without its full backup a small one asks for that', /junk_1600000000/.test(lost) && /Upload full backup/.test(lost), lost);
+    const word = await browser.evalJs(`(() => { const f = 'junk_1700000100.tar.gz', b = state.backups.find(x => x.filename === f), was = state.verified[f]; delete state.notArchive[f]; state.verified[f] = false; const plain = integrity(f); b.base = 'junk_1600000000.tar.gz'; const gone = integrity(f); b.base = ''; state.verified[f] = was; return { plain, gone }; })()`);
+    check('and the list does not call it damaged', /Damaged/.test(word.plain) && /Full backup missing/.test(word.gone) && !/Damaged/.test(word.gone), JSON.stringify(word));
+    await browser.click('[data-act="up-close"]');
+    await browser.evalJs(`(async () => { for (const f of ['junk_1700000100.tar.gz', 'app-one_1700000100.tar.gz.age']) await api('/api/backups/' + f, { method: 'DELETE' }); await loadBackups(); })()`);
+
+    const link = await browser.evalJs(`(() => { const a = document.querySelector('.brand a'); return { to: a.href, text: a.textContent, expected: 'v' + (state.health.version || ''), tab: a.target, rel: a.rel, asked: performance.getEntriesByType('resource').map(r => r.name).filter(n => !n.startsWith(location.origin) && /^http/.test(n)) }; })()`);
+    check('the version leads to the releases, and the page itself asks no other server', link.to === 'https://github.com/Sublegend/DDD/releases' && link.expected.length > 1 && link.text === link.expected && link.tab === '_blank' && /noreferrer/.test(link.rel) && !link.asked.length, JSON.stringify(link));
+
+    const sums = await browser.evalJs(`(() => { renderDocker(); renderBackups(); return ['dockerSum', 'backupSum'].map(i => { const e = document.getElementById(i); return { text: e.textContent, bold: [...e.querySelectorAll('b')].map(b => b.textContent) }; }); })()`);
+    check('the lines below the headings look alike, and each is about its own page', /^\d+ running/.test(sums[0].text) && !/backup|Docker/.test(sums[0].text) && /^\d+ backups/.test(sums[1].text) && sums[0].bold.length >= 1 && sums[1].bold.length === 2 && sums.every(s => s.bold.every(b => /^[\d.,]+$/.test(b))), JSON.stringify(sums));
+
+    // Delete a whole group: not while a search hides some of it, not after Cancel, and then really
+    // The job saved above runs within half a minute: its backups must not come in between.
+    await browser.evalJs(`(async () => { for (const s of (await api('/api/schedules')).schedules) await api('/api/schedules/' + encodeURIComponent(s.id), { method: 'DELETE' }); })()`);
+    await waitFor('no job runs', () => browser.evalJs(`api('/api/jobs').then(r => !r.jobs.some(jobActive))`), 30000);
+    await browser.evalJs(`(async () => { await loadSchedules(); await loadBackups(); switchView('backups'); bView.open.add('container:app-one'); renderBackups(); })()`);
+    const wipe = 'button[data-act="delete-all"][data-key="container:app-one"]';
+    const before = await browser.evalJs(`(() => {
+      const mine = groupOf('container:app-one'), s = document.getElementById('bSearch'), has = () => !!document.querySelector('${wipe}');
+      const out = { n: mine.length, all: has() };
+      s.value = mine[0].filename; renderBackups(); out.searched = has();
+      s.value = ''; renderBackups();
+      return out;
+    })()`);
+    check('a whole group can be deleted only while all of it is shown', before.n >= 2 && before.all && !before.searched, JSON.stringify(before));
+    const line = await browser.evalJs(`(() => {
+      const mid = e => { const r = e.getBoundingClientRect(); return r.left + r.width / 2; }, all = document.querySelector('${wipe}'), row = all.closest('tbody').querySelector('tr.in-grp');
+      return [mid(all.firstElementChild) - mid(row.querySelector('[data-act="delete"]')), mid(all.lastElementChild) - mid(row.querySelector('[data-act="restore"]'))];
+    })()`);
+    check('Delete all is in line with the buttons below it', line.every(d => Math.abs(d) < 1), JSON.stringify(line));
+    await browser.click(wipe);
+    const wiped = await browser.evalJs(`({ title: document.getElementById('dlgTitle').textContent, text: document.getElementById('dlgText').textContent, yes: document.getElementById('dlgYes').textContent, open: !!document.querySelector('tr.in-grp') })`);
+    await browser.click('#dlgNo');
+    await sleep(200);
+    const kept = await browser.evalJs(`api('/api/backups').then(r => r.archives.filter(a => a.target_name === 'app-one').length)`);
+    check('it asks first, and Cancel keeps every backup', wiped.title === `Delete all ${before.n} backups of app-one?` && wiped.yes === `Delete all ${before.n}` && wiped.open && kept === before.n, JSON.stringify({ wiped, kept }));
+    const others = await browser.evalJs(`state.backups.length`) - before.n;
+    await browser.click(wipe);
+    await browser.click('#dlgYes');
+    await waitFor('the group is gone', () => browser.evalJs(`!groupOf('container:app-one').length`));
+    const left = await browser.evalJs(`api('/api/backups').then(r => ({ mine: r.archives.filter(a => a.target_name === 'app-one').length, all: r.archives.length }))`);
+    check('Delete all removes this group and nothing else', left.mine === 0 && left.all === others && others > 0, JSON.stringify({ left, others }));
+
+    check('zero uncaught JS page errors during full E2E session', pageErrors.length === 0, pageErrors.join(' | '));
+    check('zero JS console.error messages during full E2E session', consoleErrors.length === 0, consoleErrors.join(' | '));
+  } finally {
+    if (browser) await browser.close();
+    sh('docker', ['rm', '-fv', HOST_NAME], { check: false });
+  }
+
+  const bad = results.filter(r => !r.ok);
+  console.log(`\n${results.length - bad.length} of ${results.length} UI E2E checks passed`);
+  process.exit(bad.length ? 1 : 0);
+}
+
+main().catch(e => {
+  console.error('FATAL:', e);
+  sh('docker', ['rm', '-fv', HOST_NAME], { check: false });
+  process.exit(1);
+});

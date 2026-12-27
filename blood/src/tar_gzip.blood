@@ -1,0 +1,1973 @@
+namespace ddd.tar_gzip;
+
+pub const GZIP_CHUNK_BYTES: u64 = 1048576u64 // 1 MiB streaming deflate members
+
+/// Chunks compressed at once. More threads than this gain little and compete with the user's own services.
+const MAX_COMPRESS_THREADS: u64 = 4u64
+
+/// golden_record.json, manifests, compose and env files are held in memory while scanning.
+const MAX_METADATA_BYTES: u64 = 16777216u64
+const MAX_PAX_BYTES: u64 = 1048576u64
+const MAX_CHECKSUM_LINE_BYTES: u64 = 65536u64
+const MAX_ARCHIVE_ENTRIES: u64 = 5000000u64
+const MAX_MOUNTS: u64 = 2000u64
+
+/// Longer names do not fit into any path on Linux. Repeated a million times they would compress to almost nothing.
+const MAX_NAME_BYTES: u64 = 8192u64
+
+/// All names of an archive together, which stay in memory while it is read. A backup worker with its usual memory limit
+/// cannot write an archive with more.
+const MAX_ALL_NAMES_BYTES: u64 = 268435456u64
+
+/// How many problems are listed by name; the rest are only counted.
+const MAX_LISTED_PROBLEMS: u64 = 100u64
+
+/// Endings of files that are compressed already. Compressing them again takes time and saves nothing.
+const PACKED_ENDINGS: [str; 65] = [
+    "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "heif", "jxl",
+    "mp4", "m4v", "mkv", "webm", "mov", "avi", "mpg", "mpeg", "m2ts", "wmv", "flv", "3gp",
+    "mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wma",
+    "zip", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "lz4", "lzma", "br", "7z", "rar", "cab",
+    "jar", "war", "apk", "ipa", "whl", "deb", "rpm", "cbz", "cbr", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp",
+    "woff", "woff2", "age", "gpg",
+]
+
+/// Only the name is looked at. A wrong ending costs space or time, never content.
+pub fn is_packed_name(path: str) -> bool {
+    let end = ""
+    for part in path.split(".") { end = part }
+    if end.len() > 5u64 || end.len() + 1u64 >= path.len() { return false }
+    let lower = ddd.golden_record.ascii_lower(end)
+    for e in PACKED_ENDINGS { if lower == e { return true } }
+    false
+}
+
+struct CompSlot {
+    raw: std.bytes.Bytes,
+    packed: u64, // how many of these bytes come from files that are compressed already
+    comp: Vec<u8>,
+    scratch: std.compress.deflate.CompressScratch,
+    level: u8,
+}
+
+pub struct GzipTarWriter {
+    fd: std.os.Fd,
+    slots: Vec<CompSlot>,
+    cur: u64,
+    packed: bool, // what is written now comes from a file that is compressed already
+    archive_sha: std.crypto.Sha256,
+    is_sealed: bool,
+    sealer: ddd.crypt.Sealer,
+    sealed: std.bytes.Bytes, // what the sealer has ready
+    uncompressed_stream_bytes: u64,
+    compressed_bytes: u64,
+    deflate_ns: u64,
+    write_ns: u64,
+}
+
+pub fn GzipTarWriter.open(path: str, level: u8) -> GzipTarWriter needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    GzipTarWriter.open_with_threads(path, level, 0u64)?
+}
+
+pub fn GzipTarWriter.open_with_threads(path: str, level: u8, max_threads: u64) -> GzipTarWriter needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    let width = std.tasks.Tasks.width()
+    let cap = if max_threads == 0u64 { MAX_COMPRESS_THREADS } else if max_threads > 32u64 { 32u64 } else { max_threads }
+    let count = if width == 0u64 { 1u64 } else if width > cap { cap } else { width }
+    let slots = Vec.with_capacity<CompSlot>(count)
+    while slots.len() < count {
+        slots.push(CompSlot {
+            raw: std.bytes.Bytes.with_capacity(GZIP_CHUNK_BYTES),
+            packed: 0u64,
+            comp: Vec.with_capacity<u8>(GZIP_CHUNK_BYTES + 65536u64),
+            scratch: std.compress.deflate.CompressScratch.new(),
+            level: level,
+        })
+    }
+    GzipTarWriter {
+        fd: move fd,
+        slots: move slots,
+        cur: 0u64,
+        packed: false,
+        archive_sha: std.crypto.Sha256.new(),
+        is_sealed: false,
+        sealer: ddd.crypt.Sealer.unused(),
+        sealed: std.bytes.Bytes.new(),
+        uncompressed_stream_bytes: 0u64,
+        compressed_bytes: 0u64,
+        deflate_ns: 0u64,
+        write_ns: 0u64,
+    }
+}
+
+/// Encrypt everything. Call it before the first byte.
+pub fn GzipTarWriter.seal_with(mut w: GzipTarWriter, header: str, file_key: [u8; 16], nonce: [u8]) {
+    let (sealer, start) = ddd.crypt.Sealer.begin(header, file_key, nonce)
+    w.sealer = move sealer
+    w.is_sealed = true
+    w.sealed = move start
+}
+
+/// Write finished bytes of the archive and count them.
+fn put(fd: std.os.Fd, mut sha: std.crypto.Sha256, mut count: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    sha.update(data)
+    std.sys.Fs.write_all(fd, data)?
+    count = count + data.len()
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+/// Deflate's "stored" blocks: the bytes as they are, in pieces of at most 65535.
+fn store_into(data: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0u64
+    while at < data.len() {
+        let n = if data.len() - at > 65535u64 { 65535u64 } else { data.len() - at }
+        out.push(if at + n == data.len() { 1u8 } else { 0u8 })
+        out.push_u16_le(n.to_u16())
+        out.push_u16_le((65535u64 - n).to_u16())
+        out.push_bytes(data[at..(at + n)])
+        at = at + n
+    }
+}
+
+/// Turn one slot's raw bytes into a complete gzip member. An empty slot yields no bytes.
+fn compress_slot(mut sl: CompSlot) {
+    sl.comp.clear()
+    if sl.raw.is_empty() {
+        return
+    }
+    // RFC 1952 10-byte gzip header: ID1, ID2, CM=8(deflate), FLG=0, MTIME=0, XFL, OS=3(Unix)
+    sl.comp.push(31u8)
+    sl.comp.push(139u8)
+    sl.comp.push(8u8)
+    sl.comp.push(0u8)
+    sl.comp.push(0u8)
+    sl.comp.push(0u8)
+    sl.comp.push(0u8)
+    sl.comp.push(0u8)
+    // A few small files between large videos are not worth compressing the whole piece.
+    let store = sl.packed >= sl.raw.len() / 8u64 * 7u64 && sl.packed > 0u64
+    sl.comp.push(if store || sl.level <= 2u8 { 4u8 } else { 0u8 })
+    sl.comp.push(3u8)
+    if store {
+        store_into(sl.raw.view_of(), mut sl.comp)
+    } else {
+        sl.scratch.reset()
+        let _ = std.compress.deflate.deflate_level_with_scratch_into(sl.raw.view_of(), sl.level, mut sl.scratch, mut sl.comp)
+    }
+    push_u32_le(mut sl.comp, std.hash.crc32(sl.raw.view_of()))
+    push_u32_le(mut sl.comp, (sl.raw.len() & 4294967295u64).to_u32())
+}
+
+/// Compress every filled slot in parallel, then hash and write the members in stream order.
+fn GzipTarWriter.drain(mut w: GzipTarWriter) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    if w.cur == 0u64 {
+        compress_slot(mut w.slots[0u64])
+        for i in 1u64..w.slots.len() { w.slots[i].comp.clear() }
+    } else {
+        std.tasks.par_for_chunks_mut(mut w.slots, 1u64) { (_: u64, mut c: [CompSlot]) -> () => compress_slot(mut c[0u64]) }
+    }
+    let t1 = std.perf.now_ns()
+    w.deflate_ns = w.deflate_ns + (t1 - t0)
+    let i: u64 = 0u64
+    while i < w.slots.len() {
+        let member = w.slots[i].comp.view_of()
+        if !member.is_empty() {
+            if w.is_sealed {
+                // The first time, the header is still in there.
+                if !w.sealer.push(member, mut w.sealed) { fail std.sys.io_of(5i32, "encrypting") }
+                put(w.fd, mut w.archive_sha, mut w.compressed_bytes, w.sealed.view_of())?
+                w.sealed.clear()
+            } else {
+                put(w.fd, mut w.archive_sha, mut w.compressed_bytes, member)?
+            }
+        }
+        w.slots[i].raw.clear()
+        w.slots[i].packed = 0u64
+        i = i + 1u64
+    }
+    w.write_ns = w.write_ns + (std.perf.now_ns() - t1)
+    w.cur = 0u64
+}
+
+pub fn GzipTarWriter.write_raw(mut w: GzipTarWriter, data: [u8]) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    w.uncompressed_stream_bytes = w.uncompressed_stream_bytes + data.len()
+    let off: u64 = 0u64
+    while off < data.len() {
+        let space = GZIP_CHUNK_BYTES - w.slots[w.cur].raw.len()
+        let rem = data.len() - off
+        let take = if rem < space { rem } else { space }
+        w.slots[w.cur].raw.push_bytes(data[off..(off + take)])
+        if w.packed { w.slots[w.cur].packed = w.slots[w.cur].packed + take }
+        off = off + take
+        if w.slots[w.cur].raw.len() == GZIP_CHUNK_BYTES {
+            if w.cur + 1u64 == w.slots.len() {
+                w.drain()?
+            } else {
+                w.cur = w.cur + 1u64
+            }
+        }
+    }
+}
+
+pub fn GzipTarWriter.write_zeros(mut w: GzipTarWriter, count: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if count == 0u64 {
+        return
+    }
+    let zeros: [u8; 512] = [0u8; 512]
+    let rem = count
+    while rem > 0u64 {
+        let n = if rem > 512u64 { 512u64 } else { rem }
+        w.write_raw(zeros[0..n])?
+        rem = rem - n
+    }
+}
+
+pub fn write_octal(mut hdr: [u8; 512], offset: u64, width: u64, val: u64) {
+    let digits = width - 1u64
+    let v = val
+    let i: u64 = digits
+    while i > 0u64 {
+        i = i - 1u64
+        hdr[offset + i] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3u64
+    }
+    hdr[offset + digits] = 0u8
+}
+
+fn copy_str_into(mut hdr: [u8; 512], offset: u64, max_len: u64, s: str) {
+    let sb: [u8] = s
+    let n = if sb.len() < max_len { sb.len() } else { max_len }
+    let i: u64 = 0u64
+    while i < n {
+        hdr[offset + i] = sb[i]
+        i = i + 1u64
+    }
+}
+
+pub fn build_ustar_header(
+    name: str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+    linkname: str,
+) -> [u8; 512] {
+    let hdr: [u8; 512] = [0u8; 512]
+    copy_str_into(mut hdr, 0u64, 100u64, name)
+    write_octal(mut hdr, 100u64, 8u64, (mode & 4095u32).to_u64())
+    write_octal(mut hdr, 108u64, 8u64, if uid <= 2097151u32 { uid.to_u64() } else { 0u64 })
+    write_octal(mut hdr, 116u64, 8u64, if gid <= 2097151u32 { gid.to_u64() } else { 0u64 })
+    write_octal(mut hdr, 124u64, 12u64, size)
+    write_octal(mut hdr, 136u64, 12u64, mtime)
+
+    // Checksum field (148..156) filled with spaces while computing
+    let c: u64 = 148u64
+    while c < 156u64 {
+        hdr[c] = 32u8
+        c = c + 1u64
+    }
+
+    hdr[156u64] = typeflag
+    copy_str_into(mut hdr, 157u64, 100u64, linkname)
+
+    // ustar magic + version
+    hdr[257u64] = 117u8 // u
+    hdr[258u64] = 115u8 // s
+    hdr[259u64] = 116u8 // t
+    hdr[260u64] = 97u8  // a
+    hdr[261u64] = 114u8 // r
+    hdr[262u64] = 0u8
+    hdr[263u64] = 48u8  // 0
+    hdr[264u64] = 48u8  // 0
+
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 512u64 {
+        sum = sum + hdr[i].to_u64()
+        i = i + 1u64
+    }
+    write_octal(mut hdr, 148u64, 7u64, sum)
+    hdr[155u64] = 32u8
+    hdr
+}
+
+fn format_pax_record(key: str, val: str) -> std.bytes.Bytes {
+    let body = " ${key}=${val}\n"
+    let base_len = body.len()
+    let total = base_len + 1u64
+    while true {
+        let len_str = std.text.show(total)
+        if len_str.len() + base_len == total {
+            let out = std.bytes.Bytes.with_capacity(total)
+            out.push_str(len_str)
+            out.push_str(body)
+            return out
+        }
+        total = len_str.len() + base_len
+    }
+    std.bytes.Bytes.new()
+}
+
+/// Header block(s) for one entry: the ustar header, preceded by a PAX header when a value does not fit in ustar.
+pub fn build_entry_header(
+    name: str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+    linkname: str,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let pax = std.bytes.Bytes.new()
+    if name.len() > 100u64 {
+        pax.push_bytes(format_pax_record("path", name).view_of())
+    }
+    if linkname.len() > 100u64 {
+        pax.push_bytes(format_pax_record("linkpath", linkname).view_of())
+    }
+    if size >= 8589934592u64 {
+        pax.push_bytes(format_pax_record("size", std.text.show(size)).view_of())
+    }
+    if uid > 2097151u32 {
+        pax.push_bytes(format_pax_record("uid", std.text.show(uid.to_u64())).view_of())
+    }
+    if gid > 2097151u32 {
+        pax.push_bytes(format_pax_record("gid", std.text.show(gid.to_u64())).view_of())
+    }
+    if !pax.is_empty() {
+        out.push_bytes(build_ustar_header("PaxHeader", 420u32, 0u32, 0u32, pax.len(), mtime, 120u8, ""))
+        out.push_bytes(pax.view_of())
+        let zeros: [u8; 512] = [0u8; 512]
+        out.push_bytes(zeros[0..((512u64 - (pax.len() % 512u64)) % 512u64)])
+    }
+    let header_size = if size >= 8589934592u64 { 0u64 } else { size }
+    out.push_bytes(build_ustar_header(name, mode, uid, gid, header_size, mtime, typeflag, linkname))
+    out
+}
+
+pub fn GzipTarWriter.write_header(
+    mut w: GzipTarWriter,
+    name: str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+    linkname: str,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let hdr = build_entry_header(name, mode, uid, gid, size, mtime, typeflag, linkname)
+    w.write_raw(hdr.view_of())?
+}
+
+pub fn GzipTarWriter.add_dir(
+    mut w: GzipTarWriter,
+    arc_path: str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = if arc_path.ends_with("/") { arc_path.clone() } else { "${arc_path}/" }
+    w.write_header(p, mode, uid, gid, 0u64, mtime, 53u8, "")?
+}
+
+pub fn GzipTarWriter.add_symlink(
+    mut w: GzipTarWriter,
+    arc_path: str,
+    target: str,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    w.write_header(arc_path, 511u32, uid, gid, 0u64, mtime, 50u8, target)?
+}
+
+pub fn GzipTarWriter.add_bytes_and_hash(
+    mut w: GzipTarWriter,
+    arc_path: str,
+    data: [u8],
+    mode: u32,
+    mtime: u64,
+) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    w.write_header(arc_path, mode, 0u32, 0u32, data.len(), mtime, 48u8, "")?
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    w.write_raw(data)?
+    let pad = (512u64 - (data.len() % 512u64)) % 512u64
+    w.write_zeros(pad)?
+    ddd.posix.hex_encode_32(h.finish())
+}
+
+/// How reading one source file went. Only failures to write the archive are raised as errors.
+pub struct FileStreamResult {
+    added: bool,         // false: nothing was written to the archive
+    vanished: bool,      // the file was deleted before it could be opened
+    problem: str,        // non-empty: the archive does not hold a faithful copy
+    changed: bool,       // the file was written to while being read
+    sha256: str,
+    bytes_written: u64,
+}
+
+fn not_added(vanished: bool, problem: str) -> FileStreamResult {
+    FileStreamResult { added: false, vanished: vanished, problem: problem.clone(), changed: false, sha256: "", bytes_written: 0u64 }
+}
+
+/// Opens the file and takes its size from the open descriptor before writing the header, so an unreadable or
+/// vanished file never leaves a header without data, which would corrupt every entry after it.
+pub fn GzipTarWriter.add_file_stream_and_hash(
+    mut w: GzipTarWriter,
+    disk_path: str,
+    arc_path: str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mut io_buf: std.bytes.Bytes,
+) -> FileStreamResult needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = try { std.sys.Fs.open(disk_path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+        e => return not_added(e.kind is std.sys.IoKind.NotFound, "cannot be opened")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { _ => return not_added(false, "cannot be inspected") }
+    if !(st.kind is std.sys.FileKind.File) {
+        return not_added(false, "was replaced while it was being read")
+    }
+
+    let size = st.len
+    let mtime = if st.modified.ns <= 0i64 { 0u64 } else { (st.modified.ns / 1000000000i64).to_u64() }
+    w.write_header(arc_path, mode, uid, gid, size, mtime, 48u8, "")?
+
+    w.packed = is_packed_name(arc_path)
+    let h = std.crypto.Sha256.new()
+    let written: u64 = 0u64
+    let problem = ""
+    while written < size {
+        io_buf.clear()
+        let rem = size - written
+        let n = try { std.sys.Fs.read_some_max(fd, mut io_buf, if rem < 262144u64 { rem } else { 262144u64 })? } catch {
+            _ => {
+                problem = "could not be read completely"
+                0u64
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        let chunk = io_buf.view_of()[0..n]
+        h.update(chunk)
+        w.write_raw(chunk)?
+        written = written + n
+    }
+    if written < size {
+        if problem.is_empty() { problem = "was shortened while it was being read" }
+        // The header already promised `size` bytes.
+        let zeros: [u8; 512] = [0u8; 512]
+        let missing = size - written
+        while missing > 0u64 {
+            let zn = if missing > 512u64 { 512u64 } else { missing }
+            h.update(zeros[0..zn])
+            w.write_raw(zeros[0..zn])?
+            missing = missing - zn
+        }
+    }
+    w.packed = false
+    w.write_zeros((512u64 - (size % 512u64)) % 512u64)?
+
+    let after = try { std.sys.Fs.stat_fd(fd)? } catch { _ => st }
+    FileStreamResult {
+        added: true,
+        vanished: false,
+        problem: problem,
+        changed: after.len != st.len || after.modified.ns != st.modified.ns,
+        sha256: ddd.posix.hex_encode_32(h.finish()),
+        bytes_written: size,
+    }
+}
+
+/// Add a file whose contents are already in memory.
+pub fn GzipTarWriter.add_loaded_file(
+    mut w: GzipTarWriter,
+    arc_path: str,
+    data: [u8],
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    w.write_header(arc_path, mode, uid, gid, data.len(), mtime, 48u8, "")?
+    w.packed = is_packed_name(arc_path)
+    w.write_raw(data)?
+    w.packed = false
+    w.write_zeros((512u64 - (data.len() % 512u64)) % 512u64)?
+}
+
+/// One line of checksums.sha256. Names holding a backslash or a line break are escaped the way `sha256sum` does it.
+pub fn format_checksum_line(sha256: str, path: str) -> str {
+    if !path.contains("\\") && !path.contains("\n") && !path.contains("\r") {
+        return "${sha256}  ${path}\n"
+    }
+    let esc = std.text.replace(std.text.replace(std.text.replace(path, "\\", "\\\\"), "\n", "\\n"), "\r", "\\r")
+    "\\${sha256}  ${esc}\n"
+}
+
+fn unescape_checksum_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let sb: [u8] = raw
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if sb[i] == 92u8 && i + 1u64 < sb.len() {
+            let c = sb[i + 1u64]
+            out.push_byte(if c == 110u8 { 10u8 } else if c == 114u8 { 13u8 } else if c == 116u8 { 9u8 } else { c })
+            i = i + 2u64
+        } else {
+            out.push_byte(sb[i])
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub struct FinishStats {
+    archive_sha256: str,
+    compressed_bytes: u64,
+    uncompressed_stream_bytes: u64,
+    deflate_ms: u64,
+    write_ms: u64,
+}
+
+pub fn GzipTarWriter.finish(move w: GzipTarWriter) -> FinishStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let bad: Option<std.sys.IoKind> = .None
+    try {
+        w.write_zeros(1024u64)?
+        w.drain()?
+        if w.is_sealed {
+            if !w.sealer.finish(mut w.sealed) { fail std.sys.io_of(5i32, "encrypting") }
+            put(w.fd, mut w.archive_sha, mut w.compressed_bytes, w.sealed.view_of())?
+        }
+        // The archive must be on disk before it is renamed into place and older ones are pruned.
+        std.sys.Fs.sync(w.fd, std.os.SyncMode.Stable)?
+    } catch {
+        e => { bad = .Some(e.kind) }
+    }
+    try { std.sys.Fs.close(move w.fd)? } catch { e => { if bad is .None { bad = .Some(e.kind) } } }
+    if bad is .Some(kind) { fail std.sys.IoError { kind: kind, path: "" } }
+    FinishStats {
+        archive_sha256: ddd.posix.hex_encode_32(w.archive_sha.finish()),
+        compressed_bytes: w.compressed_bytes,
+        uncompressed_stream_bytes: w.uncompressed_stream_bytes,
+        deflate_ms: w.deflate_ns / 1000000u64,
+        write_ms: w.write_ns / 1000000u64,
+    }
+}
+
+// ============================================================================
+// Streaming Gzip / Plain Tar Reader (Verify + Inspect + Extract)
+// ============================================================================
+
+@derive(std.Json)
+pub struct TarEntryInfo {
+    path: str,
+    kind: str, // "file" | "dir" | "symlink"
+    size: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    sha256: str = "",
+    link_target: str = "",
+}
+
+@derive(std.Json)
+pub struct ExtractTarget {
+    arc_prefix: str,  // e.g. "data/volumes/var_lib_postgresql_data"
+    dest_dir: str,    // e.g. "/restore/vol_0"; for a single-file mount, the file's own path
+    replace_existing: bool = false, // set old contents aside first; put them back if extraction fails
+    skip: str = "",   // path below arc_prefix to leave out, "." for everything but the folder itself
+    skip_inner: Vec<str> = [], // more paths below arc_prefix to leave out
+    keep_existing: bool = false, // for a single file: leave one that is already there alone
+    on_host: bool = false, // in a folder that users of the host may reach
+    single_file: bool = false, // `dest_dir` is a file: set the old one aside first
+    mark_empty: bool = false,  // when there was nothing before, remember that, so that an undo leaves nothing
+    left_out: Vec<str> = [],   // patterns the backup was made with: what fits them is not in it, and stays as it is
+    container_path: str = "",  // what these patterns are for
+    untouched: str = "",       // as in `MountSpec`
+    stays: Vec<str> = [],      // paths below `dest_dir` that the restore uses as they are, whatever the backup has
+    inside: Vec<Inside> = [],  // folders below `dest_dir` that are mounts too, and what was left out of these
+    make: str = "",            // a folder below `dest_dir` that has to be there, also when the backup does not have it
+}
+
+/// A folder below another one that has a place of its own in a container, with patterns of its own.
+@derive(std.Json)
+pub struct Inside {
+    at: str,             // below the `dest_dir` of the target; for a whole restore, the path on the host
+    container_path: str,
+    left_out: Vec<str>,
+    untouched: str = "", // as in `MountSpec`
+}
+
+/// A program with the set-user-ID right runs as its owner. From an archive into a folder of the host, that could make
+/// any user there root. Folders keep theirs, which only says whose new files are.
+pub fn mode_on_host(mode: u32) -> u32 { mode & 1023u32 }
+
+@derive(std.Json)
+pub struct TarScanResult {
+    ok: bool,
+    error: str = "",
+    is_gzip: bool = false,
+    taken: bool = false,        // every wanted file came out, and nothing was wrong up to there
+    locked: bool = false,       // encrypted, and DDD has no key for it
+    archive_sha256: str = "",
+    entries_count: u64 = 0u64,
+    files_verified: u64 = 0u64,
+    checksums_expected: u64 = 0u64,
+    checksum_mismatches: Vec<str>,
+    missing_checksums: Vec<str>,
+    extracted_files: u64 = 0u64,
+    extracted_bytes: u64 = 0u64,
+    golden_record_json: str = "",
+    manifest_json: str = "",
+    stack_manifest_json: str = "",
+    compose_yml: str = "",
+    env_file: str = "",
+    entries: Vec<TarEntryInfo>,
+    dir_mounts: Vec<str> = [],  // "data/volumes/<x>" and "data/binds/<x>" roots that are directories
+    file_mounts: Vec<str> = [], // the same for mounts of a single file
+    db_dumps: Vec<str> = [],
+    has_image: bool = false,    // the image itself is in the archive
+    base_archive: str = "",     // the full backup this one takes its unchanged files from
+    base_member: str = "",      // the archive inside it, when it is a stack bundle
+    base_sha256: str = "",
+    base_image: str = "",       // whose archive in there has the image
+    base_files: u64 = 0u64,
+    base_bytes: u64 = 0u64,
+    database_by_dump: bool = false, // the database's own files were left out
+    warnings: Vec<str> = [],    // extracted, but not exactly as archived
+}
+
+pub fn scan_failure(error: str) -> TarScanResult {
+    TarScanResult { ok: false, error: error.clone(), checksum_mismatches: [], missing_checksums: [], entries: [] }
+}
+
+fn parse_octal_field(raw: [u8]) -> u64 {
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c = raw[i]
+        if c == 0u8 {
+            break
+        }
+        if c == 32u8 {
+            i = i + 1u64
+            continue
+        }
+        if c >= 48u8 && c <= 55u8 {
+            val = (val << 3u64) | (c - 48u8).to_u64()
+        }
+        i = i + 1u64
+    }
+    val
+}
+
+fn extract_cstr_field(raw: [u8]) -> str {
+    let end: u64 = 0u64
+    while end < raw.len() && raw[end] != 0u8 {
+        end = end + 1u64
+    }
+    try { std.text.from_utf8_slice(raw[0..end])? } catch { _ => "" }
+}
+
+fn is_all_zero_512(blk: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < blk.len() {
+        if blk[i] != 0u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+struct PaxOverrides {
+    path: str,
+    linkpath: str,
+    has_size: bool,
+    size: u64,
+    has_uid: bool,
+    uid: u32,
+    has_gid: bool,
+    gid: u32,
+}
+
+fn empty_pax() -> PaxOverrides {
+    PaxOverrides {
+        path: "",
+        linkpath: "",
+        has_size: false,
+        size: 0u64,
+        has_uid: false,
+        uid: 0u32,
+        has_gid: false,
+        gid: 0u32,
+    }
+}
+
+fn parse_pax_records(data: [u8], mut pax: PaxOverrides) {
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        // Format: "<len> <key>=<val>\n"
+        let sp = pos
+        while sp < data.len() && data[sp] != 32u8 {
+            sp = sp + 1u64
+        }
+        if sp >= data.len() {
+            break
+        }
+        let len_s = try { std.text.from_utf8_slice(data[pos..sp])? } catch { _ => "" }
+        let rec_len = try { std.num.parse_u64(len_s)? } catch { _ => 0u64 }
+        if rec_len <= sp - pos || rec_len > data.len() - pos {
+            break
+        }
+        let rec_end = pos + rec_len
+        // Strip trailing newline
+        let content_end = if rec_end > sp + 1u64 && data[rec_end - 1u64] == 10u8 {
+            rec_end - 1u64
+        } else {
+            rec_end
+        }
+        let eq = sp + 1u64
+        while eq < content_end && data[eq] != 61u8 {
+            eq = eq + 1u64
+        }
+        if eq < content_end {
+            let key = try { std.text.from_utf8_slice(data[(sp + 1u64)..eq])? } catch { _ => "" }
+            let val = try { std.text.from_utf8_slice(data[(eq + 1u64)..content_end])? } catch { _ => "" }
+            if key == "path" {
+                pax.path = val
+            } else if key == "linkpath" {
+                pax.linkpath = val
+            } else if key == "size" {
+                let parsed = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                pax.has_size = true
+                pax.size = parsed
+            } else if key == "uid" {
+                let parsed = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                pax.has_uid = true
+                pax.uid = if parsed > 4294967295u64 { 0u32 } else { parsed.to_u32() }
+            } else if key == "gid" {
+                let parsed = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                pax.has_gid = true
+                pax.gid = if parsed > 4294967295u64 { 0u32 } else { parsed.to_u32() }
+            }
+        }
+        pos = rec_end
+    }
+}
+
+fn clean_arc_path(raw: str) -> str {
+    let s = raw.clone()
+    while s.starts_with("./") {
+        let v: view str = s[2..s.len()]
+        s = v.to_owned()
+    }
+    while s.starts_with("/") {
+        let v: view str = s[1..s.len()]
+        s = v.to_owned()
+    }
+    while s.ends_with("/") && s.len() > 1u64 {
+        let v: view str = s[0..(s.len() - 1u64)]
+        s = v.to_owned()
+    }
+    s
+}
+
+/// The target directory an entry belongs to, and its path below that directory.
+fn match_extract_target(arc_path: str, targets: Vec<ExtractTarget>, is_dir: bool) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t = targets[i]
+        let pfx = clean_arc_path(t.arc_prefix)
+        if pfx.is_empty() {
+            if ddd.posix.is_safe_tar_entry_path(arc_path) {
+                return .Some((t.dest_dir.clone(), arc_path.clone()))
+            }
+        } else if arc_path == pfx {
+            return .Some((t.dest_dir.clone(), ""))
+        } else {
+            let pfx_slash = "${pfx}/"
+            if arc_path.starts_with(pfx_slash) {
+                let rel_v: view str = arc_path[pfx_slash.len()..arc_path.len()]
+                let rel = rel_v.to_owned()
+                // A folder that is made anyway gets the owner and the mode it had, or its user could not write there.
+                if is_dir && !t.make.is_empty() && rel == t.make && ddd.posix.is_safe_tar_entry_path(rel) { return .Some((t.dest_dir.clone(), rel)) }
+                if t.skip == "." || (!t.skip.is_empty() && (rel == t.skip || rel.starts_with("${t.skip}/"))) { return .None }
+                for s in t.skip_inner { if ddd.posix.is_within(rel, s) { return .None } }
+                if ddd.posix.is_safe_tar_entry_path(rel) {
+                    // A backup of a volume in the middle of a restore has these names. They come back under others: the
+                    // next restore would take them for its own, and delete what is beside them.
+                    if ddd.worker.is_aside(rel) { rel = "from-backup${rel}" }
+                    return .Some((t.dest_dir.clone(), rel))
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// A file that checksums.sha256 lists. When the archive builds on another one, that one has it.
+pub struct ListedFile {
+    path: str,
+    sha256: str,
+}
+
+/// One entry of a listing that [list_archive] writes.
+pub struct ListedEntry {
+    kind: str, // "file" | "dir" | "symlink" | "base": a file that is in the full backup this archive builds on
+    path: str,
+    size: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+    detail: str, // the SHA-256 of a file, the target of a link
+}
+
+fn escape_field(s: str) -> str {
+    if !s.contains("\\") && !s.contains("\n") && !s.contains("\r") && !s.contains("\t") { return s.clone() }
+    std.text.replace(std.text.replace(std.text.replace(std.text.replace(s, "\\", "\\\\"), "\n", "\\n"), "\r", "\\r"), "\t", "\\t")
+}
+
+/// Without the line break. The path comes last, so a folder can be found without taking every line apart.
+pub fn format_entry(e: ListedEntry) -> str {
+    "${e.kind}\t${e.size}\t${e.mode}\t${e.uid}\t${e.gid}\t${e.mtime}\t${escape_field(e.detail)}\t${escape_field(e.path)}"
+}
+
+pub fn parse_entry(line: str) -> Option<ListedEntry> {
+    let f = Vec.new<str>()
+    for part in line.split("\t") { f.push(part.clone()) }
+    if f.len() != 8u64 { return .None }
+    let n = Vec.new<u64>()
+    for i in 1u64..6u64 { n.push(try { std.num.parse_u64(f[i])? } catch { _ => return .None }) }
+    .Some(ListedEntry { kind: f[0u64].clone(), size: n[0u64], mode: n[1u64].to_u32(), uid: n[2u64].to_u32(), gid: n[3u64].to_u32(), mtime: n[4u64], detail: unescape_checksum_path(f[6u64]), path: unescape_checksum_path(f[7u64]) })
+}
+
+struct PendingLink {
+    root: str,
+    rel: str,
+    target: str,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+}
+
+// Streaming tar stream state machine fed chunks from either gzip decoder or raw tar file.
+struct TarStreamMachine {
+    state: u8,         // 0=header, 1=file_body, 2=skip_pad, 3=done
+    hdr_buf: std.bytes.Bytes,
+    pax: PaxOverrides,
+    // Current entry state
+    cur_path: str,
+    cur_typeflag: u8,
+    cur_mode: u32,
+    cur_on_host: bool,
+    told_setid: bool,
+    cur_uid: u32,
+    cur_gid: u32,
+    cur_mtime: u64,
+    cur_size: u64,
+    cur_rem: u64,
+    cur_pad: u64,
+    cur_sha: std.crypto.Sha256,
+    capture_mem: bool,
+    mem_buf: std.bytes.Bytes,
+    out_raw_fd: i32,
+    out_path: str,
+    // Accumulated scan data
+    entries: Vec<TarEntryInfo>,
+    entries_seen: u64,
+    file_hashes: std.SecureMap<str, str>,
+    link_paths: std.SecureMap<str, bool>,
+    clear_parent: str, // last folder found to be below no file and no link
+    // checksums.sha256 is checked line by line as it streams past: it can be larger than anything held in memory.
+    in_checksums: bool,
+    line_buf: std.bytes.Bytes,
+    checksums_expected: u64,
+    files_verified: u64,
+    name_bytes: u64,
+    mismatch_count: u64,
+    mismatches: Vec<str>,
+    unresolved: Vec<ListedFile>, // listed before the file itself was seen
+    dir_mounts: Vec<str>,
+    file_mounts: Vec<str>,
+    db_dumps: Vec<str>,
+    has_image: bool,
+    warnings: Vec<str>,
+    golden_record_json: str,
+    manifest_json: str,
+    stack_manifest_json: str,
+    compose_yml: str,
+    env_file: str,
+    extracted_files: u64,
+    extracted_bytes: u64,
+    collect_entries: bool,
+    apply_perms: bool,
+    no_links: bool,
+    check_room: bool,  // for files that are unpacked into the backup folder first
+    only_wanted: bool, // read for a backup that builds on this one: nothing but the wanted files is unpacked
+    wanted: std.SecureMap<str, str>,
+    wanted_found: u64,
+    targets: Vec<ExtractTarget>,
+    // Deferred directory ownership/modes (applied bottom-up after extraction)
+    dir_roots: Vec<str>,
+    dir_rels: Vec<str>,
+    dir_uids: Vec<u32>,
+    dir_gids: Vec<u32>,
+    dir_modes: Vec<u32>,
+    dir_mtimes: Vec<u64>,
+    // Links are created last, so no archived file can ever be written through one.
+    links: Vec<PendingLink>,
+    list_fd: i32, // every entry is written there as a line, -1 for no list
+    list_buf: std.bytes.Bytes,
+    stop_at: str,     // nothing after this file is read
+    stop_early: bool, // nothing after the last wanted file is read
+    stopped: bool,
+    safe_dir: str, // last directory reached without a link on its way down from the target
+    safe_fd: i32,  // the same, open: files are created through it, so it cannot be swapped for a link meanwhile
+    error: str,
+}
+
+fn TarStreamMachine.new(move targets: Vec<ExtractTarget>, collect_entries: bool, apply_perms: bool, key: std.crypto.SipKey) -> TarStreamMachine {
+    TarStreamMachine {
+        state: 0u8,
+        hdr_buf: std.bytes.Bytes.with_capacity(512u64),
+        pax: empty_pax(),
+        cur_path: "",
+        cur_typeflag: 0u8,
+        cur_mode: 420u32,
+        cur_on_host: false,
+        told_setid: false,
+        cur_uid: 0u32,
+        cur_gid: 0u32,
+        cur_mtime: 0u64,
+        cur_size: 0u64,
+        cur_rem: 0u64,
+        cur_pad: 0u64,
+        cur_sha: std.crypto.Sha256.new(),
+        capture_mem: false,
+        mem_buf: std.bytes.Bytes.new(),
+        out_raw_fd: -1i32,
+        out_path: "",
+        entries: Vec.new<TarEntryInfo>(),
+        entries_seen: 0u64,
+        file_hashes: std.SecureMap.with_key<str, str>(key),
+        link_paths: std.SecureMap.with_key<str, bool>(key),
+        clear_parent: "",
+        in_checksums: false,
+        line_buf: std.bytes.Bytes.new(),
+        checksums_expected: 0u64,
+        files_verified: 0u64,
+        name_bytes: 0u64,
+        mismatch_count: 0u64,
+        mismatches: Vec.new<str>(),
+        unresolved: Vec.new<ListedFile>(),
+        dir_mounts: Vec.new<str>(),
+        file_mounts: Vec.new<str>(),
+        db_dumps: Vec.new<str>(),
+        has_image: false,
+        warnings: Vec.new<str>(),
+        golden_record_json: "",
+        manifest_json: "",
+        stack_manifest_json: "",
+        compose_yml: "",
+        env_file: "",
+        extracted_files: 0u64,
+        extracted_bytes: 0u64,
+        collect_entries: collect_entries,
+        apply_perms: apply_perms,
+        no_links: false,
+        check_room: false,
+        only_wanted: false,
+        wanted: std.SecureMap.with_key<str, str>(key),
+        wanted_found: 0u64,
+        targets: move targets,
+        dir_roots: Vec.new<str>(),
+        dir_rels: Vec.new<str>(),
+        dir_uids: Vec.new<u32>(),
+        dir_gids: Vec.new<u32>(),
+        dir_modes: Vec.new<u32>(),
+        dir_mtimes: Vec.new<u64>(),
+        links: Vec.new<PendingLink>(),
+        list_fd: -1i32,
+        list_buf: std.bytes.Bytes.new(),
+        stop_at: "",
+        stop_early: false,
+        stopped: false,
+        safe_dir: "",
+        safe_fd: -1i32,
+        error: "",
+    }
+}
+
+fn close_out_fd(mut m: TarStreamMachine) needs { std.sys.Fs } {
+    if m.out_raw_fd >= 0i32 {
+        let fd = std.os.from_raw(m.out_raw_fd)
+        m.out_raw_fd = -1i32
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+fn flush_list(mut m: TarStreamMachine) needs { std.sys.Fs } {
+    if m.list_fd < 0i32 { return }
+    let fd = std.os.from_raw(m.list_fd)
+    let wrote = try { std.sys.Fs.write_all(fd, m.list_buf.view_of())?; true } catch { _ => false }
+    let _ = std.os.into_raw(move fd)
+    m.list_buf.clear()
+    if !wrote { set_error(mut m, "The list of files could not be written. Is the disk full?") }
+}
+
+fn list_entry(mut m: TarStreamMachine, kind: str, detail: str) needs { std.sys.Fs } {
+    if m.list_fd < 0i32 { return }
+    m.list_buf.push_str(format_entry(ListedEntry { kind: kind.clone(), path: m.cur_path.clone(), size: if kind == "file" { m.cur_size } else { 0u64 }, mode: m.cur_mode, uid: m.cur_uid, gid: m.cur_gid, mtime: m.cur_mtime, detail: detail.clone() }))
+    m.list_buf.push_str("\n")
+    if m.list_buf.len() > 262144u64 { flush_list(mut m) }
+}
+
+fn set_error(mut m: TarStreamMachine, msg: str) {
+    if m.error.is_empty() { m.error = msg.clone() }
+}
+
+fn add_warning(mut m: TarStreamMachine, msg: str) {
+    if m.warnings.len() < 50u64 { m.warnings.push(msg.clone()) }
+}
+
+/// Create the directory `rel` below `root` and open it as `safe_fd`, refusing to pass through a symlink. A link or file left there by an
+/// earlier installation is replaced, because the archive says this is a directory.
+fn ensure_real_dir(mut m: TarStreamMachine, root: str, rel: str, replace: bool) -> bool needs { std.sys.Fs } {
+    let full = if rel.is_empty() { root.clone() } else { "${root}/${rel}" }
+    if m.safe_dir == full && m.safe_fd >= 0i32 { return true }
+    let made = try { std.sys.Fs.make_dir_all(root)?; true } catch { _ => false }
+    if !made { return false }
+    ddd.posix.close_dir(m.safe_fd)
+    m.safe_fd = -1i32
+    m.safe_dir = ""
+    let at = ddd.posix.open_dir("${root}/.")
+    for seg in rel.split("/") {
+        if at < 0i32 { return false }
+        if seg.is_empty() || seg == "." { continue }
+        let here = at
+        defer ddd.posix.close_dir(here)
+        let cur = "${ddd.posix.via(here)}/${seg}"
+        at = -1i32
+        let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.lstat(cur)?.kind) } catch { _ => .None }
+        if kind is .Some(k) {
+            if k is std.sys.FileKind.Dir {
+                at = ddd.posix.open_dir(cur)
+                continue
+            }
+            if !replace { return false }
+            let removed = try { std.sys.Fs.remove(cur)?; true } catch { _ => false }
+            if !removed { return false }
+        }
+        let ok = try { std.sys.Fs.make_dir_all(cur)?; true } catch { _ => false }
+        if !ok { return false }
+        at = ddd.posix.open_dir(cur)
+    }
+    if at < 0i32 { return false }
+    m.safe_fd = at
+    m.safe_dir = full
+    true
+}
+
+fn split_rel(rel: str) -> (str, str) {
+    let parent = ddd.posix.parent_dir(rel)
+    if parent.is_empty() { return ("", rel.clone()) }
+    let name: view str = rel[(parent.len() + 1u64)..rel.len()]
+    (parent.clone(), name.to_owned())
+}
+
+/// Account for a name that is kept in memory. Returns false when the archive has used up its share.
+fn count_name(mut m: TarStreamMachine, len: u64) -> bool {
+    m.name_bytes = m.name_bytes + len
+    if len <= MAX_NAME_BYTES && m.name_bytes <= MAX_ALL_NAMES_BYTES { return true }
+    set_error(mut m, "Archive is damaged: its file names are too long")
+    false
+}
+
+/// Compare one file with its line. A verified file keeps its name with an empty hash: what still has a hash at the end
+/// had no line, and a second file with the same name is noticed.
+fn settle_checksum(mut m: TarStreamMachine, path: str, hash: str) -> bool {
+    let actual = try { m.file_hashes.get(path)? } catch { _ => return false }
+    if actual == hash {
+        m.files_verified = m.files_verified + 1u64
+        m.file_hashes.insert(path.clone(), "")
+    } else {
+        m.mismatch_count = m.mismatch_count + 1u64
+        if m.mismatches.len() < MAX_LISTED_PROBLEMS { m.mismatches.push("${path}: expected ${hash}, got ${actual}") }
+    }
+    true
+}
+
+/// The hash and the path of a line made by [format_checksum_line], without its line break.
+pub fn parse_checksum_line(line: str) -> Option<ListedFile> {
+    let escaped = line.starts_with("\\")
+    let start: u64 = if escaped { 1u64 } else { 0u64 }
+    // The line can hold anything, and cutting a character in half would end the whole process.
+    if line.len() < start + 67u64 || !is_hash_prefix(line, start) { return .None }
+    let hash_v: view str = line[start..(start + 64u64)]
+    let path_v: view str = line[(start + 66u64)..line.len()]
+    let raw_path = path_v.to_owned()
+    .Some(ListedFile { path: clean_arc_path(if escaped { unescape_checksum_path(raw_path) } else { raw_path }), sha256: hash_v.to_owned() })
+}
+
+fn check_checksum_line(mut m: TarStreamMachine) {
+    let line = try { m.line_buf.to_str()? } catch { _ => "" }
+    m.line_buf.clear()
+    if line.trim().is_empty() { return }
+    let f = match parse_checksum_line(line) {
+        .Some(p) => move p,
+        .None => {
+            set_error(mut m, "checksums.sha256 is damaged")
+            return
+        }
+    }
+    m.checksums_expected = m.checksums_expected + 1u64
+    if !settle_checksum(mut m, f.path, f.sha256) && count_name(mut m, f.path.len() + 64u64) {
+        m.unresolved.push(move f)
+    }
+}
+
+/// 64 hex digits and two spaces.
+fn is_hash_prefix(line: str, start: u64) -> bool {
+    let sb: [u8] = line
+    for i in start..(start + 64u64) {
+        if !((sb[i] >= 48u8 && sb[i] <= 57u8) || (sb[i] >= 97u8 && sb[i] <= 102u8)) { return false }
+    }
+    sb[start + 64u64] == 32u8 && sb[start + 65u64] == 32u8
+}
+
+fn feed_checksums(mut m: TarStreamMachine, data: [u8]) {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] == 10u8 {
+            m.line_buf.push_bytes(data[start..i])
+            check_checksum_line(mut m)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < data.len() {
+        m.line_buf.push_bytes(data[start..data.len()])
+        if m.line_buf.len() > MAX_CHECKSUM_LINE_BYTES {
+            set_error(mut m, "checksums.sha256 is damaged")
+            m.line_buf.clear()
+        }
+    }
+}
+
+fn finish_current_entry(mut m: TarStreamMachine) needs { std.sys.Fs, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    close_out_fd(mut m)
+
+    if m.cur_typeflag == 120u8 { // 'x' PAX header
+        parse_pax_records(m.mem_buf.view_of(), mut m.pax)
+        m.mem_buf.clear()
+        return
+    }
+
+    if m.cur_typeflag == 48u8 || m.cur_typeflag == 0u8 {
+        let digest = ddd.posix.hex_encode_32(m.cur_sha.finish())
+        if count_name(mut m, m.cur_path.len()) { m.file_hashes.insert(m.cur_path.clone(), digest.clone()) }
+        if m.only_wanted {
+            let want = try { m.wanted.get(m.cur_path)?.clone() } catch { _ => "" }
+            if want == digest {
+                m.wanted_found = m.wanted_found + 1u64
+                if m.stop_early && m.wanted_found == m.wanted.len() { m.stopped = true }
+            } else if !want.is_empty() {
+                set_error(mut m, "${m.cur_path} is not the version that the later backup builds on")
+            }
+        }
+        if m.in_checksums {
+            if !m.line_buf.is_empty() { check_checksum_line(mut m) }
+            m.in_checksums = false
+        }
+        list_entry(mut m, "file", digest)
+        if m.collect_entries && m.entries.len() < 4000u64 {
+            m.entries.push(TarEntryInfo {
+                path: m.cur_path.clone(),
+                kind: "file",
+                size: m.cur_size,
+                mode: m.cur_mode,
+                uid: m.cur_uid,
+                gid: m.cur_gid,
+                sha256: digest,
+            })
+        }
+        if !m.stop_at.is_empty() && m.cur_path == m.stop_at { m.stopped = true }
+        if m.capture_mem {
+            let txt = try { m.mem_buf.to_str()? } catch { _ => "" }
+            if m.cur_path == "golden_record.json" {
+                m.golden_record_json = txt
+            } else if m.cur_path == "backup_manifest.json" {
+                m.manifest_json = txt
+            } else if m.cur_path == "stack_manifest.json" {
+                m.stack_manifest_json = txt
+            } else if m.cur_path == "docker-compose.yml" || m.cur_path == "original_docker-compose.yml" {
+                if m.compose_yml.is_empty() { m.compose_yml = txt }
+            } else if m.cur_path == ".env" || m.cur_path == "original_.env" {
+                if m.env_file.is_empty() { m.env_file = txt }
+            }
+            m.mem_buf.clear()
+        }
+        if !m.out_path.is_empty() {
+            m.extracted_files = m.extracted_files + 1u64
+            let mode = if m.cur_on_host { mode_on_host(m.cur_mode) } else { m.cur_mode }
+            if mode != m.cur_mode && !m.told_setid {
+                m.told_setid = true
+                add_warning(mut m, "Programs in host folders came back without the right to run as their owner (setuid), such as ${m.cur_path}")
+            }
+            if m.apply_perms && !ddd.posix.apply_metadata(m.out_path, m.cur_uid, m.cur_gid, mode, m.cur_mtime, false) {
+                add_warning(mut m, "Owner or permissions could not be set on ${m.cur_path}")
+            }
+            m.out_path = ""
+        }
+    }
+}
+
+/// Start the output file for the current entry. `rel` is empty for a single-file mount: `root` is then the file itself.
+fn open_output(mut m: TarStreamMachine, root: str, rel: str) needs { std.sys.Fs } {
+    let ready = if rel.is_empty() {
+        try { std.sys.Fs.make_dir_all(ddd.posix.parent_dir(root))?; true } catch { _ => false }
+    } else {
+        let (dir, _) = split_rel(rel)
+        ensure_real_dir(mut m, root, dir, true)
+    }
+    if !ready {
+        set_error(mut m, "Cannot create the folder for ${m.cur_path}")
+        return
+    }
+    let dest = if rel.is_empty() { root.clone() } else { "${ddd.posix.via(m.safe_fd)}/${split_rel(rel).1}" }
+    let _ = try { std.sys.Fs.remove(dest)? } catch { _ => () }
+    // CreateNew never follows a link that is still in the way.
+    let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(dest, std.sys.OpenHow.CreateNew)?) } catch { _ => .None }
+    match opened {
+        .Some(fd) => {
+            m.out_raw_fd = std.os.into_raw(move fd)
+            m.out_path = dest
+        }
+        .None => set_error(mut m, "Failed to open destination file: ${m.cur_path}"),
+    }
+}
+
+fn header_checksum_ok(hdr: [u8]) -> bool {
+    let sum: u64 = 256u64 // the checksum field itself counts as eight spaces
+    let i: u64 = 0u64
+    while i < 512u64 {
+        if i < 148u64 || i >= 156u64 { sum = sum + hdr[i].to_u64() }
+        i = i + 1u64
+    }
+    sum == parse_octal_field(hdr[148..156])
+}
+
+/// Is this path the root of a mount, i.e. "data/volumes/<x>" or "data/binds/<x>"?
+fn is_mount_root(path: str) -> bool {
+    (path.starts_with("data/volumes/") || path.starts_with("data/binds/")) && path.split("/").len() == 3u64
+}
+
+/// Would this entry take the place of one that came before? The first could pass the check and the second end up on disk.
+/// Only a folder may be there twice.
+fn is_in_the_way(mut m: TarStreamMachine, path: str, is_dir: bool, is_link: bool) -> bool {
+    if m.file_hashes.contains(path) || m.link_paths.contains(path) { return true }
+    // Nothing is below a file, nor below a link. Entries of one folder follow each other.
+    let parent = ddd.posix.parent_dir(path)
+    if parent != m.clear_parent {
+        let up = parent.clone()
+        while !up.is_empty() {
+            if m.file_hashes.contains(up) || m.link_paths.contains(up) { return true }
+            up = ddd.posix.parent_dir(up)
+        }
+        m.clear_parent = parent
+    }
+    // A file or link where a folder is does not replace it: that is refused when it is created.
+    if is_link {
+        if count_name(mut m, path.len()) { m.link_paths.insert(path.clone(), true) }
+    }
+    if !is_dir && ddd.posix.is_within(m.clear_parent, path) { m.clear_parent = "" }
+    false
+}
+
+fn process_header(mut m: TarStreamMachine) needs { std.sys.Fs, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let hdr = m.hdr_buf.view_of()
+    if is_all_zero_512(hdr) {
+        m.state = 3u8
+        return
+    }
+    m.entries_seen = m.entries_seen + 1u64
+    if !header_checksum_ok(hdr) || m.entries_seen > MAX_ARCHIVE_ENTRIES {
+        set_error(mut m, if m.entries_seen > MAX_ARCHIVE_ENTRIES { "Archive has too many entries" } else { "Archive is damaged: bad tar header after ${m.cur_path}" })
+        m.state = 3u8
+        return
+    }
+    let raw_name = extract_cstr_field(hdr[0..100])
+    let prefix = extract_cstr_field(hdr[345..500])
+    let full_name = if !prefix.is_empty() { "${prefix}/${raw_name}" } else { raw_name }
+    let mode = parse_octal_field(hdr[100..108]).to_u32()
+    let uid = parse_octal_field(hdr[108..116]).to_u32()
+    let gid = parse_octal_field(hdr[116..124]).to_u32()
+    let size = parse_octal_field(hdr[124..136])
+    let mtime = parse_octal_field(hdr[136..148])
+    let typeflag = hdr[156u64]
+    let linkname = extract_cstr_field(hdr[157..257])
+
+    // Apply any pending PAX overrides (except when this entry itself is a PAX header)
+    if typeflag != 120u8 {
+        if !m.pax.path.is_empty() { full_name = m.pax.path.clone() }
+        if !m.pax.linkpath.is_empty() { linkname = m.pax.linkpath.clone() }
+        if m.pax.has_size { size = m.pax.size }
+        if m.pax.has_uid { uid = m.pax.uid }
+        if m.pax.has_gid { gid = m.pax.gid }
+        m.pax = empty_pax()
+    }
+
+    m.cur_size = size
+    m.cur_rem = size
+    m.cur_pad = (512u64 - (size % 512u64)) % 512u64
+    m.cur_mtime = mtime
+    m.cur_sha = std.crypto.Sha256.new()
+    m.capture_mem = false
+    m.in_checksums = false
+    m.mem_buf.clear()
+    m.out_path = ""
+    close_out_fd(mut m)
+
+    // Strict Zip-Slip protection on every non-PAX archive entry
+    if typeflag != 120u8 && !ddd.posix.is_safe_tar_entry_path(full_name) {
+        set_error(mut m, "Security error: unsafe tar entry path '${ddd.posix.clip(full_name, 200u64)}' rejected (Zip-Slip protection)")
+        m.cur_path = ""
+        m.cur_typeflag = 255u8
+        m.state = if size == 0u64 { 0u8 } else { 1u8 }
+        return
+    }
+
+    let cleaned = clean_arc_path(full_name)
+    // DDD never writes such names. They would make two entries look different that are one file.
+    if typeflag != 120u8 && (cleaned.contains("//") || cleaned.contains("/./") || cleaned.ends_with("/.")) {
+        set_error(mut m, "Security error: unclear path '${ddd.posix.clip(cleaned, 200u64)}' in the archive")
+        m.state = 3u8
+        return
+    }
+    if typeflag != 120u8 && (full_name.len() > MAX_NAME_BYTES || linkname.len() > MAX_NAME_BYTES) {
+        set_error(mut m, "Archive is damaged: its file names are too long")
+        m.state = 3u8
+        return
+    }
+    if typeflag != 120u8 && is_in_the_way(mut m, cleaned, typeflag == 53u8, typeflag == 50u8) {
+        set_error(mut m, "Security error: '${cleaned}' is in the archive twice")
+        m.state = 3u8
+        return
+    }
+    m.cur_path = cleaned.clone()
+    m.cur_typeflag = typeflag
+    m.cur_mode = mode & 4095u32
+    m.cur_uid = uid
+    m.cur_gid = gid
+
+    if typeflag == 120u8 { // PAX header
+        if size > MAX_PAX_BYTES {
+            set_error(mut m, "Archive is damaged: oversized PAX header")
+            m.state = 3u8
+            return
+        }
+        m.capture_mem = true
+    } else if typeflag == 53u8 { // Directory
+        if is_mount_root(cleaned) {
+            // The list stays in memory, and a small archive could name one millions of times.
+            if m.dir_mounts.len() >= MAX_MOUNTS || m.dir_mounts.contains(cleaned) {
+                set_error(mut m, if m.dir_mounts.len() >= MAX_MOUNTS { "Archive has too many mounts" } else { "Security error: '${cleaned}' is in the archive twice" })
+                m.state = 3u8
+                return
+            }
+            m.dir_mounts.push(cleaned.clone())
+        }
+        list_entry(mut m, "dir", "")
+        if m.collect_entries && m.entries.len() < 4000u64 {
+            m.entries.push(TarEntryInfo {
+                path: cleaned.clone(),
+                kind: "dir",
+                size: 0u64,
+                mode: m.cur_mode,
+                uid: uid,
+                gid: gid,
+            })
+        }
+        if m.only_wanted {
+            // The later backup has every folder and link as it was then.
+        } else if match_extract_target(cleaned, m.targets, true) is .Some((root, rel)) {
+            if !count_name(mut m, root.len() + rel.len()) {
+                m.state = 3u8
+                return
+            }
+            if ensure_real_dir(mut m, root, rel, true) {
+                m.dir_roots.push(root)
+                m.dir_rels.push(rel)
+                m.dir_uids.push(uid)
+                m.dir_gids.push(gid)
+                m.dir_modes.push(m.cur_mode)
+                m.dir_mtimes.push(mtime)
+            } else {
+                set_error(mut m, "Cannot create folder ${root}/${rel}")
+            }
+        }
+    } else if typeflag == 50u8 { // Symlink
+        list_entry(mut m, "symlink", linkname)
+        if m.collect_entries && m.entries.len() < 4000u64 {
+            m.entries.push(TarEntryInfo {
+                path: cleaned.clone(),
+                kind: "symlink",
+                size: 0u64,
+                mode: m.cur_mode,
+                uid: uid,
+                gid: gid,
+                link_target: linkname.clone(),
+            })
+        }
+        if m.only_wanted {
+            // As above
+        } else if match_extract_target(cleaned, m.targets, false) is .Some((root, rel)) {
+            if m.no_links {
+                set_error(mut m, "Security error: '${cleaned}' is a link, which a stack bundle never holds")
+            } else if count_name(mut m, root.len() + rel.len() + linkname.len()) {
+                m.links.push(PendingLink { root: root, rel: rel, target: linkname, uid: uid, gid: gid, mtime: mtime })
+            }
+        }
+    } else if typeflag == 48u8 || typeflag == 0u8 { // Regular file
+        if is_mount_root(cleaned) { m.file_mounts.push(cleaned.clone()) }
+        if cleaned.starts_with("db_dumps/") { m.db_dumps.push(cleaned.clone()) }
+        if cleaned == ddd.images.IMAGE_FILE { m.has_image = true }
+        if cleaned == "checksums.sha256" {
+            m.in_checksums = true
+            m.line_buf.clear()
+        }
+        let is_meta = cleaned == "golden_record.json"
+            || cleaned == "backup_manifest.json"
+            || cleaned == "stack_manifest.json"
+            || cleaned == "docker-compose.yml"
+            || cleaned == "original_docker-compose.yml"
+            || cleaned == ".env"
+            || cleaned == "original_.env"
+        if is_meta {
+            if size <= MAX_METADATA_BYTES {
+                m.capture_mem = true
+            } else {
+                set_error(mut m, "${cleaned} is too large")
+            }
+        }
+        if m.only_wanted && !m.wanted.contains(cleaned) {
+            // Changed or deleted since
+        } else if m.error.is_empty() && match_extract_target(cleaned, m.targets, false) is .Some((root, rel)) {
+            let on_host = false
+            for t in m.targets { if t.on_host && t.dest_dir == root { on_host = true } }
+            m.cur_on_host = on_host
+            let full = if m.check_room { no_room(ddd.posix.free_bytes(if rel.is_empty() { ddd.posix.parent_dir(root) } else { root.clone() }), size) } else { "" }
+            if full.is_empty() { open_output(mut m, root, rel) } else { set_error(mut m, full) }
+        }
+    }
+
+    if size == 0u64 {
+        finish_current_entry(mut m)
+        m.state = 0u8
+    } else {
+        m.state = 1u8
+    }
+}
+
+fn feed_tar_bytes(mut m: TarStreamMachine, data: [u8]) needs { std.sys.Fs, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let off: u64 = 0u64
+    let n = data.len()
+    while off < n && m.state != 3u8 && !m.stopped && m.error.is_empty() {
+        if m.state == 0u8 {
+            let need = 512u64 - m.hdr_buf.len()
+            let rem = n - off
+            let take = if rem < need { rem } else { need }
+            m.hdr_buf.push_bytes(data[off..(off + take)])
+            off = off + take
+            if m.hdr_buf.len() == 512u64 {
+                process_header(mut m)
+                m.hdr_buf.clear()
+            }
+        } else if m.state == 1u8 {
+            let rem = n - off
+            let take = if rem < m.cur_rem { rem } else { m.cur_rem }
+            let slice = data[off..(off + take)]
+            if m.cur_typeflag == 48u8 || m.cur_typeflag == 0u8 {
+                m.cur_sha.update(slice)
+            }
+            if m.capture_mem {
+                m.mem_buf.push_bytes(slice)
+            }
+            if m.in_checksums {
+                feed_checksums(mut m, slice)
+            }
+            if m.out_raw_fd >= 0i32 {
+                let fd = std.os.from_raw(m.out_raw_fd)
+                let bad: Option<std.sys.IoKind> = try { std.sys.Fs.write_all(fd, slice)?; .None } catch { e => .Some(e.kind) }
+                let _ = std.os.into_raw(move fd)
+                if bad is .Some(kind) {
+                    if m.error.is_empty() { m.error = "'${m.cur_path}' could not be written${ddd.posix.why_not_written(kind)}" }
+                } else {
+                    m.extracted_bytes = m.extracted_bytes + take
+                }
+            }
+            off = off + take
+            m.cur_rem = m.cur_rem - take
+            if m.cur_rem == 0u64 {
+                finish_current_entry(mut m)
+                if m.cur_pad > 0u64 {
+                    m.state = 2u8
+                } else {
+                    m.state = 0u8
+                }
+            }
+        } else if m.state == 2u8 {
+            let rem = n - off
+            let take = if rem < m.cur_pad { rem } else { m.cur_pad }
+            off = off + take
+            m.cur_pad = m.cur_pad - take
+            if m.cur_pad == 0u64 {
+                m.state = 0u8
+            }
+        }
+    }
+}
+
+fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Dir } catch { _ => false }
+}
+
+/// Links are restored exactly as archived, including absolute ones and ones that leave the volume: they are data that
+/// only the restored container will follow.
+fn create_links(mut m: TarStreamMachine) needs { std.sys.Fs, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let links = std.mem.take(mut m.links)
+    m.safe_dir = ""
+    for l in links {
+        let (dir, name) = split_rel(l.rel)
+        // A folder of the same name stays: its owner and mode are set later, and that must not reach through a link.
+        let ready = !l.rel.is_empty() && ensure_real_dir(mut m, l.root, dir, false)
+        let dest = "${ddd.posix.via(m.safe_fd)}/${name}"
+        let made = ready && !is_real_dir(dest) && try {
+            let _ = try { std.sys.Fs.remove(dest)? } catch { _ => () }
+            std.sys.Fs.symlink(l.target, dest)?
+            true
+        } catch {
+            _ => false
+        }
+        // Later links may not pass through this one.
+        m.safe_dir = ""
+        if !made {
+            add_warning(mut m, "Link could not be created: ${l.rel} -> ${l.target}")
+        } else if m.apply_perms && !ddd.posix.apply_metadata(dest, l.uid, l.gid, 0u32, l.mtime, true) {
+            add_warning(mut m, "Owner could not be set on link ${l.rel}")
+        }
+    }
+}
+
+fn finalize_tar_machine(move m: TarStreamMachine, is_gzip: bool, archive_sha: str) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    close_out_fd(mut m)
+    flush_list(mut m)
+    if m.state != 3u8 && !m.stopped {
+        set_error(mut m, "Archive is truncated")
+    }
+    if m.error.is_empty() { create_links(mut m) }
+
+    ddd.posix.close_dir(m.safe_fd)
+    m.safe_fd = -1i32
+
+    // Lines that came before their file
+    let missing = Vec.new<str>()
+    let missing_count: u64 = 0u64
+    let from_base = Vec.new<ListedFile>()
+    let base = base_of_manifest(m.manifest_json)
+    for p in std.mem.take(mut m.unresolved) {
+        if settle_checksum(mut m, p.path, p.sha256) { continue }
+        if !base.archive.is_empty() {
+            m.checksums_expected = m.checksums_expected - 1u64
+            from_base.push(ListedFile { path: p.path.clone(), sha256: p.sha256.clone() })
+            continue
+        }
+        missing_count = missing_count + 1u64
+        if missing.len() < MAX_LISTED_PROBLEMS { missing.push(p.path.clone()) }
+    }
+
+    if m.only_wanted && m.wanted_found != m.wanted.len() {
+        set_error(mut m, "${m.wanted.len() - m.wanted_found} file(s) of the later backup are not in it")
+    }
+    if !base.archive.is_empty() && base.files != from_base.len() {
+        set_error(mut m, "The archive should take ${base.files} file(s) from ${base.archive}, but ${from_base.len()} are not in it")
+    }
+
+    let has_ddd_container_meta = !m.golden_record_json.is_empty() && m.checksums_expected > 0u64
+    if has_ddd_container_meta {
+        // Not an error: whoever adds a file on purpose can add its line as well.
+        let with_hash: u64 = 0u64
+        m.file_hashes.for_each { (_: str, h: str) -> () => if !h.is_empty() { with_hash = with_hash + 1u64 } }
+        let unlisted: u64 = if with_hash > m.mismatch_count { with_hash - m.mismatch_count } else { 0u64 }
+        for own in ["checksums.sha256", "backup_manifest.json"] { if m.file_hashes.contains(own) && unlisted > 0u64 { unlisted = unlisted - 1u64 } }
+        if unlisted > 0u64 { add_warning(mut m, "${unlisted} file(s) in the archive have no checksum, so they could not be verified") }
+    }
+    let taken = m.only_wanted && m.error.is_empty() && m.wanted_found == m.wanted.len()
+    let valid_ddd_archive = has_ddd_container_meta || !m.stack_manifest_json.is_empty()
+
+    let ok = m.error.is_empty() && m.mismatch_count == 0u64 && missing.is_empty() && valid_ddd_archive
+    // Only when all of it is good: the old contents go back into these folders otherwise.
+    // Apply directory ownership and modes bottom-up so read-only dirs still allow file creation first
+    if m.apply_perms && (ok || taken) {
+        let di = m.dir_rels.len()
+        while di > 0u64 {
+            di = di - 1u64
+            let pinned = ddd.posix.walk_in(m.dir_roots[di], m.dir_rels[di], false)
+            if pinned < 0i32 || !ddd.posix.apply_metadata("${ddd.posix.via(pinned)}/.", m.dir_uids[di], m.dir_gids[di], m.dir_modes[di], m.dir_mtimes[di], false) {
+                add_warning(mut m, "Owner or permissions could not be set on folder ${m.dir_roots[di]}/${m.dir_rels[di]}")
+            }
+            ddd.posix.close_dir(pinned)
+        }
+    }
+
+    let err = if m.entries_seen <= 1u64 && !valid_ddd_archive && !m.error.starts_with("Security") {
+        "Not a valid DDD backup archive: this is not a tar or tar.gz file"
+    } else if !m.error.is_empty() {
+        m.error.clone()
+    } else if m.mismatch_count > 0u64 {
+        "SHA-256 mismatch on ${m.mismatch_count} file(s)"
+    } else if !missing.is_empty() {
+        "Missing ${missing_count} file(s) listed in checksums.sha256"
+    } else if !valid_ddd_archive {
+        "Not a valid DDD backup archive: missing golden_record.json / checksums.sha256 or stack_manifest.json"
+    } else {
+        ""
+    }
+
+    let result = TarScanResult {
+        ok: ok,
+        error: err,
+        taken: taken,
+        is_gzip: is_gzip,
+        archive_sha256: archive_sha.clone(),
+        entries_count: m.entries_seen,
+        files_verified: m.files_verified,
+        checksums_expected: m.checksums_expected,
+        checksum_mismatches: move m.mismatches,
+        missing_checksums: move missing,
+        extracted_files: m.extracted_files,
+        extracted_bytes: m.extracted_bytes,
+        golden_record_json: m.golden_record_json,
+        manifest_json: m.manifest_json,
+        stack_manifest_json: m.stack_manifest_json,
+        compose_yml: m.compose_yml,
+        env_file: m.env_file,
+        entries: move m.entries,
+        dir_mounts: move m.dir_mounts,
+        file_mounts: move m.file_mounts,
+        db_dumps: move m.db_dumps,
+        has_image: m.has_image,
+        base_archive: base.archive.clone(),
+        base_member: base.member.clone(),
+        base_sha256: base.sha256.clone(),
+        base_image: base.image.clone(),
+        base_files: base.files,
+        base_bytes: base.bytes,
+        database_by_dump: base.database_by_dump,
+        warnings: move m.warnings,
+    }
+    (move result, move from_base)
+}
+
+struct BaseRef {
+    archive: str,
+    member: str,
+    sha256: str,
+    image: str,
+    files: u64,
+    bytes: u64,
+    database_by_dump: bool,
+}
+
+fn base_of_manifest(manifest_json: str) -> BaseRef {
+    let b = BaseRef { archive: "", member: "", sha256: "", image: "", files: 0u64, bytes: 0u64, database_by_dump: false }
+    if manifest_json.is_empty() { return b }
+    let v = try { std.json.Value.parse(manifest_json)? } catch { _ => return b }
+    b.database_by_dump = ddd.golden_record.get_bool_field(v, "database_by_dump", false)
+    if v.get_view("base") is .Some(o) {
+        b.archive = ddd.orchestrator.get_jstr(o, "archive")
+        b.member = ddd.orchestrator.get_jstr(o, "member")
+        b.sha256 = ddd.orchestrator.get_jstr(o, "sha256")
+        b.image = ddd.orchestrator.get_jstr(o, "image")
+        b.files = match o.get_view("files") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+        b.bytes = match o.get_view("bytes") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    }
+    b
+}
+
+/// Stream-scan, verify, and optionally extract a `.tar.gz` or `.tar` archive in constant RAM.
+pub fn scan_or_extract_archive(
+    archive_path: str,
+    move targets: Vec<ExtractTarget>,
+    collect_entries: bool,
+    apply_perms: bool,
+) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    read_archive(archive_path, move targets, [], ReadHow { collect_entries: collect_entries, apply_perms: apply_perms }).0
+}
+
+/// The same without unpacking anything, plus the files the archive takes from the full backup it builds on.
+pub fn scan_with_base_files(archive_path: str, collect_entries: bool) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    read_archive(archive_path, [], [], ReadHow { collect_entries: collect_entries })
+}
+
+/// The same, and every entry goes into the file `list_path` as a line for [parse_entry].
+pub fn list_archive(archive_path: str, list_path: str) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let raw = try { std.os.into_raw(std.sys.Fs.open(list_path, std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return (scan_failure("The backup folder is not writable"), []) }
+    let r = read_archive(archive_path, [], [], ReadHow { list_fd: raw })
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    r
+}
+
+/// Unpack single files, each of which has to have the given SHA-256. Reading ends with the last one, so what follows it
+/// is not checked. Returns an error text.
+pub fn take_files(archive_path: str, wanted: Vec<ListedFile>, move targets: Vec<ExtractTarget>) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    if wanted.is_empty() { return "" }
+    let (r, _) = read_archive(archive_path, move targets, wanted, ReadHow { only_wanted: true, stop_early: true })
+    // Without the end of the archive, only its own errors count.
+    if r.extracted_files == wanted.len() && r.taken { "" } else { r.error }
+}
+
+/// What a stack bundle says about itself, which is its first file. Empty when it is none.
+pub fn read_stack_manifest(archive_path: str) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    read_archive(archive_path, [], [], ReadHow { stop_at: "stack_manifest.json" }).0.stack_manifest_json
+}
+
+/// Read the full backup that a later one builds on: it has to be exactly that file, and hold every wanted file. Only
+/// those are unpacked.
+pub fn read_base(archive_path: str, sha256: str, wanted: Vec<ListedFile>, move targets: Vec<ExtractTarget>, apply_perms: bool) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let (r, _) = read_archive(archive_path, move targets, wanted, ReadHow { apply_perms: apply_perms, only_wanted: true })
+    if r.ok && r.archive_sha256 != sha256 {
+        r.ok = false
+        r.error = "it is not the file this backup was built on"
+    }
+    r
+}
+
+/// Why there is no room to unpack a stack bundle or a part of it, empty when there is. A backup that runs at the same time would fail with it.
+pub fn no_room(free: Option<u64>, need: u64) -> str {
+    let .Some(n) = free else { return "" }
+    // The size stands in the archive and can be any number, so nothing is added to it.
+    if n >= 67108864u64 && n - 67108864u64 >= need { return "" }
+    "There is not enough free space in the backup folder: files are unpacked there first, which needs ${need / 1048576u64 + 64u64} MB, and ${n / 1048576u64} MB are free"
+}
+
+/// Unpack the service archives of a stack bundle. They are opened again right after, so none of them may be a link.
+pub fn unpack_stack_bundle(archive_path: str, dest_dir: str, collect_entries: bool) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let full = no_room(ddd.posix.free_bytes(dest_dir), try { std.sys.Fs.stat(archive_path)?.len } catch { _ => 0u64 })
+    if !full.is_empty() { return scan_failure(full) }
+    let r = read_archive(archive_path, [ExtractTarget { arc_prefix: "containers", dest_dir: dest_dir.clone() }], [], ReadHow { collect_entries: collect_entries, no_links: true }).0
+    if !r.ok || !archive_path.ends_with(".age.tar") { return r }
+    for e in try { std.sys.Fs.list(dest_dir)? } catch { std.sys.IoError { .. } => [] } {
+        if e.name.ends_with(".age") { continue }
+        r.ok = false
+        r.error = "'${ddd.posix.clip(e.name, 80u64)}' in this encrypted backup is not encrypted. It may have been replaced, so it is not used"
+    }
+    r
+}
+
+/// Unpack some of the service archives of a stack bundle, named after their containers.
+pub fn unpack_stack_members(archive_path: str, dest_dir: str, names: Vec<str>) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let targets = Vec.new<ExtractTarget>()
+    let sealed_only = archive_path.ends_with(".age.tar")
+    for n in names { for end in [".tar.gz", ".tar.gz.age"] {
+        if sealed_only && end == ".tar.gz" { continue }
+        targets.push(ExtractTarget { arc_prefix: "containers/${n}${end}", dest_dir: "${dest_dir}/${n}${end}" })
+    } }
+    let r = read_archive(archive_path, move targets, [], ReadHow { no_links: true, check_room: true }).0
+    // What reads them next looks at the content, so an encrypted one needs no other name after this.
+    for n in names {
+        let file = "${dest_dir}/${n}.tar.gz.age"
+        if !r.ok || !(try { std.sys.Fs.exists(file)? } catch { _ => false }) { continue }
+        let why = ddd.crypt.not_as_named(file, !ddd.crypt.header_of(file).is_empty())
+        if why.is_empty() && !(try { std.sys.Fs.rename(file, "${dest_dir}/${n}.tar.gz")?; true } catch { _ => false }) { why = "The backup folder is not writable" }
+        if !why.is_empty() { r.ok = false; r.error = why }
+    }
+    r
+}
+
+/// Unpack only the saved image of an archive. It is opened again right after, so it may not be a link.
+pub fn unpack_image(archive_path: str, dest_dir: str) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    read_archive(archive_path, [ExtractTarget { arc_prefix: "image", dest_dir: dest_dir.clone() }], [], ReadHow { no_links: true, check_room: true }).0
+}
+
+struct ReadHow {
+    collect_entries: bool = false,
+    apply_perms: bool = false,
+    no_links: bool = false,
+    check_room: bool = false,
+    only_wanted: bool = false,
+    stop_early: bool = false,
+    stop_at: str = "",
+    list_fd: i32 = -1i32,
+}
+
+fn read_archive(
+    archive_path: str,
+    move targets: Vec<ExtractTarget>,
+    wanted: Vec<ListedFile>,
+    how: ReadHow,
+) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(archive_path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        _ => .None
+    }
+    let fd = match fd_opt {
+        .Some(f) => move f,
+        .None => {
+            return (scan_failure("Cannot open archive: ${archive_path}"), [])
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: Option<u64> = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind is std.sys.FileKind.File { .Some(st.len) } else { .None }
+    } catch { _ => .None }
+    let .Some(file_size) = size else { return (scan_failure("Not a file: ${archive_path}"), []) }
+    let source = ddd.crypt.Reader.open(fd, file_size)
+    let replaced = ddd.crypt.not_as_named(archive_path, source.sealed)
+    if !replaced.is_empty() { return (scan_failure(replaced), []) }
+
+    // Entry names come from the archive, so the map that holds them is keyed randomly.
+    let key_opt: Option<std.crypto.SipKey> = try { .Some(std.crypto.SipKey.random()?) } catch { _ => .None }
+    let key = match key_opt {
+        .Some(k) => k,
+        .None => return (scan_failure("No random numbers available"), []),
+    }
+    let machine = TarStreamMachine.new(move targets, how.collect_entries, how.apply_perms, key)
+    machine.no_links = how.no_links
+    machine.check_room = how.check_room
+    machine.only_wanted = how.only_wanted
+    machine.stop_early = how.stop_early
+    machine.stop_at = how.stop_at.clone()
+    machine.list_fd = how.list_fd
+    for w in wanted { machine.wanted.insert(w.path.clone(), w.sha256.clone()) }
+    let io_buf = std.bytes.Bytes.with_capacity(65536u64)
+
+    // Read first chunk to sniff gzip magic (0x1f 0x8b)
+    let first_n = source.next(fd, mut io_buf)
+    if !source.error.is_empty() {
+        let bad = scan_failure(source.error)
+        bad.locked = source.locked
+        return (move bad, [])
+    }
+    if first_n == 0u64 {
+        return (scan_failure("Empty archive: ${archive_path}"), [])
+    }
+    let first_slice = io_buf.view_of()[0..first_n]
+    let is_gzip = first_n >= 2u64 && first_slice[0u64] == 31u8 && first_slice[1u64] == 139u8
+
+    if !is_gzip {
+        feed_tar_bytes(mut machine, first_slice)
+        while true {
+            let n = source.next(fd, mut io_buf)
+            if n == 0u64 {
+                if machine.error.is_empty() { machine.error = source.error.clone() }
+                break
+            }
+            let s = io_buf.view_of()[0..n]
+            feed_tar_bytes(mut machine, s)
+            if !machine.error.is_empty() || machine.stopped { break }
+        }
+        let sha_hex = ddd.posix.hex_encode_32(source.sha.finish())
+        return finalize_tar_machine(move machine, false, sha_hex)
+    }
+
+    // Output is consumed as it is produced, so its total size needs no limit.
+    let opts = std.compress.gzip.Options { max_out: 18446744073709551615u64 }
+    let dec = std.compress.gzip.Decoder.with_options(opts)
+    let out_buf = Vec.with_capacity<u8>(131072u64)
+    let dec_err = ""
+
+    // Helper loop: feed first_slice then subsequent reads
+    let cur_len = first_n
+    let eof = false
+    while true {
+        if cur_len > 0u64 {
+            let chunk = io_buf.view_of()[0..cur_len]
+            let off: u64 = 0u64
+            // Also when all input is taken: what the decoder still holds would pile up in memory otherwise.
+            while true {
+                out_buf.clear()
+                let step = try {
+                    let (consumed, written) = dec.push_bounded(chunk[off..cur_len], 65536u64, mut out_buf)?
+                    (true, consumed, written)
+                } catch {
+                    _ => (false, 0u64, 0u64)
+                }
+                if !step.0 {
+                    dec_err = "Corrupt or truncated gzip stream"
+                    break
+                }
+                if step.2 > 0u64 {
+                    feed_tar_bytes(mut machine, out_buf.view_of()[0..step.2])
+                }
+                if machine.stopped || !machine.error.is_empty() { break }
+                off = off + step.1
+                if step.1 == 0u64 && step.2 == 0u64 {
+                    break
+                }
+            }
+        }
+        if !dec_err.is_empty() || !machine.error.is_empty() || machine.stopped || eof {
+            break
+        }
+        let n = source.next(fd, mut io_buf)
+        if n == 0u64 {
+            // Says more than the gzip stream, which then ends too early.
+            dec_err = source.error.clone()
+            eof = true
+            cur_len = 0u64
+        } else {
+            cur_len = n
+        }
+    }
+
+    if dec_err.is_empty() && machine.error.is_empty() && !machine.stopped {
+        while !dec.is_finished() {
+            out_buf.clear()
+            let fin_step = try {
+                let written = dec.finish_bounded(65536u64, mut out_buf)?
+                (true, written)
+            } catch {
+                _ => (false, 0u64)
+            }
+            if !fin_step.0 {
+                dec_err = "Truncated gzip trailer or CRC mismatch"
+                break
+            }
+            if fin_step.1 > 0u64 {
+                feed_tar_bytes(mut machine, out_buf.view_of()[0..fin_step.1])
+            } else {
+                break
+            }
+        }
+    }
+
+    if !dec_err.is_empty() && machine.error.is_empty() {
+        machine.error = dec_err
+    }
+    let sha_hex = ddd.posix.hex_encode_32(source.sha.finish())
+    finalize_tar_machine(move machine, true, sha_hex)
+}

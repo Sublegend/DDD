@@ -1,0 +1,111 @@
+[← Back to README](../README.md) · [All Docs](README.md)
+
+# Backups, Databases & Hooks
+
+## Live Discovery & the Golden Record
+
+DDD requires **zero per-container labels or sidecar scripts**. It inspects running and stopped containers directly over `/var/run/docker.sock` and groups them by Docker Compose project (`com.docker.compose.project`) alongside standalone containers.
+
+For each container it records a **Golden Record** (`golden_record.json`) capturing mounts, ports, networks and aliases, environment variables, resource limits, tmpfs, read-only rootfs, security options, ulimits, sysctls, logging, labels, database server version, and image fingerprint — everything needed to recreate the application on a blank host, handle database major-version changes, or export a clean `docker-compose.yml` + `.env`.
+
+---
+
+## Database-Aware Backups
+
+DDD chooses the safest strategy each database supports (and you can override it per container):
+
+1. **PostgreSQL, MySQL, MariaDB, MongoDB:** Runs a consistent logical dump using the database's own tool while the server keeps running, plus captures the data files as a fallback. If a dump fails, the backup is marked incomplete and you are notified.
+2. **Apps with SQLite files** (e.g., Sonarr, Vaultwarden, Home Assistant): Detects SQLite databases by inspecting file headers, pauses the container briefly only while copying the SQLite files aside, and copies the rest of the container's data while it runs.
+3. **Databases without an online dump** (e.g., InfluxDB, Elasticsearch, MongoDB replica sets): Stops the container cleanly while copying its data files, then starts it again. **Redis** is asked to save first and then only paused, because stopping a Redis instance without persistence would lose in-memory data.
+4. **Never interrupt:** Available as an override when uptime matters more than consistency; copies that may be inconsistent are marked with a warning.
+
+> [!NOTE]
+> Only the container being backed up is paused. If another container writes to the same SQLite file at the same time, that copy can still be damaged.
+
+---
+
+## Archive Format & Verification
+
+Each backup runs inside an ephemeral sister container (`/ddd worker backup`) spawned from DDD's own image:
+
+- Streams volumes, bind mounts, database dumps, Golden Record, and Compose/`.env` files in a single pass into constant-RAM RFC 1952 `.tar.gz` (or `.tar.gz.age` when encrypted).
+- Computes inline per-file SHA-256 checksums (`checksums.sha256`) and writes atomically (`.tmp` → final name).
+- Compresses on up to four threads (configurable with `DDD_THREADS`).
+- **Read-back verification:** Every new archive is read back and every checksum compared before the backup counts as good.
+- **Stack bundles:** Services in a Compose stack back up concurrently (1 in Gentle, 2 in Auto, 3 in Fast, or `DDD_STACK_WORKERS`) and are bundled into `stack_<name>_<time>.tar` (or `.age.tar`). Shared volumes/bind mounts are included inside each referencing container's archive so any subset of services can be restored independently; on full-stack restore, each shared volume is unpacked only once.
+
+---
+
+## Incremental ("Small") Backups
+
+A job (or CLI run with `--changes`) can save only files that changed since the last full backup:
+
+- If no full backup exists yet, the first run automatically creates one.
+- A changed file is stored whole; databases are captured as a fresh dump rather than raw data files.
+- Incremental archives include the timestamp of their base full backup in their filename (e.g. `web_1798210044~1798210042.tar.gz` depends on `web_1798210042.tar.gz`).
+- Retention automatically keeps a full backup for as long as any incremental backup still depends on it.
+- Only full-scope backups (not config-only backups) support incremental mode.
+
+---
+
+## Saving Container Images
+
+Most backup tools break if a custom image isn't pushed to a registry or a tag is withdrawn from Docker Hub years later:
+
+- **Default (Auto):** If an image cannot be pulled from a registry (custom local builds or withdrawn/delisted tags), DDD automatically saves the image inside the backup archive. Otherwise DDD records its exact digest and pulls it again on restore.
+- You can switch to **Save every image** or **Save no images** per container, per backup, or per job.
+- Inside a stack bundle, services sharing the same image store only one copy.
+- **Private registries:** Mount your Docker credentials read-only (`-v ~/.docker/config.json:/root/.docker/config.json:ro` after `docker login`) so DDD can check digests and pull private images on restore. (Credentials stored only in a host OS `credsStore` helper are not in `config.json`.)
+
+---
+
+## Leaving Files Out (Exclusions)
+
+Under a container's or stack's **Backup settings**, list `.gitignore`-style patterns (one per line), such as:
+
+```gitignore
+cache/
+*.log
+node_modules/
+/config/Logs
+```
+
+- Excluded directories remain in the backup as **empty directories** with their original owner and mode so apps that expect the folder to exist keep working.
+- On restore, files that were intentionally left out are preserved in place rather than deleted when a folder is replaced.
+- Database server data directories are **never** excluded, and `.log` files belonging to LevelDB/RocksDB are protected because they contain live data.
+- Negation patterns (`!`) are not supported.
+- When creating a job, DDD flags folders that look like media or download directories and asks once whether to exclude them.
+
+---
+
+## Commands Around a Backup (Hooks)
+
+For apps that need to enter maintenance mode or flush state before copying (such as Nextcloud), open **⋯ → Backup settings → Advanced** on the container:
+
+| Hook | Example (Nextcloud) |
+|---|---|
+| Run before the backup | `php occ maintenance:mode --on` |
+| Run after the backup | `php occ maintenance:mode --off` |
+
+- Both run inside the container via `sh` (like `docker exec`), so the container must have a shell.
+- If the **before** command fails, no backup is taken and the error is reported.
+- The **after** command always runs — as soon as copying finishes, when a backup fails, when you cancel a job, and even on DDD's next startup if DDD crashed in between (tracked under `/backups/.ddd/hooks/`).
+- If the **after** command fails, the archive is still kept, but the job is marked incomplete so you know the app may still be in maintenance mode.
+- Default timeout is 5 minutes (adjustable per container).
+- Hooks are skipped for stopped containers and config-only backups. For stacks, configure hooks on the individual containers.
+- Hooks are stored only in `container_settings.json` (never read from container labels) and are hidden from `DDD_READONLY_TOKEN` because commands may contain secrets.
+
+---
+
+## Jobs, Retention, Retries & Load Control
+
+- **Schedules:** Create as many jobs as you need — targeting specific containers/stacks, or everything (including newly added containers). Schedule by interval (`30m`, `6h`, `24h`, `7d`) or 5-field cron (`0 3 * * *`) in `TZ`. Jobs take turns cleanly.
+- **Retention:** Keep either the newest *N* backups, or use GFS rules (e.g., newest 3 + 1 per day for 7 days, 1 per week for 4 weeks, 1 per month for 12 months, 1 per year for 2 years). An archive is kept if any rule matches or if an incremental backup needs it. Retention only prunes archives created by that same job — manual backups stay until you delete them.
+- **Automatic retries:** Failed containers (for instance, one being updated or a busy database) are retried automatically after 5 minutes and 15 minutes — backing up only what failed. You are notified if the final attempt fails.
+- **Cancel anytime:** Stopping a running backup unpauses/restarts any affected container and removes partial `.tmp` files.
+- **Processor load:** Under **Settings**, choose **Gentle**, **Auto** (default: uses idle CPU and yields to other containers), or **Fast**.
+- **Secrets scrubbing (`--no-secrets`):** Config-only or shareable backups can omit passwords from env vars, commands, health checks, labels, and URLs. For disaster recovery, keep secrets in and enable [`age` encryption](encryption-and-offsite.md) instead.
+
+---
+
+[← Previous: Getting Started & Configuration](getting-started.md) · [All Docs](README.md) · [Next: Guided Restore & Moving Hosts →](restore.md)

@@ -1,0 +1,720 @@
+namespace ddd.crypt;
+
+// Encrypted archives, in the format of the `age` tool (https://age-encryption.org/v1): whoever has the key can open them
+// without DDD. An archive has a key of its own, which its header holds in a form that only the owner's key or passphrase
+// opens. A worker only ever gets the keys of the archives it works on.
+
+const MAGIC: str = "age-encryption.org/v1"
+
+/// The plain text is sealed in pieces of this size, each with a check value of its own.
+pub const PIECE: u64 = 65536u64
+const SEALED_PIECE: u64 = 65552u64
+
+const DAMAGED: str = "The beginning of this encrypted backup is damaged"
+
+const MAX_HEADER_BYTES: u64 = 16384u64
+
+/// What a guess of the passphrase costs: 2^17 rounds with 128 MiB of memory, about half a second.
+const SCRYPT_LOG_N: u64 = 17u64
+/// What `age` itself uses, with 256 MiB. A file from elsewhere must not make DDD take more than that.
+const MAX_SCRYPT_LOG_N: u64 = 18u64
+
+pub struct KeySet {
+    keys: Vec<[u8; 32]>,     // X25519. The first one encrypts, all of them decrypt
+    passphrases: Vec<str>,   // the same, when there is no key
+    file_keys: Vec<[u8; 16]>, // of single archives, for a worker
+    error: str,              // why the settings for encryption cannot be used
+}
+
+pub fn KeySet.none() -> KeySet { KeySet { keys: [], passphrases: [], file_keys: [], error: "" } }
+
+pub fn KeySet.is_on(k: KeySet) -> bool { !k.keys.is_empty() || !k.passphrases.is_empty() || !k.error.is_empty() }
+
+pub struct NewHeader {
+    header: str,   // empty when archives are not encrypted
+    file_key: [u8; 16],
+}
+
+/// The keys of this process. Tests and the parts of DDD that read archives ask for them here.
+pub shareable service Keys {
+    /// Why nothing may be backed up: encryption is wanted, but not possible. Empty when all is well.
+    fn problem() -> str;
+    fn is_on() -> bool;
+    /// What to show about it: "", "passphrase", or the public key.
+    fn describe() -> str;
+    /// A header with a new key for one archive.
+    fn seal() -> NewHeader;
+    /// The key of the archive with this header, or why there is none.
+    fn unlock(header: str) -> Result<[u8; 16], str>;
+}
+
+pub layer Keys.Held(move set: KeySet): Keys needs { std.sys.Random } {
+    let held: KeySet = move set
+    // Trying a passphrase is slow on purpose, so what it opened is remembered. One at a time, because of the memory.
+    let opened: std.sync.Shared<std.sync.Mutex<Map<str, [u8; 16]>>> = std.sync.Shared.new_mutex(Map.new<str, [u8; 16]>())
+
+    fn problem() -> str { held.error.clone() }
+    fn is_on() -> bool { held.is_on() }
+    fn describe() -> str { if !held.error.is_empty() { "" } else if !held.keys.is_empty() { recipient_of(held.keys[0u64]) } else if held.is_on() { "passphrase" } else { "" } }
+    fn seal() -> NewHeader {
+        let none = NewHeader { header: "", file_key: [0u8; 16] }
+        if !held.error.is_empty() || !held.is_on() { return none }
+        let random = try { std.sys.Random.bytes(64u64)? } catch { _ => return none }
+        std.sync.Shared.with_mutex(opened) { (mut o: Map<str, [u8; 16]>) -> NewHeader =>
+            let made = new_header(held, random.view_of(), SCRYPT_LOG_N)
+            if o.len() > MAX_REMEMBERED { o.clear() }
+            o.insert(made.header.clone(), made.file_key)
+            made
+        }
+    }
+    fn unlock(header: str) -> Result<[u8; 16], str> {
+        std.sync.Shared.with_mutex(opened) { (mut o: Map<str, [u8; 16]>) -> Result<[u8; 16], str> =>
+            let known: Option<[u8; 16]> = try { .Some(o.get_str(header)?) } catch { _ => .None }
+            if known is .Some(k) { return .Ok(k) }
+            let found = open_header(held, header)
+            if found is .Ok(k) {
+                if o.len() > MAX_REMEMBERED { o.clear() }
+                o.insert(header.clone(), k)
+            }
+            found
+        }
+    }
+}
+
+/// Without any key.
+pub layer Keys.Off: Keys {
+    fn problem() -> str { "" }
+    fn is_on() -> bool { false }
+    fn describe() -> str { "" }
+    fn seal() -> NewHeader { NewHeader { header: "", file_key: [0u8; 16] } }
+    fn unlock(header: str) -> Result<[u8; 16], str> { open_header(KeySet.none(), header) }
+}
+
+const MAX_REMEMBERED: u64 = 2000u64
+
+// ---------------------------------------------------------------- settings
+
+fn array32(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { if i < b.len() { out[i] = b[i] } }
+    out
+}
+
+fn array16(b: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { if i < b.len() { out[i] = b[i] } }
+    out
+}
+
+/// A secret from the variable `name`, or from the file that `name`_FILE names.
+pub fn secret_setting(name: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let direct = std.sys.Env.var(name) ?? ""
+    let file = (std.sys.Env.var("${name}_FILE") ?? "").trim()
+    if file.is_empty() { return (direct, "") }
+    if !direct.is_empty() { return ("", "${name} and ${name}_FILE are both set. Use only one") }
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => return ("", "The file ${file} in ${name}_FILE cannot be read") }
+    if text.trim().is_empty() { return ("", "The file ${file} in ${name}_FILE is empty") }
+    (text, "")
+}
+
+/// Everything about encryption that the user has set. What is set and cannot be used is an error, never silence:
+/// otherwise backups would stay readable without anybody noticing.
+pub fn KeySet.from_env() -> KeySet needs { std.sys.Env, std.sys.Fs } {
+    let (keys, key_error) = secret_setting("DDD_ENCRYPTION_KEY")
+    let (phrases, phrase_error) = secret_setting("DDD_ENCRYPTION_PASSPHRASE")
+    let k = KeySet.parse(keys, phrases)
+    if !key_error.is_empty() { k.error = key_error } else if !phrase_error.is_empty() { k.error = phrase_error }
+    for one in (std.sys.Env.var("DDD_ARCHIVE_KEYS") ?? "").split(",") {
+        let b = from_b64(one)
+        if b.len() == 16u64 { k.file_keys.push(array16(b.view_of())) }
+    }
+    k
+}
+
+/// `keys`: what `age-keygen` writes, comments included; several in one line are separated by commas. `passphrases`: one in each line.
+pub fn KeySet.parse(keys: str, passphrases: str) -> KeySet {
+    let k = KeySet.none()
+    for raw in keys.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        for part in line.split(",") {
+            if part.trim().is_empty() { continue }
+            match key_of(part.trim()) {
+                .Some(x) => k.keys.push(x),
+                .None => if k.error.is_empty() { k.error = "DDD_ENCRYPTION_KEY is not a key that DDD can use. It must look like AGE-SECRET-KEY-1…, as `ddd keygen` or `age-keygen` make them" },
+            }
+        }
+    }
+    if k.keys.is_empty() && k.error.is_empty() && !keys.trim().is_empty() { k.error = "There is no key in DDD_ENCRYPTION_KEY" }
+    for raw in passphrases.split("\n") {
+        let line = std.text.replace(raw, "\r", "")
+        if line.is_empty() { continue }
+        if line.len() < 10u64 && k.error.is_empty() { k.error = "The passphrase in DDD_ENCRYPTION_PASSPHRASE is too short. Use at least 10 characters, better four or more random words" }
+        k.passphrases.push(line)
+    }
+    k
+}
+
+// ---------------------------------------------------------------- bech32, the spelling of age keys
+
+const BECH: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+fn bech_step(chk: u32, v: u8) -> u32 {
+    let top = chk >> 25u32
+    let c = ((chk & 33554431u32) << 5u32) ^ v.to_u32()
+    let gen: [u32; 5] = [996825010u32, 642813549u32, 513874426u32, 1027748829u32, 705979059u32]
+    for i in 0u64..5u64 { if ((top >> i.to_u32()) & 1u32) == 1u32 { c = c ^ gen[i] } }
+    c
+}
+
+fn bech_start(prefix: str) -> u32 {
+    let chk = 1u32
+    let pb: [u8] = prefix
+    for i in 0u64..pb.len() { chk = bech_step(chk, pb[i] >> 5u8) }
+    chk = bech_step(chk, 0u8)
+    for i in 0u64..pb.len() { chk = bech_step(chk, pb[i] & 31u8) }
+    chk
+}
+
+pub fn bech32(prefix: str, data: [u8]) -> str {
+    let digits = Vec.new<u8>()
+    let acc = 0u32
+    let bits = 0u32
+    for i in 0u64..data.len() {
+        acc = ((acc << 8u32) | data[i].to_u32()) & 4095u32
+        bits = bits + 8u32
+        while bits >= 5u32 {
+            bits = bits - 5u32
+            digits.push(((acc >> bits) & 31u32).to_u8())
+        }
+    }
+    if bits > 0u32 { digits.push(((acc << (5u32 - bits)) & 31u32).to_u8()) }
+    let chk = bech_start(prefix)
+    for d in digits { chk = bech_step(chk, d) }
+    for _ in 0u64..6u64 { chk = bech_step(chk, 0u8) }
+    chk = chk ^ 1u32
+    for i in 0u64..6u64 { digits.push(((chk >> (5u32 * (5u32 - i.to_u32()))) & 31u32).to_u8()) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${prefix}1")
+    let ab: [u8] = BECH
+    for d in digits { out.push_byte(ab[d.to_u64()]) }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn unbech32(prefix: str, text: str) -> Option<Vec<u8>> {
+    let lower = ddd.golden_record.ascii_lower(text)
+    // All large or all small: a mix means that somebody changed it
+    if text != lower && text != std.text.ascii_upper_str(text) { return .None }
+    let start = "${prefix}1"
+    if !lower.starts_with(start) || lower.len() < start.len() + 6u64 { return .None }
+    let lb: [u8] = lower
+    let ab: [u8] = BECH
+    let digits = Vec.new<u8>()
+    let chk = bech_start(prefix)
+    for i in start.len()..lb.len() {
+        let v = 32u8
+        for j in 0u64..32u64 { if ab[j] == lb[i] { v = j.to_u8() } }
+        if v == 32u8 { return .None }
+        chk = bech_step(chk, v)
+        digits.push(v)
+    }
+    if chk != 1u32 { return .None }
+    let out = Vec.new<u8>()
+    let acc = 0u32
+    let bits = 0u32
+    for i in 0u64..(digits.len() - 6u64) {
+        acc = ((acc << 5u32) | digits[i].to_u32()) & 4095u32
+        bits = bits + 5u32
+        if bits >= 8u32 {
+            bits = bits - 8u32
+            out.push(((acc >> bits) & 255u32).to_u8())
+        }
+    }
+    if bits >= 5u32 || (acc & ((1u32 << bits) - 1u32)) != 0u32 { return .None }
+    .Some(move out)
+}
+
+fn key_of(text: str) -> Option<[u8; 32]> {
+    let b = match unbech32("age-secret-key-", text) { .Some(x) => move x, .None => return .None }
+    if b.len() == 32u64 { .Some(array32(b.view_of())) } else { .None }
+}
+
+pub fn key_text(key: [u8; 32]) -> str { upper(bech32("age-secret-key-", key)) }
+
+fn upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let sb: [u8] = s
+    for i in 0u64..sb.len() { b.push_byte(if sb[i] >= 97u8 && sb[i] <= 122u8 { sb[i] - 32u8 } else { sb[i] }) }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+/// The public key that belongs to a secret one.
+pub fn recipient_of(key: [u8; 32]) -> str { bech32("age", std.crypto.x25519_public(key)) }
+
+/// A new key, as `age-keygen` writes it.
+pub fn keygen() -> str needs { std.sys.Random } {
+    let r = try { std.sys.Random.bytes(32u64)? } catch { _ => return "" }
+    let key = array32(r.view_of())
+    "# public key: ${recipient_of(key)}\n${key_text(key)}"
+}
+
+// ---------------------------------------------------------------- scrypt (RFC 7914), with r = 8 and p = 1
+
+const WORDS: u64 = 256u64 // of one block: 128 * r bytes
+
+fn salsa8(mut x: [u32; 16]) {
+    let s = x
+    for _ in 0u64..4u64 {
+        s[4u64] = s[4u64] ^ s[0u64].wrapping_add(s[12u64]).rotate_left(7u32); s[8u64] = s[8u64] ^ s[4u64].wrapping_add(s[0u64]).rotate_left(9u32)
+        s[12u64] = s[12u64] ^ s[8u64].wrapping_add(s[4u64]).rotate_left(13u32); s[0u64] = s[0u64] ^ s[12u64].wrapping_add(s[8u64]).rotate_left(18u32)
+        s[9u64] = s[9u64] ^ s[5u64].wrapping_add(s[1u64]).rotate_left(7u32); s[13u64] = s[13u64] ^ s[9u64].wrapping_add(s[5u64]).rotate_left(9u32)
+        s[1u64] = s[1u64] ^ s[13u64].wrapping_add(s[9u64]).rotate_left(13u32); s[5u64] = s[5u64] ^ s[1u64].wrapping_add(s[13u64]).rotate_left(18u32)
+        s[14u64] = s[14u64] ^ s[10u64].wrapping_add(s[6u64]).rotate_left(7u32); s[2u64] = s[2u64] ^ s[14u64].wrapping_add(s[10u64]).rotate_left(9u32)
+        s[6u64] = s[6u64] ^ s[2u64].wrapping_add(s[14u64]).rotate_left(13u32); s[10u64] = s[10u64] ^ s[6u64].wrapping_add(s[2u64]).rotate_left(18u32)
+        s[3u64] = s[3u64] ^ s[15u64].wrapping_add(s[11u64]).rotate_left(7u32); s[7u64] = s[7u64] ^ s[3u64].wrapping_add(s[15u64]).rotate_left(9u32)
+        s[11u64] = s[11u64] ^ s[7u64].wrapping_add(s[3u64]).rotate_left(13u32); s[15u64] = s[15u64] ^ s[11u64].wrapping_add(s[7u64]).rotate_left(18u32)
+        s[1u64] = s[1u64] ^ s[0u64].wrapping_add(s[3u64]).rotate_left(7u32); s[2u64] = s[2u64] ^ s[1u64].wrapping_add(s[0u64]).rotate_left(9u32)
+        s[3u64] = s[3u64] ^ s[2u64].wrapping_add(s[1u64]).rotate_left(13u32); s[0u64] = s[0u64] ^ s[3u64].wrapping_add(s[2u64]).rotate_left(18u32)
+        s[6u64] = s[6u64] ^ s[5u64].wrapping_add(s[4u64]).rotate_left(7u32); s[7u64] = s[7u64] ^ s[6u64].wrapping_add(s[5u64]).rotate_left(9u32)
+        s[4u64] = s[4u64] ^ s[7u64].wrapping_add(s[6u64]).rotate_left(13u32); s[5u64] = s[5u64] ^ s[4u64].wrapping_add(s[7u64]).rotate_left(18u32)
+        s[11u64] = s[11u64] ^ s[10u64].wrapping_add(s[9u64]).rotate_left(7u32); s[8u64] = s[8u64] ^ s[11u64].wrapping_add(s[10u64]).rotate_left(9u32)
+        s[9u64] = s[9u64] ^ s[8u64].wrapping_add(s[11u64]).rotate_left(13u32); s[10u64] = s[10u64] ^ s[9u64].wrapping_add(s[8u64]).rotate_left(18u32)
+        s[12u64] = s[12u64] ^ s[15u64].wrapping_add(s[14u64]).rotate_left(7u32); s[13u64] = s[13u64] ^ s[12u64].wrapping_add(s[15u64]).rotate_left(9u32)
+        s[14u64] = s[14u64] ^ s[13u64].wrapping_add(s[12u64]).rotate_left(13u32); s[15u64] = s[15u64] ^ s[14u64].wrapping_add(s[13u64]).rotate_left(18u32)
+    }
+    for i in 0u64..16u64 { x[i] = x[i].wrapping_add(s[i]) }
+}
+
+/// One round over a block. `out` gets the even results first, then the odd ones.
+fn mix(b: [u32], mut out: [u32]) {
+    let x: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 { x[i] = b[WORDS - 16u64 + i] }
+    for k in 0u64..16u64 {
+        for i in 0u64..16u64 { x[i] = x[i] ^ b[k * 16u64 + i] }
+        salsa8(mut x)
+        let at = (k / 2u64 + (k % 2u64) * 8u64) * 16u64
+        for i in 0u64..16u64 { out[at + i] = x[i] }
+    }
+}
+
+fn pbkdf2_once(password: [u8], salt: [u8], len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let block = 1u32
+    while out.len() < len {
+        let m = std.crypto.HmacSha256.new(password)
+        m.update(salt)
+        let n: [u8; 4] = [(block >> 24u32).to_u8(), ((block >> 16u32) & 255u32).to_u8(), ((block >> 8u32) & 255u32).to_u8(), (block & 255u32).to_u8()]
+        m.update(n)
+        let t = m.finish()
+        out.push_bytes(t)
+        block = block + 1u32
+    }
+    out.truncate(len)
+    out
+}
+
+pub fn scrypt(password: str, salt: [u8], log_n: u64) -> [u8; 32] {
+    let pb: [u8] = password
+    let start = pbkdf2_once(pb, salt, 1024u64)
+    let n = 1u64 << log_n
+    let x = Vec.with_capacity<u32>(WORDS)
+    for i in 0u64..WORDS { x.push(std.bytes.load_u32_le(start.view_of(), i * 4u64)) }
+    let y = x.clone()
+    let all = Vec.with_capacity<u32>(n * WORDS)
+    for _ in 0u64..n {
+        all.append_copy(x)
+        mix(x.view_of(), mut y)
+        std.mem.swap(mut x, mut y)
+    }
+    for _ in 0u64..n {
+        let j = (x[WORDS - 16u64].to_u64() % n) * WORDS
+        for i in 0u64..WORDS { x[i] = x[i] ^ all[j + i] }
+        mix(x.view_of(), mut y)
+        std.mem.swap(mut x, mut y)
+    }
+    let last = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..WORDS { last.push_u32_le(x[i]) }
+    array32(pbkdf2_once(pb, last.view_of(), 32u64).view_of())
+}
+
+// ---------------------------------------------------------------- the header
+
+fn b64(b: [u8]) -> str { std.enc.base64_str(b, std.enc.Base64.StandardNoPad) }
+
+fn from_b64(s: str) -> Vec<u8> {
+    let sb: [u8] = s
+    try { std.enc.base64_decode_vec(sb, std.enc.Base64.StandardNoPad)? } catch { _ => Vec.new<u8>() }
+}
+
+pub fn file_key_text(k: [u8; 16]) -> str { b64(k) }
+
+fn hkdf(secret: [u8], salt: [u8], info: str) -> [u8; 32] {
+    let prk = std.crypto.hkdf_sha256_extract(salt, secret)
+    let ib: [u8] = info
+    let okm = try { std.crypto.hkdf_sha256_expand(prk, ib, 32u64)? } catch { _ => Vec.new<u8>() }
+    array32(okm.view_of())
+}
+
+/// The key that wraps the file key for the owner of `public`.
+fn x25519_wrap_key(share: [u8; 32], public: [u8; 32], secret: [u8; 32], other: [u8; 32]) -> Option<[u8; 32]> {
+    let common = try { std.crypto.x25519_shared(secret, other)? } catch { _ => return .None }
+    let salt = std.bytes.Bytes.new()
+    salt.push_bytes(share)
+    salt.push_bytes(public)
+    .Some(hkdf(common, salt.view_of(), "age-encryption.org/v1/X25519"))
+}
+
+fn scrypt_wrap_key(passphrase: str, salt: [u8], log_n: u64) -> [u8; 32] {
+    let s = std.bytes.Bytes.new()
+    s.push_str("age-encryption.org/v1/scrypt")
+    s.push_bytes(salt)
+    scrypt(passphrase, s.view_of(), log_n)
+}
+
+fn header_mac(file_key: [u8; 16], covered: str) -> [u8; 32] {
+    let none: [u8; 0] = []
+    let cb: [u8] = covered
+    std.crypto.hmac_sha256(hkdf(file_key, none, "header"), cb)
+}
+
+/// A header and a new file key. `random` holds 64 fresh random bytes.
+pub fn new_header(set: KeySet, random: [u8], log_n: u64) -> NewHeader {
+    let file_key = array16(random[0u64..16u64])
+    let (first, wrap) = if !set.keys.is_empty() {
+        let ours = std.crypto.x25519_public(set.keys[0u64])
+        let once = array32(random[16u64..48u64])
+        let share = std.crypto.x25519_public(once)
+        match x25519_wrap_key(share, ours, once, ours) {
+            .Some(k) => ("X25519 ${b64(share)}", k),
+            .None => return NewHeader { header: "", file_key: file_key },
+        }
+    } else {
+        let salt = random[48u64..64u64]
+        ("scrypt ${b64(salt)} ${log_n}", scrypt_wrap_key(set.passphrases[0u64], salt, log_n))
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let none: [u8; 0] = []
+    let body = std.bytes.Bytes.new()
+    let sealed = try { std.crypto.chacha20_poly1305_seal(wrap, nonce, none, file_key, mut body)?; true } catch { _ => false }
+    if !sealed { return NewHeader { header: "", file_key: file_key } }
+    let covered = "${MAGIC}\n-> ${first}\n${b64(body.view_of())}\n---"
+    NewHeader { header: "${covered} ${b64(header_mac(file_key, covered))}\n", file_key: file_key }
+}
+
+/// Is this the beginning of an encrypted archive?
+pub fn is_sealed(start: [u8]) -> bool {
+    let mb: [u8] = MAGIC
+    if start.len() <= mb.len() { return false }
+    for i in 0u64..mb.len() { if start[i] != mb[i] { return false } }
+    start[mb.len()] == 10u8
+}
+
+/// The header at the beginning of an encrypted archive, None when it does not end where it should.
+pub fn header_in(start: [u8]) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 5u64 < start.len() && i < MAX_HEADER_BYTES {
+        if start[i] == 10u8 && start[i + 1u64] == 45u8 && start[i + 2u64] == 45u8 && start[i + 3u64] == 45u8 {
+            let e = i + 4u64
+            while e < start.len() && start[e] != 10u8 { e = e + 1u64 }
+            if e == start.len() || e >= MAX_HEADER_BYTES { return .None }
+            return try { .Some(std.text.from_utf8_slice(start[0u64..(e + 1u64)])?.clone()) } catch { _ => .None }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn try_unwrap(wrap: [u8; 32], body: [u8]) -> Option<[u8; 16]> {
+    if body.len() != 32u64 { return .None }
+    let nonce: [u8; 12] = [0u8; 12]
+    let none: [u8; 0] = []
+    let out = std.bytes.Bytes.new()
+    let ok = try { std.crypto.chacha20_poly1305_open(wrap, nonce, none, body, mut out)?; true } catch { _ => false }
+    if ok && out.len() == 16u64 { .Some(array16(out.view_of())) } else { .None }
+}
+
+fn fits(file_key: [u8; 16], covered: str, mac: [u8]) -> bool { std.crypto.ct_eq(header_mac(file_key, covered), mac) }
+
+/// The file key in a header, if one of these keys opens it.
+pub fn open_header(set: KeySet, header: str) -> Result<[u8; 16], str> {
+    let parts = try { let p = header.split_once("\n---")?; (p.before, p.after) } catch { _ => return .Err(DAMAGED) }
+    let covered = "${parts.0}\n---"
+    let mac = from_b64(parts.1.trim())
+    let lines = parts.0.split("\n")
+    // One way to write each header, as the format of `age` demands. Others are not from a program that made a backup.
+    if mac.len() != 32u64 || parts.1 != " ${b64(mac.view_of())}\n" || lines[0u64] != MAGIC || lines.len() < 3u64 { return .Err(DAMAGED) }
+    for k in set.file_keys { if fits(k, covered, mac.view_of()) { return .Ok(k) } }
+
+    // Trying a passphrase takes a second and holds up everybody else, so a header may not ask for it many times. The
+    // format of `age` says the same: a passphrase stands alone.
+    let (locks, phrases) = (0u64, 0u64)
+    for l in lines {
+        if l.starts_with("-> ") { locks = locks + 1u64 }
+        if l.starts_with("-> scrypt") { phrases = phrases + 1u64 }
+    }
+    if phrases > 0u64 && locks != 1u64 { return .Err(DAMAGED) }
+    let i: u64 = 1u64
+    let kinds = Vec.new<str>()
+    while i < lines.len() {
+        if !lines[i].starts_with("-> ") { return .Err(DAMAGED) }
+        let args = lines[i].split(" ")
+        // The body goes on until a line that is not full.
+        let body = ""
+        let ended = false
+        i = i + 1u64
+        while i < lines.len() {
+            let line = lines[i].clone()
+            body = "${body}${line}"
+            i = i + 1u64
+            if line.len() > 64u64 { return .Err(DAMAGED) }
+            if line.len() < 64u64 { ended = true; break }
+        }
+        if !ended || args[1u64].is_empty() { return .Err(DAMAGED) }
+        let wrapped = from_b64(body)
+        kinds.push(args[1u64].clone())
+        if args[1u64] == "X25519" && args.len() == 3u64 {
+            let share = from_b64(args[2u64])
+            if share.len() != 32u64 { return .Err(DAMAGED) }
+            let theirs = array32(share.view_of())
+            for k in set.keys {
+                let wrap = match x25519_wrap_key(theirs, std.crypto.x25519_public(k), k, theirs) { .Some(w) => w, .None => continue }
+                if try_unwrap(wrap, wrapped.view_of()) is .Some(f) { return if fits(f, covered, mac.view_of()) { .Ok(f) } else { .Err(DAMAGED) } }
+            }
+        } else if args[1u64] == "scrypt" && args.len() == 4u64 {
+            let salt = from_b64(args[2u64])
+            let log_n = try { std.num.parse_u64(args[3u64])? } catch { _ => return .Err(DAMAGED) }
+            if salt.len() != 16u64 || log_n == 0u64 || args[3u64] != "${log_n}" { return .Err(DAMAGED) }
+            if log_n > MAX_SCRYPT_LOG_N { return .Err("This backup was encrypted with a passphrase in a way that needs too much memory to open") }
+            for p in set.passphrases {
+                if try_unwrap(scrypt_wrap_key(p, salt.view_of(), log_n), wrapped.view_of()) is .Some(f) { return if fits(f, covered, mac.view_of()) { .Ok(f) } else { .Err(DAMAGED) } }
+            }
+        }
+    }
+    let with_phrase = kinds.contains("scrypt")
+    if !set.is_on() && set.file_keys.is_empty() { return .Err("This backup is encrypted. Set ${if with_phrase { "DDD_ENCRYPTION_PASSPHRASE" } else { "DDD_ENCRYPTION_KEY" }} to open it") }
+    .Err("This backup is encrypted, and ${if with_phrase { "the passphrase that DDD has is not the one it was made with" } else { "none of the keys that DDD has opens it" }}")
+}
+
+// ---------------------------------------------------------------- the content
+
+fn piece_nonce(counter: u64, last: bool) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0u64..8u64 { n[10u64 - i] = ((counter >> (8u32 * i.to_u32())) & 255u64).to_u8() }
+    n[11u64] = if last { 1u8 } else { 0u8 }
+    n
+}
+
+/// Encrypts what is written, piece by piece.
+pub struct Sealer {
+    key: [u8; 32],
+    counter: u64,
+    held: std.bytes.Bytes, // the last piece is marked, so a full one waits until more follows
+}
+
+pub fn Sealer.unused() -> Sealer { Sealer { key: [0u8; 32], counter: 0u64, held: std.bytes.Bytes.new() } }
+
+/// Begin an archive: what has to be written first, and the sealer for the rest.
+pub fn Sealer.begin(header: str, file_key: [u8; 16], nonce: [u8]) -> (Sealer, std.bytes.Bytes) {
+    let first = std.bytes.Bytes.new()
+    first.push_str(header)
+    first.push_bytes(nonce)
+    (Sealer { key: hkdf(file_key, nonce, "payload"), counter: 0u64, held: std.bytes.Bytes.with_capacity(PIECE) }, move first)
+}
+
+fn Sealer.seal_held(mut s: Sealer, last: bool, mut out: std.bytes.Bytes) -> bool {
+    let none: [u8; 0] = []
+    let ok = try { std.crypto.chacha20_poly1305_seal(s.key, piece_nonce(s.counter, last), none, s.held.view_of(), mut out)?; true } catch { _ => false }
+    s.counter = s.counter + 1u64
+    s.held.clear()
+    ok
+}
+
+/// Adds the encrypted form of `data` to `out`, as far as it is complete.
+pub fn Sealer.push(mut s: Sealer, data: [u8], mut out: std.bytes.Bytes) -> bool {
+    let at: u64 = 0u64
+    while at < data.len() {
+        if s.held.len() == PIECE { if !s.seal_held(false, mut out) { return false } }
+        let room = PIECE - s.held.len()
+        let n = if data.len() - at < room { data.len() - at } else { room }
+        s.held.push_bytes(data[at..(at + n)])
+        at = at + n
+    }
+    true
+}
+
+pub fn Sealer.finish(mut s: Sealer, mut out: std.bytes.Bytes) -> bool { s.seal_held(true, mut out) }
+
+/// Reads an archive from its beginning, encrypted or not, and hashes the bytes of the file on the way.
+pub struct Reader {
+    sha: std.crypto.Sha256,
+    error: str,
+    locked: bool, // nothing is wrong with it, but none of the keys opens it
+    sealed: bool,
+    key: [u8; 32],
+    counter: u64,
+    at: u64,
+    size: u64,
+    raw: std.bytes.Bytes,
+}
+
+/// `size`: of the file.
+pub fn Reader.open(fd: std.os.Fd, size: u64) -> Reader needs { std.sys.Fs, Keys } {
+    let r = Reader { sha: std.crypto.Sha256.new(), error: "", locked: false, sealed: false, key: [0u8; 32], counter: 0u64, at: 0u64, size: size, raw: std.bytes.Bytes.with_capacity(SEALED_PIECE) }
+    let _ = try { std.sys.Fs.read_at(fd, 0u64, MAX_HEADER_BYTES + 16u64, mut r.raw)? } catch { _ => 0u64 }
+    if !is_sealed(r.raw.view_of()) { return r }
+    r.sealed = true
+    let .Some(header) = header_in(r.raw.view_of()) else {
+        r.error = DAMAGED
+        return r
+    }
+    let file_key = match Keys.unlock(header) { .Ok(k) => k, .Err(why) => {
+        r.locked = why != DAMAGED
+        r.error = why
+        return r
+    } }
+    let start = header.len() + 16u64
+    if r.raw.len() < start || size < start + 16u64 {
+        r.error = "This encrypted backup is cut off"
+        return r
+    }
+    r.key = hkdf(file_key, r.raw.view_of()[header.len()..start], "payload")
+    r.sha.update(r.raw.view_of()[0u64..start])
+    r.at = start
+    r
+}
+
+/// The next bytes of the content, at most 64 KiB. None at the end, or when `error` says what is wrong.
+pub fn Reader.next(mut r: Reader, fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    into.clear()
+    if !r.error.is_empty() || r.at >= r.size { return 0u64 }
+    if !r.sealed {
+        let n = try { std.sys.Fs.read_at(fd, r.at, PIECE, mut into)? } catch { _ => 0u64 }
+        if n == 0u64 { r.error = "The file cannot be read to its end" }
+        r.sha.update(into.view_of())
+        r.at = r.at + n
+        return n
+    }
+    let left = r.size - r.at
+    let want = if left < SEALED_PIECE { left } else { SEALED_PIECE }
+    r.raw.clear()
+    while r.raw.len() < want {
+        let n = try { std.sys.Fs.read_at(fd, r.at + r.raw.len(), want - r.raw.len(), mut r.raw)? } catch { _ => 0u64 }
+        if n == 0u64 {
+            r.error = "The file cannot be read to its end"
+            return 0u64
+        }
+    }
+    r.sha.update(r.raw.view_of())
+    r.at = r.at + want
+    let none: [u8; 0] = []
+    // Only a file without content has an empty piece.
+    let ok = (want > 16u64 || (want == 16u64 && r.counter == 0u64)) && (try { std.crypto.chacha20_poly1305_open(r.key, piece_nonce(r.counter, r.at == r.size), none, r.raw.view_of(), mut into)?; true } catch { _ => false })
+    r.counter = r.counter + 1u64
+    if !ok {
+        into.clear()
+        r.error = "This encrypted backup is damaged, cut off, or has been changed"
+        return 0u64
+    }
+    into.len()
+}
+
+/// The header of an encrypted archive on disk, empty when it is not encrypted.
+pub fn header_of(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let b = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0u64, MAX_HEADER_BYTES, mut b)?
+        if is_sealed(b.view_of()) { header_in(b.view_of()) ?? "" } else { "" }
+    } catch { _ => "" }
+}
+
+/// The SHA-256 of a file as it is on the disk, for which no key is needed. Empty when it cannot be read to its end.
+pub fn sha256_as_stored(path: str) -> str needs { std.sys.Fs } {
+    let sha = std.crypto.Sha256.new()
+    let piece = std.bytes.Bytes.with_capacity(1048576u64)
+    let at = 0u64
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while true {
+            piece.clear()
+            let n = std.sys.Fs.read_at(fd, at, 1048576u64, mut piece)?
+            if n == 0u64 { break }
+            sha.update(piece.view_of())
+            at = at + n
+        }
+        ddd.posix.hex_encode_32(sha.finish())
+    } catch { _ => "" }
+}
+
+/// What a worker needs to open these archives, as a variable for its container.
+pub fn worker_env(headers: Vec<str>) -> str needs { Keys } {
+    let out = Vec.new<str>()
+    for h in headers { if !h.is_empty() { if Keys.unlock(h) is .Ok(k) { out.push(file_key_text(k)) } } }
+    if out.is_empty() { "" } else { "DDD_ARCHIVE_KEYS=${std.text.join(out, ",")}" }
+}
+
+// ---------------------------------------------------------------- short texts, in the text form of age
+
+const TEXT_BEGIN: str = "-----BEGIN AGE ENCRYPTED FILE-----"
+const TEXT_END: str = "-----END AGE ENCRYPTED FILE-----"
+
+/// Why this is not what its name says, empty when it is. Whoever can write to the place a file comes from could have
+/// put a readable one of their own there instead of the encrypted one.
+pub fn not_as_named(name: str, sealed: bool) -> str {
+    if sealed || !name.ends_with(".age") { "" } else { "'${ddd.posix.clip(ddd.golden_record.split_posix_parent_and_name(name).1, 80u64)}' has the name of an encrypted file but is not encrypted. It may have been replaced, so it is not used" }
+}
+
+pub fn is_sealed_text(text: str) -> bool { text.trim().starts_with(TEXT_BEGIN) }
+
+pub fn seal_text(text: str) -> Result<str, str> needs { std.sys.Random, Keys } {
+    let head = Keys.seal()
+    if head.header.is_empty() { return .Err(if Keys.problem().is_empty() { "No random numbers available" } else { Keys.problem() }) }
+    let nonce = try { std.sys.Random.bytes(16u64)? } catch { _ => return .Err("No random numbers available") }
+    let (s, out) = Sealer.begin(head.header, head.file_key, nonce.view_of())
+    let tb: [u8] = text
+    if !s.push(tb, mut out) || !s.finish(mut out) { return .Err("It could not be encrypted") }
+    let all = std.enc.base64_str(out.view_of(), std.enc.Base64.Standard)
+    let b = std.bytes.Bytes.with_capacity(all.len() + 200u64)
+    b.push_str("${TEXT_BEGIN}\n")
+    let at: u64 = 0u64
+    while at < all.len() {
+        let to = if at + 64u64 < all.len() { at + 64u64 } else { all.len() }
+        b.push_str(all[at..to])
+        b.push_str("\n")
+        at = to
+    }
+    b.push_str("${TEXT_END}\n")
+    try { .Ok(b.to_str()?) } catch { _ => .Err("It could not be encrypted") }
+}
+
+pub fn open_text(text: str) -> Result<str, str> needs { Keys } {
+    let lines = Vec.new<str>()
+    let all = text.trim().split("\n")
+    if all[0u64].trim() != TEXT_BEGIN || all[all.len() - 1u64].trim() != TEXT_END { return .Err("This encrypted file is damaged") }
+    for i in 1u64..(all.len() - 1u64) { lines.push(all[i].trim()) }
+    let joined = std.text.join(lines, "")
+    let jb: [u8] = joined
+    let data = try { std.enc.base64_decode_vec(jb, std.enc.Base64.Standard)? } catch { _ => return .Err("This encrypted file is damaged") }
+    let bytes = data.view_of()
+    if !is_sealed(bytes) { return .Err("This encrypted file is damaged") }
+    let .Some(header) = header_in(bytes) else { return .Err("This encrypted file is damaged") }
+    let file_key = match Keys.unlock(header) { .Ok(k) => k, .Err(why) => return .Err(std.text.replace(why, "This backup", "This file")) }
+    let at = header.len() + 16u64
+    if bytes.len() < at + 16u64 { return .Err("This encrypted file is cut off") }
+    let key = hkdf(file_key, bytes[header.len()..at], "payload")
+    let none: [u8; 0] = []
+    let out = std.bytes.Bytes.new()
+    let counter: u64 = 0u64
+    while at < bytes.len() {
+        let to = if at + SEALED_PIECE < bytes.len() { at + SEALED_PIECE } else { bytes.len() }
+        let piece = std.bytes.Bytes.new()
+        let ok = (to - at > 16u64 || (to - at == 16u64 && counter == 0u64)) && (try { std.crypto.chacha20_poly1305_open(key, piece_nonce(counter, to == bytes.len()), none, bytes[at..to], mut piece)?; true } catch { _ => false })
+        if !ok { return .Err("This encrypted file is damaged, cut off, or has been changed") }
+        out.push_bytes(piece.view_of())
+        counter = counter + 1u64
+        at = to
+    }
+    try { .Ok(out.to_str()?) } catch { _ => .Err("This encrypted file does not hold a text") }
+}
