@@ -17,6 +17,9 @@ docker exec ddd /ddd restore <archive> --mode direct       # in-place restore un
 docker exec ddd /ddd restore <archive> --mode direct --if-one-fails keep  # stack, one service at a time
 docker exec ddd /ddd restore <archive> --file <path>       # restore a single file or folder
 docker exec ddd /ddd restore <archive> --app-folder /srv/app              # relocate app folder
+docker exec ddd /ddd containers                            # stacks and containers, with mounts and settings
+docker exec ddd /ddd settings set stack:media --skip-media # leave media mounts out of every backup
+docker exec ddd /ddd schedule list                         # scheduled jobs and how they went
 docker exec ddd /ddd config export > ddd-config.json       # export jobs & settings
 docker exec -i ddd /ddd config import - < ddd-config.json  # import jobs & settings
 docker exec ddd /ddd config import --from-offsite          # import newest config from offsite
@@ -25,6 +28,42 @@ docker exec ddd /ddd llms                                  # print the guide for
 docker exec ddd /ddd version                               # print version
 docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen          # generate an age encryption key
 ```
+
+### Set Up from the Command Line
+
+The recommended first-day path for local scripts and AI agents. `docker exec` needs no password or token.
+
+```bash
+# 1. Discover: mounts marked [media] look like media or downloads
+docker exec ddd /ddd containers
+
+# 2. Set the defaults that every backup of a stack or container follows
+docker exec ddd /ddd settings set stack:media --skip-media --leave-out cache/
+docker exec ddd /ddd settings set container:web --exclude /cache --quiesce stop
+
+# 3. Schedule
+docker exec ddd /ddd schedule add --name Nightly --cron "0 3 * * *" --all --keep 7 --keep-weekly 4
+
+# 4. Run it now and wait for the result
+docker exec ddd /ddd schedule list
+docker exec ddd /ddd schedule run <id>
+```
+
+| Command | What it does |
+|---|---|
+| `ddd containers` | Lists stacks and containers with state, detected database, mounts, and saved settings |
+| `ddd settings [get] [<target>]` | Shows all saved settings, or those of `stack:<name>` / `container:<name>` |
+| `ddd settings set <target> ...` | Changes only what it names: `--skip-media`, `--keep-media`, `--exclude`, `--include`, `--leave-out`, `--clear-leave-out`, `--quiesce`, `--image` |
+| `ddd settings reset <target>` | Forgets the settings of a target |
+| `ddd schedule list` | Lists jobs with their id, targets, time, retention, and last result |
+| `ddd schedule add` / `set` | Creates a job; with `--id` of an existing one, changes only what it names |
+| `ddd schedule rm <id>` | Deletes a job. Its backups stay |
+| `ddd schedule run <id>` | Runs a job now and waits for the result; `--no-wait` only starts it |
+
+- A running DDD takes job changes over within seconds, and the Web UI shows them. Without a running DDD the commands write to the backup folder after 10 seconds, and `schedule run` does the backup itself.
+- `schedule add` has no `--exclude`: exclusions belong in `ddd settings`, so manual backups follow them too.
+- Hook commands and monitor addresses can hold secrets and are shown as `********`. `ddd config export --secrets` includes them.
+- **Git Bash on Windows** rewrites `/ddd` and `/path` into Windows paths. Put `MSYS_NO_PATHCONV=1` before the command, or use PowerShell.
 
 ### CLI Conventions
 
@@ -65,10 +104,10 @@ curl -b cookies.txt http://localhost:8080/api/containers
 
 ### Recommended Setup Workflow
 
-1. **Discover** — `GET /api/containers` lists stacks and containers with their mounts.
+1. **Discover** — `GET /api/containers` lists stacks and containers with their mounts. `looks_like_media: true` in `mount_details` marks a mount whose container path looks like media or downloads (`/movies`, `/data/tv`, `/downloads`; never below a `config` folder). It is a hint only: nothing is left out until the settings say so.
 2. **Set defaults** — `POST /api/container-settings` for each stack or container (`ContainerSettings`). Media, download, and cache exclusions belong here. The call replaces the target's whole entry, so read `GET /api/container-settings` first and send back what should stay.
 3. **Create jobs** — `POST /api/schedules` with targets, time, and retention. Jobs inherit the defaults from step 2.
-4. **Run and verify** — `POST /api/schedules/<id>/run`, follow `GET /api/jobs/<id>`, then check `GET /api/backups/<file>/inspect`.
+4. **Run and verify** — `POST /api/schedules/<id>/run?wait=true`, or without `?wait=true` and follow `GET /api/jobs/<id>`. Then check `GET /api/backups/<file>/inspect`.
 
 ```bash
 curl -X POST http://localhost:8080/api/container-settings \
@@ -80,7 +119,7 @@ curl -X POST http://localhost:8080/api/schedules \
   -d '{"name":"Nightly","target_kind":"all","schedule":"0 3 * * *","keep_last":7}'
 ```
 
-- `exclude` and `leave_out` on a schedule (`ScheduleItem`) are **job-only overrides** added on top of the defaults; other jobs and manual backups don't see them.
+- `exclude` and `leave_out` on a schedule (`ScheduleItem`) are **job-only overrides** added on top of the defaults; other jobs and manual backups don't see them. The response's `warning` says so when they are set.
 - `POST /api/backup/*` accepts overrides for a single run. `"scope":"config_only"` skips **all** volumes and bind mounts, including `/config` — see [Settings, Jobs & One-Off Backups](backups.md#settings-jobs--one-off-backups).
 
 ### Synchronous Requests (`?wait=true`)
@@ -92,7 +131,12 @@ curl -X POST "http://localhost:8080/api/backup/container?wait=true" \
   -H "Authorization: Bearer $DDD_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"container":"mydb","scope":"full"}'
+
+curl -X POST "http://localhost:8080/api/schedules/<id>/run?wait=true" \
+  -H "Authorization: Bearer $DDD_API_TOKEN"
 ```
+
+A scheduled job answers `200` with `{ok, job_id, job}` when it is done, `500` with `error` when it failed, was cancelled, or is incomplete, `409` when it is already waiting or running, and `503` when DDD stops first. Without `?wait=true` it answers `202` with the `job_id` at once.
 
 ---
 

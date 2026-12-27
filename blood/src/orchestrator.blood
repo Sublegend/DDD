@@ -412,11 +412,11 @@ pub fn discover_containers(
                                     let vn = get_jstr(mitems[mi], "Name")
                                     let src = if !vn.is_empty() { vn } else { get_jstr(mitems[mi], "Source") }
                                     vols.push(if !src.is_empty() { "${src} -> ${dst}" } else { dst.clone() })
-                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "volume", source: src, destination: dst, read_only: ro })
+                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "volume", source: src, destination: dst, read_only: ro, looks_like_media: ddd.golden_record.is_media_mount(dst) })
                                 } else if mt == "bind" {
                                     let src = get_jstr(mitems[mi], "Source")
                                     binds.push("${src} -> ${dst}")
-                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "bind", source: src, destination: dst, read_only: ro })
+                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "bind", source: src, destination: dst, read_only: ro, looks_like_media: ddd.golden_record.is_media_mount(dst) })
                                 }
                                 mi = mi + 1u64
                             }

@@ -1043,12 +1043,24 @@ pub struct JobChange {
     delete: str = "",
 }
 
-/// Returns whether anything changed.
+/// Returns whether anything changed. A job with the id of one that is there takes its place and goes on with its runs.
 pub fn apply_change(mut items: Vec<ScheduleItem>, c: JobChange) -> bool {
     let kept = Vec.new<ScheduleItem>()
     for s in items { if c.delete.is_empty() || s.id != c.delete { kept.push(s.clone()) } }
     let changed = kept.len() != items.len() || !c.add.is_empty()
-    for s in c.add { kept.push(s.clone()) }
+    for s in c.add {
+        let n = s.clone()
+        forget_runs(mut n)
+        let at: Option<u64> = .None
+        for i in 0u64..kept.len() { if kept[i].id == n.id { at = .Some(i) } }
+        match at {
+            .Some(i) => {
+                carry_runs(mut n, kept[i])
+                kept[i] = move n
+            }
+            .None => kept.push(move n),
+        }
+    }
     items = move kept
     changed
 }
@@ -1063,37 +1075,83 @@ pub fn change_jobs_on_disk(backup_dir: str, c: JobChange) -> (bool, bool) needs 
 
 fn asks_dir(backup_dir: str) -> str { "${backup_dir}/.ddd/asks" }
 
-/// Ask the server for a change, for it would overwrite one made below its feet. When none answers for `patience`
-/// tenths of a second, nobody holds the jobs and they change on disk.
-pub fn ask_for_change(backup_dir: str, c: JobChange, patience: u64) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+/// Why a question to the server has no answer.
+pub enum Unheard {
+    Nobody // no server is running, and the question is withdrawn
+    Lost   // it could not be asked, or was taken and not answered
+}
+
+/// Put a question to the server into the backup folder and wait `patience` tenths of a second for the answer.
+fn ask_server(backup_dir: str, ending: str, question: str, patience: u64) -> Result<str, Unheard> needs { std.sys.Fs, std.sys.Clock } {
     let _ = ensure_meta_dir(backup_dir)
     let dir = asks_dir(backup_dir)
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
-    let ask = "${dir}/${std.perf.now_ns()}.json"
-    if !atomic_write_text(ask, std.json.encode(c)) { return (true, false) }
+    let ask = "${dir}/${std.perf.now_ns()}${ending}"
+    if !atomic_write_text(ask, question) { return .Err(Unheard.Lost) }
     let answer = "${ask}.done"
     for _ in 0u64..patience {
         std.sys.Clock.sleep(std.time.millis(100i64))
         let said = try { std.sys.Fs.read_text(answer)? } catch { _ => continue }
         let _ = try { std.sys.Fs.remove(answer)? } catch { _ => () }
-        return (said != "nothing", said != "failed")
+        return .Ok(said)
     }
     // Whoever removes the question deals with it.
     let nobody = try { std.sys.Fs.remove(ask)?; true } catch { _ => false }
-    if nobody { change_jobs_on_disk(backup_dir, c) } else { (true, false) }
+    .Err(if nobody { Unheard.Nobody } else { Unheard.Lost })
+}
+
+/// Ask the server for a change, for it would overwrite one made below its feet. When none answers for `patience`
+/// tenths of a second, nobody holds the jobs and they change on disk.
+pub fn ask_for_change(backup_dir: str, c: JobChange, patience: u64) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+    match ask_server(backup_dir, ".json", std.json.encode(c), patience) {
+        .Ok(said) => (said != "nothing", said != "failed"),
+        .Err(why) => if why is Unheard.Nobody { change_jobs_on_disk(backup_dir, c) } else { (true, false) },
+    }
+}
+
+/// What a process beside the server wants to run or to know: a schedule to start now, or how a job stands.
+@derive(std.Json)
+pub struct RunAsk {
+    run: str = "", // id of a schedule
+    job: str = "", // id of a job
+}
+
+@derive(std.Json)
+pub struct RunAnswer {
+    error: str = "",
+    job_id: str = "",
+    job: Vec<JobRecord> = [], // one, or none when the server does not know it
+}
+
+pub fn ask_about_run(backup_dir: str, q: RunAsk, patience: u64) -> Result<RunAnswer, Unheard> needs { std.sys.Fs, std.sys.Clock } {
+    let said = match ask_server(backup_dir, ".run", std.json.encode(q), patience) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    try { .Ok(std.json.decode<RunAnswer>(said)?) } catch { _ => .Err(Unheard.Lost) }
 }
 
 /// The other end: apply what was asked for.
 pub fn take_asked(backup_dir: str, change: |JobChange| -> (bool, bool)) needs { std.sys.Fs } {
+    answer_asked(backup_dir, ".json") { (text: str) -> str =>
+        let asked: Option<JobChange> = try { .Some(std.json.decode<JobChange>(text)?) } catch { _ => .None }
+        let (found, saved) = match asked { .Some(c) => change(c), .None => (true, false) }
+        if !saved { "failed" } else if found { "changed" } else { "nothing" }
+    }
+}
+
+pub fn take_run_asks(backup_dir: str, answer: |RunAsk| -> RunAnswer) needs { std.sys.Fs } {
+    answer_asked(backup_dir, ".run") { (text: str) -> str =>
+        let asked: Option<RunAsk> = try { .Some(std.json.decode<RunAsk>(text)?) } catch { _ => .None }
+        std.json.encode(match asked { .Some(q) => answer(q), .None => RunAnswer { error: "DDD does not understand this request" } })
+    }
+}
+
+fn answer_asked(backup_dir: str, ending: str, answer: |str| -> str) needs { std.sys.Fs } {
     let dir = asks_dir(backup_dir)
     for e in try { std.sys.Fs.list(dir)? } catch { _ => return } {
-        if !e.name.ends_with(".json") { continue }
+        if !e.name.ends_with(ending) { continue }
         let path = "${dir}/${e.name}"
         let text = try { std.sys.Fs.read_text(path)? } catch { _ => continue }
         let _ = try { std.sys.Fs.remove(path)? } catch { _ => continue }
-        let asked: Option<JobChange> = try { .Some(std.json.decode<JobChange>(text)?) } catch { _ => .None }
-        let (found, saved) = match asked { .Some(c) => change(c), .None => (true, false) }
-        let _ = atomic_write_text("${path}.done", if !saved { "failed" } else if found { "changed" } else { "nothing" })
+        let _ = atomic_write_text("${path}.done", answer(text))
     }
 }
 

@@ -37,6 +37,30 @@ pub struct Args {
     services: Vec<str> = [],
     files: Vec<str> = [],
     binds: Vec<ddd.golden_record.BindPathOverride> = [],
+    given: Vec<str> = [], // the options as they were typed, without their values
+    // ddd settings
+    exclude: Vec<str> = [],
+    include: Vec<str> = [],
+    leave_out: Vec<str> = [],
+    // ddd schedule
+    id: str = "",
+    when: str = "",
+    skip: Vec<str> = [],
+    keep: Vec<(str, u64)> = [], // "--keep-daily" and its number
+    retries: u64 = 0u64,
+    ping_url: str = "",
+}
+
+pub fn Args.has(a: Args, flag: str) -> bool { a.given.contains(flag) }
+
+const SETTINGS_SET: str = "--skip-media --keep-media --exclude --include --leave-out --clear-leave-out --quiesce --image"
+const SCHEDULE_SET: str = "--id --name --cron --every --schedule --all --skip --keep --keep-daily --keep-weekly --keep-monthly --keep-yearly --changes --full --retries --quiesce --image --offsite --no-offsite --ping-url --enabled --disabled"
+
+/// The options that only one of the forms of a command takes: `ddd settings reset` knows less than `ddd settings set`.
+fn form_knows(cmd: str, form: str, flag: str) -> bool {
+    if flag == "--json" { return true }
+    let own = if form == "set" || form == "add" { if cmd == "settings" { SETTINGS_SET } else { SCHEDULE_SET } } else if form == "run" { "--no-wait" } else { "" }
+    own.split(" ").contains(flag)
 }
 
 /// Which options a command knows. A misspelled one must not be ignored: a backup would then hold passwords after all.
@@ -48,6 +72,9 @@ fn knows(cmd: str, flag: str) -> bool {
         else if cmd == "verify" { "--json --all" }
         else if cmd == "restore" { "--json --mode --name --service --db --image --folders --replace-folders --if-one-fails --app-folder --app-from --bind --no-start --file --to --overwrite" }
         else if cmd == "config" { "--json --secrets --dry-run --from-offsite" }
+        else if cmd == "containers" { "--json" }
+        else if cmd == "settings" { "--json ${SETTINGS_SET}" }
+        else if cmd == "schedule" { "--json --no-wait ${SCHEDULE_SET}" }
         else { "" }
     for f in own.split(" ") { if f == flag { return true } }
     false
@@ -57,6 +84,24 @@ fn one_of(value: str, allowed: str) -> bool {
     for a in allowed.split("|") { if a == value { return true } }
     false
 }
+
+/// "/path" or "container:/path", without a slash at the end: the path of a mount never has one.
+fn mount_name(raw: str) -> Option<str> {
+    let s = raw.trim()
+    while s.len() > 1u64 && s.ends_with("/") { let v: view str = s[0u64..(s.len() - 1u64)]; s = v.to_owned() }
+    if s.starts_with("/") { return if s.len() > 1u64 { .Some(s) } else { .None } }
+    let p = try { s.split_once(":")? } catch { _ => return .None }
+    // Docker wants two letters at least. A single one is a drive: Git Bash on Windows turns /tv into C:/Program Files/Git/tv.
+    if p.before.len() < 2u64 || !ddd.golden_record.is_valid_docker_name(p.before) || !p.after.starts_with("/") || p.after.len() < 2u64 { return .None }
+    .Some(s)
+}
+
+fn is_target(t: str) -> bool {
+    let (kind, name) = ddd.state.split_target(t)
+    !kind.is_empty() && !name.contains(" ")
+}
+
+const TARGET_HELP: str = "is not a target such as stack:blog or container:web"
 
 fn is_full_path(p: str) -> bool { ddd.golden_record.convert_windows_path_to_docker_desktop(p).starts_with("/") }
 
@@ -80,8 +125,14 @@ pub fn parse(args: Vec<str>) -> Args {
             flag = try { flag.split_once("=")?.before } catch { _ => flag }
             has_value = true
         }
-        if !knows(a.cmd, flag) { a.error = "ddd ${a.cmd} has no option ${flag}"; return a }
-        let is_switch = ["--help", "-h", "--json", "--all", "--no-secrets", "--changes", "--no-start", "--replace-folders", "--overwrite", "--secrets", "--dry-run", "--from-offsite"].to_vec().contains(flag)
+        if !knows(a.cmd, flag) {
+            a.error = "ddd ${a.cmd} has no option ${flag}"
+            if a.cmd == "schedule" && ["--exclude", "--leave-out", "--skip-media"].to_vec().contains(flag) { a.error = "${a.error}. What to leave out of a stack or container belongs into 'ddd settings set', so that every backup leaves it out" }
+            return a
+        }
+        a.given.push(flag.clone())
+        let is_switch = ["--help", "-h", "--json", "--all", "--no-secrets", "--changes", "--no-start", "--replace-folders", "--overwrite", "--secrets", "--dry-run", "--from-offsite",
+            "--skip-media", "--keep-media", "--clear-leave-out", "--no-wait", "--full", "--offsite", "--no-offsite", "--enabled", "--disabled"].to_vec().contains(flag)
         if is_switch && has_value { a.error = "${flag} takes no value"; return a }
         if !is_switch && !has_value {
             if i >= args.len() { a.error = "${flag} needs a value"; return a }
@@ -113,10 +164,40 @@ pub fn parse(args: Vec<str>) -> Args {
             if number == 0u64 || number > 9u64 { a.error = "--level must be a number from 1 to 9"; return a }
             a.level = number
         }
-        else if flag == "--quiesce" { allowed = "auto|live|pause|stop"; a.quiesce = value.clone() }
+        else if flag == "--quiesce" { allowed = if a.cmd == "settings" || a.cmd == "schedule" { "auto|live|pause|stop|default" } else { "auto|live|pause|stop" }; a.quiesce = value.clone() }
         else if flag == "--mode" { allowed = "sandbox|compose|direct"; a.mode = value.clone() }
         else if flag == "--db" { allowed = "auto|files|dump"; a.db = value.clone() }
-        else if flag == "--image" { allowed = "auto|backup"; a.image = value.clone() }
+        else if flag == "--image" { allowed = if a.cmd == "restore" { "auto|backup" } else { "auto|always|never|default" }; a.image = value.clone() }
+        else if flag == "--exclude" || flag == "--include" {
+            let .Some(m) = mount_name(value) else { a.error = "${flag} needs the path of a mount in the container, /path or container:/path"; return a }
+            if flag == "--exclude" { a.exclude.push(m) } else { a.include.push(m) }
+        }
+        else if flag == "--leave-out" {
+            if value.trim().is_empty() { a.error = "--leave-out needs a pattern such as cache/ or *.log"; return a }
+            a.leave_out.push(value.trim())
+        }
+        else if flag == "--cron" || flag == "--every" || flag == "--schedule" {
+            if !a.when.is_empty() { a.error = "Say only once when the job runs"; return a }
+            let is_interval = ddd.state.parse_interval_secs(value) is .Some(_)
+            if flag == "--cron" && is_interval { a.error = "--cron needs a cron expression such as '0 3 * * *'. For an interval use --every"; return a }
+            if flag == "--every" && !is_interval { a.error = "--every needs an interval such as 6h or daily. For a cron expression use --cron"; return a }
+            if value.trim().is_empty() { a.error = "${flag} needs a value"; return a }
+            a.when = value.trim()
+        }
+        else if flag == "--id" {
+            if value.is_empty() { a.error = "--id needs a value"; return a }
+            a.id = value.clone()
+        }
+        else if flag == "--skip" {
+            if !is_target(value) { a.error = "'${value}' ${TARGET_HELP}"; return a }
+            a.skip.push(value.clone())
+        }
+        else if flag == "--retries" || flag == "--keep" || (flag.starts_with("--keep-") && flag != "--keep-media") {
+            let given: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch { _ => .None }
+            let .Some(n) = given else { a.error = "${flag} needs a number"; return a }
+            if flag == "--retries" { a.retries = n } else { a.keep.push((flag.clone(), n)) }
+        }
+        else if flag == "--ping-url" { a.ping_url = value.trim() }
         else if flag == "--folders" { allowed = "auto|original|volumes"; a.folders = value.clone() }
         else if flag == "--if-one-fails" { allowed = "auto|undo|keep"; a.if_one_fails = value.clone() }
         else if flag == "--name" { a.name = value.clone() }
@@ -150,6 +231,9 @@ pub fn parse(args: Vec<str>) -> Args {
             else if a.from_offsite == (n == 2u64) || n > 2u64 { a.error = "Name one file, - for the standard input, or use --from-offsite" }
         } else { a.error = "Say export or import" }
     }
+    if a.error.is_empty() && a.cmd == "containers" && n > 0u64 { a.error = "ddd containers does not know what to do with '${a.pos[0u64]}'" }
+    if a.error.is_empty() && a.cmd == "settings" { a.error = settings_mistake(mut a) }
+    if a.error.is_empty() && a.cmd == "schedule" { a.error = schedule_mistake(a) }
     if a.cmd == "restore" {
         if n != 1u64 { a.error = "Name one archive" }
         else if !a.files.is_empty() && a.services.len() > 1u64 { a.error = "Files come from one service at a time" }
@@ -157,6 +241,126 @@ pub fn parse(args: Vec<str>) -> Args {
         else if a.mode == "direct" && !a.name.is_empty() { a.error = "--mode direct keeps the original name" }
     }
     a
+}
+
+/// What is wrong with a `ddd settings` command; empty when nothing is. Puts in the `get` that may be left out.
+fn settings_mistake(mut a: Args) -> str {
+    if a.pos.is_empty() || a.pos[0u64].contains(":") {
+        let words = ["get"].to_vec()
+        for p in a.pos { words.push(p.clone()) }
+        a.pos = move words
+    }
+    let form = a.pos[0u64].clone()
+    if !["get", "set", "reset"].to_vec().contains(form) { return "Say get, set or reset" }
+    for f in a.given { if !form_knows("settings", form, f) && !["--sock", "--backup-dir", "--worker-image", "--backup-source"].to_vec().contains(f) { return "ddd settings ${form} has no option ${f}" } }
+    if a.pos.len() > 2u64 || (form != "get" && a.pos.len() != 2u64) { return "Name one target, stack:<name> or container:<name>" }
+    if a.pos.len() == 2u64 && !is_target(a.pos[1u64]) { return "'${a.pos[1u64]}' ${TARGET_HELP}" }
+    if form != "set" { return "" }
+    let asked = false
+    for f in SETTINGS_SET.split(" ") { if a.has(f) { asked = true } }
+    if !asked { return "Say what to change" }
+    if a.has("--skip-media") && a.has("--keep-media") { return "Use --skip-media or --keep-media, not both" }
+    for m in a.include { if a.exclude.contains(m) { return "${m} cannot be both left out and included" } }
+    ddd.state.container_settings_error(changed_settings(ddd.state.ContainerSettings { target: a.pos[1u64].clone() }, a, []))
+}
+
+fn schedule_mistake(a: Args) -> str {
+    let form = if a.pos.is_empty() { "" } else { a.pos[0u64].clone() }
+    if !["list", "add", "set", "rm", "run"].to_vec().contains(form) { return "Say list, add, set, rm or run" }
+    for f in a.given { if !form_knows("schedule", form, f) && !["--sock", "--backup-dir", "--worker-image", "--backup-source"].to_vec().contains(f) { return "ddd schedule ${form} has no option ${f}" } }
+    let n = a.pos.len()
+    if form == "list" { return if n > 1u64 { "ddd schedule list does not know what to do with '${a.pos[1u64]}'" } else { "" } }
+    if form == "rm" || form == "run" { return if n != 2u64 { "Name the id of one job, as 'ddd schedule list' shows it" } else { "" } }
+    for i in 1u64..n { if !is_target(a.pos[i]) { return "'${a.pos[i]}' ${TARGET_HELP}" } }
+    if a.all && n > 1u64 { return "Name targets or use --all, not both" }
+    if !a.skip.is_empty() && !a.all { return "--skip belongs to --all" }
+    for (x, y) in [("--changes", "--full"), ("--offsite", "--no-offsite"), ("--enabled", "--disabled")] { if a.has(x) && a.has(y) { return "Use ${x} or ${y}, not both" } }
+    // Whether something is missing depends on the job that is there. What is given must be right in any case.
+    ddd.state.schedule_error(changed_schedule(ddd.state.ScheduleItem { id: "", target_kind: "all", schedule: "6h" }, a))
+}
+
+fn or_none(choice: str) -> str { if choice == "default" { "" } else { choice.clone() } }
+
+/// The settings of a container or stack after `ddd settings set`. `media` are the media mounts that were found on it.
+/// What the command does not name stays as it is.
+pub fn changed_settings(old: ddd.state.ContainerSettings, a: Args, media: Vec<str>) -> ddd.state.ContainerSettings {
+    let s = old.clone()
+    for m in a.include { s.exclude.retain { (x: str) -> bool => !brings_back(s.target, m, x) } }
+    for list in [media.clone(), a.exclude.clone()] { for m in list { if !s.exclude.contains(m) { s.exclude.push(m.clone()) } } }
+    if a.has("--clear-leave-out") { s.leave_out = [] }
+    for p in a.leave_out { if !s.leave_out.contains(p) { s.leave_out.push(p.clone()) } }
+    if a.has("--keep-media") { s.media_ok = true }
+    if a.has("--skip-media") { s.media_ok = false }
+    if a.has("--quiesce") { s.quiesce_mode = or_none(a.quiesce) }
+    if a.has("--image") { s.include_image = or_none(a.image) }
+    s
+}
+
+/// Does including `asked` end the exclusion `excluded`? A path alone means that path in every container of a stack.
+fn brings_back(target: str, asked: str, excluded: str) -> bool {
+    if asked == excluded { return true }
+    if asked.starts_with("/") { return excluded.ends_with(":${asked}") }
+    let (kind, name) = ddd.state.split_target(target)
+    kind == "container" && asked == "${name}:${excluded}"
+}
+
+/// The mounts of a target that hold media and are not left out yet, as the settings name them. None when it is not there.
+pub fn media_mounts(snap: ddd.orchestrator.DiscoverySnapshot, target: str, excluded: Vec<str>) -> Option<Vec<str>> {
+    let there = containers_of(snap, target)
+    if there.is_empty() { return .None }
+    let out = Vec.new<str>()
+    for c in there {
+        for m in c.mount_details {
+            if !m.looks_like_media || ddd.orchestrator.is_excluded(excluded, c.name, m.destination) { continue }
+            let name = if target.starts_with("stack:") { "${c.name}:${m.destination}" } else { m.destination.clone() }
+            if !out.contains(name) { out.push(name) }
+        }
+    }
+    .Some(out)
+}
+
+fn containers_of(snap: ddd.orchestrator.DiscoverySnapshot, target: str) -> Vec<ddd.orchestrator.DiscoveredContainer> {
+    let (kind, name) = ddd.state.split_target(target)
+    let out = Vec.new<ddd.orchestrator.DiscoveredContainer>()
+    for st in snap.stacks { for c in st.containers { if (if kind == "stack" { st.name == name } else { c.name == name }) { out.push(c.clone()) } } }
+    if kind == "container" { for c in snap.standalone { if c.name == name { out.push(c.clone()) } } }
+    out
+}
+
+/// A job after `ddd schedule add` or `set`. What the command does not name stays as it is.
+pub fn changed_schedule(old: ddd.state.ScheduleItem, a: Args) -> ddd.state.ScheduleItem {
+    let s = old.clone()
+    if a.has("--name") { s.name = a.name.trim() }
+    if !a.when.is_empty() { s.schedule = a.when.clone() }
+    let targets = Vec.new<str>()
+    for i in 1u64..a.pos.len() { if !targets.contains(a.pos[i]) { targets.push(a.pos[i].clone()) } }
+    if a.all || !targets.is_empty() {
+        s.target_kind = if a.all { "all" } else { "list" }
+        s.target_name = ""
+        s.targets = targets.clone()
+        s.skip = a.skip.clone()
+        if targets.len() == 1u64 {
+            let (kind, name) = ddd.state.split_target(targets[0u64])
+            s.target_kind = kind
+            s.target_name = name
+            s.targets = []
+        }
+    }
+    for (flag, n) in a.keep {
+        if flag == "--keep" { s.keep_last = n } else if flag == "--keep-daily" { s.keep_daily = n } else if flag == "--keep-weekly" { s.keep_weekly = n }
+        else if flag == "--keep-monthly" { s.keep_monthly = n } else { s.keep_yearly = n }
+    }
+    if a.has("--changes") { s.style = "changes" }
+    if a.has("--full") { s.style = "" }
+    if a.has("--retries") { s.retries = a.retries }
+    if a.has("--quiesce") { s.quiesce_mode = or_none(a.quiesce) }
+    if a.has("--image") { s.include_image = or_none(a.image) }
+    if a.has("--offsite") { s.offsite = true }
+    if a.has("--no-offsite") { s.offsite = false }
+    if a.has("--ping-url") { s.ping_url = a.ping_url.clone() }
+    if a.has("--enabled") { s.enabled = true }
+    if a.has("--disabled") { s.enabled = false }
+    s
 }
 
 pub fn help_text(cmd: str) -> str {
@@ -176,13 +380,22 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "llms" {
         return "ddd llms\n\nPrint the guide for AI agents and scripts: how to set DDD up, the REST API and the MCP tools. The same text as GET /llms.txt.\nIt needs no Docker, no backup folder and no login.${shared}"
     }
+    if cmd == "containers" {
+        return "ddd containers [--json]\n\nThe stacks and containers that Docker has now, with their state, database, mounts and saved backup settings.\n[media] marks a mount that looks like media or downloads, [left out] one that the settings leave out.\nCommands around a backup are shown as ********.${shared}"
+    }
+    if cmd == "settings" {
+        return "ddd settings [get] [<target>] [--json]\nddd settings set <target> [options] [--json]\nddd settings reset <target> [--json]\n\nHow a stack or container is backed up. Every backup of it follows these settings: jobs, and those started by hand.\n<target> is stack:<name> or container:<name>. `set` changes only what it names; `reset` forgets everything.\n\n  --skip-media           leave out the mounts that look like media or downloads, as `ddd containers` marks them\n  --keep-media           the media is wanted in the backup; the web page stops asking\n  --exclude <mount>      leave out a mount: /path, or container:/path in a stack (can be repeated)\n  --include <mount>      no longer leave it out (can be repeated)\n  --leave-out <pattern>  leave out files and folders in the mounts, as in a .gitignore: cache/, *.log (can be repeated)\n  --clear-leave-out      forget all patterns, before those of this command are added\n  --quiesce <how>        auto, live, pause or stop; default for no wish\n  --image <when>         save the image itself: auto, always or never; default for no wish\n\nExamples:\n  ddd settings set stack:media --skip-media --leave-out cache/\n  ddd settings set container:web --exclude /cache --quiesce stop\n\nCommands around a backup are shown as ********. They are set in the web page or with POST /api/container-settings.${shared}"
+    }
+    if cmd == "schedule" {
+        return "ddd schedule list [--json]\nddd schedule add | set [options] [<target>...] [--json]\nddd schedule rm <id> [--json]\nddd schedule run <id> [--no-wait] [--json]\n\nScheduled backup jobs. A running DDD takes over a change within seconds; without one it waits for the next start.\n<target> is stack:<name> or container:<name>. `add` and `set` do the same: with the id of a job they change what they\nname, else they make a new job.\n\n  --id <id>              the job to change, or the id of a new one\n  --name <name>          what to call it\n  --cron <expr>          when: 5 fields such as '0 3 * * *', in the time zone of TZ\n  --every <interval>     when: 6h, 30m, daily. The first run begins at once\n  --schedule <expr>      when: either of these\n  --all                  everything, also what is added later\n  --skip <target>        except this one (can be repeated)\n  --keep <n>             the newest n backups of each target (default 7)\n  --keep-daily <n>       also the newest of each of the last n days; the same with --keep-weekly, --keep-monthly, --keep-yearly\n  --changes | --full     only what changed since the last full backup, or all of it (default)\n  --retries <0-5>        how often what failed is tried again (default 2)\n  --quiesce <how>        auto, live, pause or stop; default for that of each container\n  --image <when>         auto, always or never; default for that of each container\n  --no-offsite | --offsite   keep the backups here, or copy them to the offsite storage (default)\n  --ping-url <url>       tell a monitor how each run went; empty for none\n  --disabled | --enabled\n\nThere is no --exclude here: what to leave out of a stack or container belongs into `ddd settings`, so that every backup\nof it, scheduled or not, leaves it out.\n\n`run` starts a job now and waits for its result, also when no DDD server is running.\n  --no-wait              only start it; needs a running server\n\nExamples:\n  ddd schedule add --name Nightly --cron '0 3 * * *' --all --skip stack:media --keep 7 --keep-weekly 4\n  ddd schedule set --id <id> --keep 14\n\nThe address of a monitor is shown as ********.${shared}"
+    }
     if cmd == "verify" {
         return "ddd verify <archive>... | --all [--json]\n\nRead archives and check every file against its SHA-256, with the full backup a small one builds on.${shared}"
     }
     if cmd == "restore" {
         return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
     }
-    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
+    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers                   what Docker has now, with mounts and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
 }
 
 /// Does the server on this computer answer? That is all it says: a backup that failed is no reason for Docker or its
@@ -407,13 +620,292 @@ fn config(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.D
     if r.ok { 0u8 } else { 1u8 }
 }
 
+/// Say why it did not work.
+fn refuse(a: Args, why: str) -> u8 needs { std.sys.Stdio } {
+    if a.json { say(ddd.config.error_json(why)) } else { complain(printable(why)) }
+    1u8
+}
+
+fn look_at_docker(ctx: ddd.mcp.McpContext) -> Option<ddd.orchestrator.DiscoverySnapshot> needs { std.sys.Net } {
+    try { .Some(ddd.orchestrator.discover_containers(ctx.sock_path, ctx.self_cfg)?) } catch { _ => .None }
+}
+
+const NO_DOCKER: str = "Docker does not answer. Is /var/run/docker.sock mounted?"
+
+/// The settings of a container or stack in one line.
+pub fn settings_line(s: ddd.state.ContainerSettings) -> str {
+    let out = Vec.new<str>()
+    if !s.exclude.is_empty() { out.push("leaves out ${std.text.join(s.exclude, ", ")}") }
+    if !s.leave_out.is_empty() { out.push("patterns ${std.text.join(s.leave_out, ", ")}") }
+    if !s.quiesce_mode.is_empty() { out.push("quiesce ${s.quiesce_mode}") }
+    if !s.include_image.is_empty() { out.push("image ${s.include_image}") }
+    if !s.pre_exec.is_empty() || !s.post_exec.is_empty() { out.push("runs commands around a backup") }
+    if s.media_ok { out.push("media is wanted") }
+    if out.is_empty() { "nothing set" } else { printable(std.text.join(out, "; ")) }
+}
+
+fn settings_of(all: Vec<ddd.state.ContainerSettings>, target: str) -> ddd.state.ContainerSettings {
+    for s in all { if s.target == target { return s.clone() } }
+    ddd.state.ContainerSettings { target: target.clone() }
+}
+
+fn show_container(c: ddd.orchestrator.DiscoveredContainer, all: Vec<ddd.state.ContainerSettings>, indent: str) needs { std.sys.Stdio } {
+    let is_set = false
+    for s in all { if s.target == "container:${c.name}" { is_set = true } }
+    say("${indent}container:${c.name}  ${c.state}  ${printable(c.image)}${if c.db_type.is_empty() { "" } else { "  [${c.db_type}]" }}${if c.is_self { "  [this DDD]" } else { "" }}")
+    if is_set { say("${indent}  settings: ${settings_line(settings_of(all, "container:${c.name}"))}") }
+    let off = settings_of(all, "container:${c.name}").exclude
+    if !c.stack_name.is_empty() { for x in settings_of(all, "stack:${c.stack_name}").exclude { off.push(x.clone()) } }
+    for m in c.mount_details {
+        say("${indent}  ${m.mount_type}  ${printable(m.source)} -> ${printable(m.destination)}${if m.read_only { "  [read-only]" } else { "" }}${if m.looks_like_media { "  [media]" } else { "" }}${if ddd.orchestrator.is_excluded(off, c.name, m.destination) { "  [left out]" } else { "" }}")
+    }
+}
+
+fn containers(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let .Some(snap) = look_at_docker(ctx) else { return refuse(a, NO_DOCKER) }
+    let all = ddd.state.containers_without_secrets(ddd.state.load_container_settings(ctx.backup_dir))
+    if a.json {
+        say("{\"ok\":true,\"total_containers\":${snap.total_containers},\"stacks\":${std.json.encode(snap.stacks)},\"standalone\":${std.json.encode(snap.standalone)},\"container_settings\":${std.json.encode(all)}}")
+        return 0u8
+    }
+    if snap.stacks.is_empty() && snap.standalone.is_empty() { say("Docker has no containers") }
+    for st in snap.stacks {
+        say("stack:${printable(st.name)}")
+        for s in all { if s.target == "stack:${st.name}" { say("  settings: ${settings_line(s)}") } }
+        for c in st.containers { show_container(c, all, "  ") }
+    }
+    for c in snap.standalone { show_container(c, all, "") }
+    0u8
+}
+
+fn settings_json(all: Vec<ddd.state.ContainerSettings>, target: str, notes: Vec<str>) -> str {
+    let saved = false
+    for s in all { if s.target == target { saved = true } }
+    "{\"ok\":true,\"target\":${std.json.encode(target)},\"saved\":${if saved { "true" } else { "false" }},\"settings\":${std.json.encode(settings_of(all, target))},\"notes\":${std.json.encode(notes)}}"
+}
+
+fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let dir = ctx.backup_dir.clone()
+    let form = a.pos[0u64].clone()
+    let target = if a.pos.len() > 1u64 { a.pos[1u64].clone() } else { "" }
+    let notes = Vec.new<str>()
+    if form != "get" {
+        let before = settings_of(ddd.state.load_container_settings(dir), target)
+        let next = ddd.state.ContainerSettings { target: target.clone() }
+        if form == "set" {
+            let media: Vec<str> = []
+            match look_at_docker(ctx) {
+                .Some(snap) => {
+                    let left_out = changed_settings(before, a, []).exclude
+                    match media_mounts(snap, target, left_out) {
+                        .Some(found) => {
+                            if a.has("--skip-media") { if found.is_empty() { notes.push("${target} has no other mounts that look like media or downloads") } else { media = found } }
+                            let there = containers_of(snap, target)
+                            for x in a.exclude {
+                                let known = false
+                                for c in there { for m in c.mount_details { if ddd.orchestrator.is_excluded([x.clone()].to_vec(), c.name, m.destination) { known = true } } }
+                                if !known { notes.push("${target} has no mount ${x} right now") }
+                            }
+                        }
+                        .None => {
+                            if a.has("--skip-media") { return refuse(a, "There is no ${target} right now, so its media cannot be found. Name the mounts with --exclude") }
+                            notes.push("There is no ${target} right now")
+                        }
+                    }
+                }
+                .None => { if a.has("--skip-media") { return refuse(a, NO_DOCKER) } }
+            }
+            next = changed_settings(before, a, media)
+            for m in a.include {
+                let ended = false
+                for x in before.exclude { if brings_back(target, m, x) { ended = true } }
+                if !ended { notes.push("${m} was not left out by the settings of ${target}") }
+            }
+        }
+        let bad = ddd.state.save_container_settings(dir, next)
+        ddd.mcp.record_audit(ctx, "container_settings", target, bad.is_empty(), if !bad.is_empty() { bad.clone() } else if form == "reset" { "Backup settings forgotten" } else { "Backup settings changed" })
+        if !bad.is_empty() { return refuse(a, bad) }
+    }
+    let all = ddd.state.containers_without_secrets(ddd.state.load_container_settings(dir))
+    if a.json { say(if target.is_empty() { "{\"ok\":true,\"settings\":${std.json.encode(all)}}" } else { settings_json(all, target, notes) }); return 0u8 }
+    if target.is_empty() {
+        if all.is_empty() { say("No container or stack has settings of its own") }
+        for s in all { say("${printable(s.target)}  ${settings_line(s)}") }
+    } else { say("${target}  ${settings_line(settings_of(all, target))}") }
+    told(notes)
+    0u8
+}
+
+/// The jobs as they are shown. Whoever knows the address of a monitor can use it.
+fn shown_jobs(items: Vec<ddd.state.ScheduleItem>) -> Vec<ddd.state.ScheduleItem> {
+    let out = items.clone()
+    for s in mut out { if !s.ping_url.is_empty() { s.ping_url = ddd.notify.KEPT } }
+    out
+}
+
+fn covers(s: ddd.state.ScheduleItem) -> str {
+    if s.target_kind == "all" { return "everything${if s.skip.is_empty() { "" } else { " except ${std.text.join(s.skip, ", ")}" }}" }
+    if s.target_kind == "list" { std.text.join(s.targets, ", ") } else { "${s.target_kind}:${s.target_name}" }
+}
+
+fn keeps_line(s: ddd.state.ScheduleItem) -> str {
+    let out = Vec.new<str>()
+    for (n, what) in [(s.keep_last, "newest"), (s.keep_daily, "daily"), (s.keep_weekly, "weekly"), (s.keep_monthly, "monthly"), (s.keep_yearly, "yearly")] { if n > 0u64 { out.push("${n} ${what}") } }
+    if out.is_empty() { "keeps everything" } else { "keeps ${std.text.join(out, ", ")}" }
+}
+
+fn show_job(s: ddd.state.ScheduleItem, next: u64) needs { std.sys.Stdio } {
+    say("${printable(s.id)}  ${printable(ddd.state.job_title(s))}${if s.enabled { "" } else { "  [disabled]" }}")
+    say("  ${printable(covers(s))}")
+    say("  ${printable(s.schedule)}, ${keeps_line(s)}${if s.style == "changes" { ", only changes" } else { "" }}${if next > 0u64 { ", next ${ddd.posix.format_epoch_iso(next)}" } else { "" }}")
+    let last = if s.last_status.is_empty() { "never" } else if s.last_run_epoch == 0u64 { s.last_status.clone() } else { "${ddd.posix.format_epoch_iso(s.last_run_epoch)} ${s.last_status}" }
+    say("  last run: ${last}${if s.last_error.is_empty() { "" } else { ": ${printable(s.last_error)}" }}")
+    if !s.exclude.is_empty() || !s.leave_out.is_empty() {
+        let own = s.exclude.clone()
+        for p in s.leave_out { own.push(p.clone()) }
+        say("  only this job leaves out ${printable(std.text.join(own, ", "))}")
+    }
+}
+
+fn job_with(items: Vec<ddd.state.ScheduleItem>, id: str) -> Option<ddd.state.ScheduleItem> {
+    for s in items { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+fn save_job(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let old = job_with(ddd.state.load_schedules(ctx.backup_dir), a.id)
+    let item = match old { .Some(o) => changed_schedule(o, a), .None => changed_schedule(ddd.state.ScheduleItem { id: a.id.clone(), target_kind: "", schedule: "" }, a) }
+    if old is .None {
+        // The rest of the command line was looked at before.
+        let missing = if !a.id.is_empty() && !ddd.config.is_plain_id(a.id) { "An id has at most 80 letters, digits, - and _" }
+            else if item.target_kind.is_empty() { "Name what to back up: stack:<name>, container:<name> or --all" }
+            else if item.schedule.is_empty() { "Say when the job runs, with --cron or --every" } else { "" }
+        if !missing.is_empty() {
+            let _ = refuse(a, if a.id.is_empty() { missing } else { "There is no job '${a.id}' yet. ${missing}" })
+            return 2u8
+        }
+        if item.id.is_empty() { item.id = "sch_${ddd.posix.now_epoch_secs()}_${std.perf.now_ns() % 10000u64}" }
+    }
+    let bad = ddd.state.schedule_error(item)
+    if !bad.is_empty() { return refuse(a, bad) }
+    let (_, saved) = ddd.state.ask_for_change(ctx.backup_dir, ddd.state.JobChange { add: [item.clone()].to_vec() }, PATIENCE)
+    ddd.mcp.record_audit(ctx, "schedule_save", ddd.state.job_title(item), saved, "schedule=${item.schedule}")
+    if !saved { return refuse(a, "The job could not be saved. Is the backup folder writable?") }
+    let now = shown_jobs([job_with(ddd.state.load_schedules(ctx.backup_dir), item.id) ?? item.clone()].to_vec())[0u64].clone()
+    let warning = ddd.server.joined_notes(ddd.server.target_warning(ctx.sock_path, ctx.self_cfg, item), ddd.server.own_exclusions_hint(item))
+    if a.json { say("{\"ok\":true,\"created\":${if old is .None { "true" } else { "false" }},\"schedule\":${std.json.encode(now)},\"warning\":${std.json.encode(warning)}}"); return 0u8 }
+    say(if old is .None { "Added" } else { "Changed" })
+    show_job(now, 0u64)
+    if !warning.is_empty() { say("Note: ${printable(warning)}") }
+    0u8
+}
+
+/// How long to wait for the server, in tenths of a second.
+const PATIENCE: u64 = 100u64
+
+/// What a job that covers several targets says about each.
+@derive(std.Json)
+struct RunParts { targets: Vec<RunPart> = [] }
+
+@derive(std.Json)
+struct RunPart { name: str = "", status: str = "", error: str = "", archive_name: str = "" }
+
+fn tell_result(a: Args, job: ddd.state.JobRecord) -> u8 needs { std.sys.Stdio } {
+    let (code, _, body) = ddd.server.waited_answer(job.id, .Some(job.clone()))
+    let ok = code == 200u64
+    if a.json { say(body); return if ok { 0u8 } else { 1u8 } }
+    let parts = try { std.json.decode<RunParts>(job.result_json)?.targets } catch { _ => [] }
+    for p in parts { say("  ${pad(p.status, 9u64)} ${printable(p.name)}  ${printable(if p.archive_name.is_empty() { p.error.clone() } else { p.archive_name.clone() })}") }
+    if !job.archive_name.is_empty() { say("  ${printable(job.archive_name)}") }
+    if ok { say("The job '${printable(job.target)}' is complete${if job.error.is_empty() { "" } else { ", but: ${printable(job.error)}" }}"); return 0u8 }
+    complain("The job '${printable(job.target)}' ${if job.status == "cancelled" { "was cancelled" } else { "failed: ${printable(job.error)}" }}")
+    1u8
+}
+
+/// Wait for a job of the server, which knows best how it stands.
+fn follow(a: Args, dir: str, jid: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (silent, stage): (u64, str) = (0u64, "")
+    while true {
+        match ddd.state.ask_about_run(dir, ddd.state.RunAsk { job: jid.clone() }, PATIENCE) {
+            .Ok(r) => {
+                silent = 0u64
+                if r.job.is_empty() { return refuse(a, "DDD was started anew and no longer knows how ${jid} stands. See 'ddd schedule list'") }
+                let j = r.job[0u64].clone()
+                if ddd.server.is_over(j) { return tell_result(a, j) }
+                if !a.json && j.stage != stage { complain(printable(j.stage)) }
+                stage = j.stage.clone()
+            }
+            .Err(_) => {
+                silent = silent + 1u64
+                if silent == 3u64 { return refuse(a, "DDD no longer answers. ${jid} may have been cut off. See 'ddd schedule list'") }
+            }
+        }
+        std.sys.Clock.sleep(std.time.seconds(1i64))
+    }
+    1u8
+}
+
+fn run_job(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: str) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let id = a.pos[1u64].clone()
+    match ddd.state.ask_about_run(ctx.backup_dir, ddd.state.RunAsk { run: id.clone() }, PATIENCE) {
+        .Ok(r) => {
+            if !r.error.is_empty() { return refuse(a, r.error) }
+            if !a.has("--no-wait") { return follow(a, ctx.backup_dir, r.job_id) }
+            say(if a.json { "{\"ok\":true,\"job_id\":${std.json.encode(r.job_id)}}" } else { "Started ${r.job_id}" })
+            0u8
+        }
+        .Err(why) => {
+            if why is ddd.state.Unheard.Lost { return refuse(a, "The request could not be handed to DDD, or got no answer. See 'ddd schedule list'") }
+            if a.has("--no-wait") { return refuse(a, "No DDD server is running that could do this. Leave out --no-wait to run the job in this command") }
+            if !a.json { complain("No DDD server is running, so this command runs the job itself") }
+            let self_cfg = ddd.docker_api.discover_self_config(ctx.sock_path, ctx.backup_dir, worker_image, backup_source)
+            let unmounted = ddd.mount_guard.problem(self_cfg)
+            if !unmounted.is_empty() { return refuse(a, unmounted) }
+            // So that a DDD that starts now leaves alone what this command makes.
+            let work = ddd.restore.begin_work(ctx.backup_dir)
+            defer ddd.restore.end_turn(work)
+            match ddd.server.run_schedule_here(ctx.sock_path, self_cfg, ctx.backup_dir, ctx.place, id) { .Ok(job) => tell_result(a, job), .Err(e) => refuse(a, e) }
+        }
+    }
+}
+
+fn schedule(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: str) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let form = a.pos[0u64].clone()
+    if form == "add" || form == "set" { return save_job(a, ctx) }
+    if form == "run" { return run_job(a, ctx, worker_image, backup_source) }
+    if form == "rm" {
+        let id = a.pos[1u64].clone()
+        let (found, saved) = ddd.state.ask_for_change(ctx.backup_dir, ddd.state.JobChange { delete: id.clone() }, PATIENCE)
+        let bad = if !found { "There is no job '${id}'" } else if !saved { "The change could not be saved. Is the backup folder writable?" } else { "" }
+        ddd.mcp.record_audit(ctx, "schedule_delete", id, bad.is_empty(), if bad.is_empty() { "deleted" } else { bad.clone() })
+        if !bad.is_empty() { return refuse(a, bad) }
+        say(if a.json { "{\"ok\":true,\"id\":${std.json.encode(id)}}" } else { "Deleted ${printable(id)}. Its backups stay" })
+        return 0u8
+    }
+    let items = shown_jobs(ddd.state.load_schedules(ctx.backup_dir))
+    let zone = ddd.zones.find(std.sys.Env.var("TZ") ?? "") ?? ddd.zones.Zone.utc()
+    let now_s = ddd.posix.now_epoch_secs()
+    let next = Map.new<str, u64>()
+    for s in items { next.insert(s.id.clone(), ddd.state.next_run(s, now_s, zone)) }
+    if a.json {
+        say("{\"ok\":true,\"timezone\":${std.json.encode(zone.name)},\"schedules\":${std.json.encode(items)},\"next_runs\":${std.json.encode(next)},\"problems\":${std.json.encode(ddd.state.schedule_problems(items, now_s))}}")
+        return 0u8
+    }
+    if items.is_empty() { say("There are no scheduled jobs") }
+    for s in items { show_job(s, ddd.state.next_run(s, now_s, zone)) }
+    0u8
+}
+
 /// Everything but `worker`, `serve`, `mcp`, `keygen` and `version`.
 pub fn run(a: Args, sock_path: str, backup_dir: str, worker_image: str, backup_source: str) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    // None of these needs Docker.
-    let self_cfg = if a.cmd == "list" || a.cmd == "verify" || a.cmd == "config" { ddd.docker_api.SelfMountConfig { backup_dir: backup_dir.clone(), ca_file: (std.sys.Env.var("DDD_CA_FILE") ?? "").trim(), expect_marker: ddd.mount_guard.expects_marker(backup_dir, ddd.mount_guard.MEMORY, ddd.mount_guard.is_on(std.sys.Env.var("DDD_REQUIRE_MOUNT_MARKER") ?? "")), no_mount: ddd.mount_guard.nothing_mounted(backup_dir) } } else { ddd.docker_api.discover_self_config(sock_path, backup_dir, worker_image, backup_source) }
+    // None of these needs to know which container this is.
+    let self_cfg = if ["list", "verify", "config", "settings", "schedule"].to_vec().contains(a.cmd) { ddd.docker_api.SelfMountConfig { backup_dir: backup_dir.clone(), ca_file: (std.sys.Env.var("DDD_CA_FILE") ?? "").trim(), expect_marker: ddd.mount_guard.expects_marker(backup_dir, ddd.mount_guard.MEMORY, ddd.mount_guard.is_on(std.sys.Env.var("DDD_REQUIRE_MOUNT_MARKER") ?? "")), no_mount: ddd.mount_guard.nothing_mounted(backup_dir) } } else { ddd.docker_api.discover_self_config(sock_path, backup_dir, worker_image, backup_source) }
     let ctx = ddd.mcp.McpContext { sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), role: ddd.auth.AuthRole.Full, place: ddd.offsite.Place.from_env(self_cfg.ca_file), actor: "cli" }
     let unmounted = ddd.mount_guard.problem(self_cfg)
     if !unmounted.is_empty() { complain(unmounted); return 1u8 }
+    if a.cmd == "containers" { return containers(a, ctx) }
+    if a.cmd == "settings" { return settings(a, ctx) }
+    if a.cmd == "schedule" { return schedule(a, ctx, worker_image, backup_source) }
     // So that a DDD that starts now leaves alone what this command makes.
     let work = ddd.restore.begin_work(backup_dir)
     defer ddd.restore.end_turn(work)

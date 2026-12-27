@@ -177,6 +177,7 @@ def run():
     said = docker("run", "--rm", "--network", "none", IMAGE, "llms")
     check("ddd llms prints it without Docker or a backup folder", said.returncode == 0 and said.stdout.strip() == seen[1].decode().strip(), (said.returncode, said.stdout[:200], said.stderr))
     check("ddd llms takes nothing else", all(docker("run", "--rm", IMAGE, "llms", x).returncode == 2 for x in ("now", "--nope")))
+    check("A mistyped command changes nothing", all(docker("run", "--rm", IMAGE, *x.split()).returncode == 2 for x in ("containers --nope", "settings set web --skip-media", "settings set stack:a --exclude tv", "schedule add --all --every soon", "schedule add --all --every 6h --exclude /tv", "schedule rm")))
     for method, path in (("GET", "/api/containers"), ("GET", "/metrics"), ("POST", "/mcp"), ("POST", "/llms.txt"), ("GET", "/llms.txt/")):
         check(f"{method} {path} still needs a login", (s := call(LOCKED, method, path, None if method == "GET" else b"{}")[0]) == 401, s)
     s = call(LOCKED, "POST", "/api/auth/login", b'{"password":"right-password"}', Origin="http://evil.example")[0]
