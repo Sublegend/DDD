@@ -56,6 +56,14 @@ docker run -d \
 
 Open **`http://localhost:8080`** — running containers and Compose stacks appear immediately.
 
+Or set it up from the command line, without a password — the quickest path for scripts and AI agents ([details](docs/cli-and-mcp.md#set-up-from-the-command-line)):
+
+```bash
+docker exec ddd /ddd containers                                   # what is there; [media] marks bulk folders
+docker exec ddd /ddd settings set stack:media --skip-media        # leave media out of every backup
+docker exec ddd /ddd schedule add --name Nightly --cron "0 3 * * *" --all --keep 7
+```
+
 > [!IMPORTANT]
 > Port `8080` binds to `127.0.0.1` by default because DDD mounts `/var/run/docker.sock`. Set `DDD_PASSWORD` (and/or `DDD_API_TOKEN`) **before** exposing DDD to your network.
 
@@ -190,7 +198,7 @@ Read-back SHA-256 verification on every backup, monthly re-checks, and isolated 
 Alerts via ntfy, Gotify, Apprise, Discord, Slack, Telegram & more; Healthchecks.io / Uptime Kuma heartbeats; native `/metrics`. [Details →](docs/monitoring.md)
 
 **CLI, REST API & Built-In MCP**
-Full `/ddd` CLI with `--json`, synchronous `?wait=true` REST, agent docs via `/llms.txt` or `ddd llms`, and a safety-tiered MCP server over HTTP or stdio. [Details →](docs/cli-and-mcp.md)
+Full `/ddd` CLI with `--json` — discover, configure and schedule with `ddd containers`, `ddd settings` and `ddd schedule` — plus synchronous `?wait=true` REST, agent docs via `/llms.txt` or `ddd llms`, and a safety-tiered MCP server over HTTP or stdio. [Details →](docs/cli-and-mcp.md)
 
 </td>
 </tr>
@@ -243,7 +251,7 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 | [Backups, Databases & Hooks](docs/backups.md) | Settings vs jobs vs one-off backups, DB strategies, incremental backups, saved images, exclusions, hooks, jobs & retention |
 | [Guided Restore & Moving Hosts](docs/restore.md) | Restore Wizard, Mode A/B, stack rollback, single-file restore, CIFS/NFS, `--app-folder` |
 | [Encryption & Offsite Copies](docs/encryption-and-offsite.md) | `age` keys & rotation, standalone decryption, S3 Object Lock, WebDAV |
-| [CLI, REST API & MCP Integration](docs/cli-and-mcp.md) | `/ddd` commands, Bearer tokens, `?wait=true`, `/llms.txt` & `ddd llms`, MCP tools |
+| [CLI, REST API & MCP Integration](docs/cli-and-mcp.md) | `/ddd` commands, setup from the command line, Bearer tokens, `?wait=true`, `/llms.txt` & `ddd llms`, MCP tools |
 | [Monitoring, Checks & Metrics](docs/monitoring.md) | Notifications, heartbeats, monthly checks, restore drills, Prometheus `/metrics` |
 | [Known Limits & Caveats](docs/known-limits.md) | Tested providers/DBs, platform & filesystem limits, security boundaries |
 | [Architecture & Building from Source](docs/building.md) | Building with Blood `0.0.25` (`amd64`/`arm64`), module map, unit & DinD tests |
