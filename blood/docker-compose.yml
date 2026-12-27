@@ -27,6 +27,8 @@ services:
       # DDD_WEBDAV_URL: "https://cloud.example.com/remote.php/dav/files/user/backups/nas"
       # DDD_WEBDAV_USER: "user"
       # DDD_WEBDAV_PASSWORD: "..."
+      # Backups on a NAS (see the volume at the end): write nothing unless the drive holds a file .ddd-mount-ok, which you create once:
+      # DDD_REQUIRE_MOUNT_MARKER: "1"
       # Uncomment to enable signed-cookie Web UI authentication:
       # DDD_PASSWORD: "change-me"
       # Optional worker performance & memory overrides (unset = auto defaults):
@@ -39,3 +41,11 @@ services:
 
 volumes:
   ddd-backups:
+  # Backups on a NAS (SMB/CIFS), also with Docker Desktop on Windows, where a mapped network drive such as D:\ does not work.
+  # Uncomment this and use ddd-nas:/backups above:
+  # ddd-nas:
+  #   driver: local
+  #   driver_opts:
+  #     type: cifs
+  #     device: "//192.168.1.10/backups/ddd"
+  #     o: "username=ddd,password=change-me,vers=3.0,uid=0,gid=0"

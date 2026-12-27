@@ -10,6 +10,25 @@ For each container it records a **Golden Record** (`golden_record.json`) capturi
 
 ---
 
+## Settings, Jobs & One-Off Backups
+
+Three layers decide what is backed up. Put each choice in the first one that fits:
+
+| Layer | What it decides | Where |
+|---|---|---|
+| **1. Backup settings** (per stack or container) | The global defaults every backup follows: mounts and patterns to leave out, quiesce mode, image saving, hooks | The gear icon (**Backup settings**), or `POST /api/container-settings` |
+| **2. Scheduled jobs** | Inherit those defaults and define *what* to back up, *when*, and *how many* backups to keep. Exclusions set on a job apply to that job only, on top of the defaults | **Jobs**, or `POST /api/schedules` |
+| **3. One-off backups** | Inherit the defaults too, with optional overrides for a single run | **Backup Now**, `ddd backup` / `ddd stack`, or `POST /api/backup/*` |
+
+Leave media, downloads, and caches out in **Backup settings** rather than in a job, so manual backups skip them too.
+
+> [!IMPORTANT]
+> **"Config only" does not mean "app configs without media".**
+> - **Metadata only (`config_only`)** saves just the container's metadata, Golden Record, and Compose/`.env` files. It skips **all** volumes and bind mounts, including `/config`.
+> - **App configs without media:** make a **full** backup and exclude the media, download, and cache mounts in **Backup settings**.
+
+---
+
 ## Database-Aware Backups
 
 DDD chooses the safest strategy each database supports (and you can override it per container):
@@ -74,6 +93,7 @@ node_modules/
 - On restore, files that were intentionally left out are preserved in place rather than deleted when a folder is replaced.
 - Database server data directories are **never** excluded, and `.log` files belonging to LevelDB/RocksDB are protected because they contain live data.
 - Negation patterns (`!`) are not supported.
+- Exclusions set on a job apply to that job only, in addition to the ones in **Backup settings**.
 - When creating a job, DDD flags folders that look like media or download directories and asks once whether to exclude them.
 
 ---

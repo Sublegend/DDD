@@ -72,6 +72,32 @@ If `/backups` is a bind mount to a NAS or external drive, a missing mount can ot
 - **Fresh container protection:** A brand-new container does not remember the previous container's backup folder. Set `DDD_REQUIRE_MOUNT_MARKER=1` and create the marker once on the mounted drive (`touch /mnt/nas/backups/.ddd-mount-ok`) so even a newly created DDD container refuses to write if the drive is unmounted at startup.
 - If a drive is unmounted *while* DDD is running, DDD itself still sees the old mount namespace while worker backups fail with an explanation — remount the drive and restart DDD.
 
+### Windows Docker Desktop + NAS (SMB/CIFS)
+
+A drive letter mapped to a NAS share (such as `D:\`) does not work as a bind mount (`D:\backups:/backups`). Windows maps it only for your login session, while Docker runs inside the WSL2 virtual machine, which cannot see it — the mount fails or DDD gets an empty folder that isn't on the NAS. Let Docker connect to the share itself through a named CIFS volume:
+
+```yaml
+services:
+  ddd:
+    environment:
+      DDD_REQUIRE_MOUNT_MARKER: "1" # refuse to write unless the NAS is really there
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ddd-nas:/backups
+
+volumes:
+  ddd-nas:
+    driver: local
+    driver_opts:
+      type: cifs
+      device: "//192.168.1.10/backups/ddd" # network address, not the drive letter; the folder must exist
+      o: "username=ddd,password=change-me,vers=3.0,uid=0,gid=0"
+```
+
+- Create the marker once in that NAS folder, e.g. in PowerShell: `New-Item \\192.168.1.10\backups\ddd\.ddd-mount-ok`. Until it exists, DDD writes no backups and reports the missing mount.
+- DDD auto-discovers the volume mounted at `/backups` and passes it to its sister workers, so `DDD_BACKUP_SOURCE` isn't needed.
+- Docker keeps a volume's options once it is created. To change the address or password, remove the DDD container and the volume (`docker volume rm`), then start again; files on the NAS are not touched.
+
 ---
 
 ## Embedded Web UI (5 Views)
