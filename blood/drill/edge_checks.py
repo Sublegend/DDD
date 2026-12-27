@@ -471,7 +471,8 @@ def run(name, port):
 def main():
     todo = sys.argv[1:] or list(CASES)
     # Not more than four at once: three of them run a big database server.
-    with ThreadPoolExecutor(4) as pool:
+    jobs = max(1, int(os.environ.get("DDD_EDGE_JOBS", "4")))
+    with ThreadPoolExecutor(jobs) as pool:
         for n in todo:
             pool.submit(run, n, 18110 + list(CASES).index(n))
     bad = [n for n, ok in RESULTS if not ok]

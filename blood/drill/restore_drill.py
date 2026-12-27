@@ -1913,9 +1913,11 @@ def scenario_messages():
     check("saving what is shown keeps it", api("dst", "POST", "/api/settings/test-notify")["ok"], r)
 
     n = len(seen())
+    # Give the outbox loop time to send /start before the empty container finishes backing up (otherwise /ok supersedes it).
+    api("dst", "POST", "/api/container-settings", {"target": "container:note", "pre_exec": "sleep 2"})
     sid = save_job(name="Nightly", target_kind="container", target_name="note", ping_url="https://world:8443/ping/abc")
     expect("the job runs", run_job(sid)["status"], "done")
-    wait("the message", lambda: len(seen()) >= n + 3, 20)
+    wait("the message", lambda: len(seen()) >= n + 3, 30)
     got = seen()[n:]
     expect("the monitor hears of the start and the end", [x[1] for x in got if "/ping/" in x[1]], ["/ping/abc/start", "/ping/abc"])
     check("and a person of the result", any(x[1] == "/locked" and "Nightly" in x[3] for x in got), got)

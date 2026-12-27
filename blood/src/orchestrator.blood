@@ -570,17 +570,27 @@ dump=mysqldump; command -v mariadb-dump >/dev/null 2>&1 && dump=mariadb-dump
 from() { [ -n "$1" ] && printf %s "$1" || { [ -n "$2" ] && cat "$2"; }; }
 root=$(from "${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" "${MYSQL_ROOT_PASSWORD_FILE:-$MARIADB_ROOT_PASSWORD_FILE}")
 client=mysql; command -v mariadb >/dev/null 2>&1 && client=mariadb
-can() { MYSQL_PWD="$2" "$client" -u "$1" -e 'select 1' >/dev/null 2>&1; }
+host=
+can() { MYSQL_PWD="$2" "$client" $host -u "$1" -e 'select 1' >/dev/null 2>&1; }
 # Some images, such as LinuxServer's, let root in from inside the container without the password, and only without.
-open=; if can root "$root"; then open=1; elif can root ""; then root=; open=1; fi
+# Try the local Unix socket first, then fall back to 127.0.0.1 when a server uses a non-default socket or TCP only.
+open=
+for h in "" "-h 127.0.0.1"; do
+  host="$h"
+  if can root "$root"; then open=1; break; elif can root ""; then root=; open=1; break; fi
+done
 if [ -n "$open$root" ] || [ -n "$MYSQL_ALLOW_EMPTY_PASSWORD$MARIADB_ALLOW_EMPTY_ROOT_PASSWORD" ]; then
+  [ -n "$open" ] || host=
   MYSQL_PWD="$root"; export MYSQL_PWD
-  exec "$dump" -u root --single-transaction --quick --routines --events --triggers --flush-privileges --all-databases
+  exec "$dump" $host -u root --single-transaction --quick --routines --events --triggers --flush-privileges --all-databases
 fi
 user=$(from "${MYSQL_USER:-$MARIADB_USER}" "${MYSQL_USER_FILE:-$MARIADB_USER_FILE}")
-MYSQL_PWD=$(from "${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" "${MYSQL_PASSWORD_FILE:-$MARIADB_PASSWORD_FILE}"); export MYSQL_PWD
+pw=$(from "${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" "${MYSQL_PASSWORD_FILE:-$MARIADB_PASSWORD_FILE}")
+host=; for h in "" "-h 127.0.0.1"; do host="$h"; can "${user:-root}" "$pw" && break; done
+[ -n "$host" ] && ! can "${user:-root}" "$pw" && host=
+MYSQL_PWD="$pw"; export MYSQL_PWD
 echo 'ddd: not the whole server' >&2
-exec "$dump" -u "${user:-root}" --single-transaction --quick --triggers --no-tablespaces --databases "$(from "${MYSQL_DATABASE:-$MARIADB_DATABASE}" "${MYSQL_DATABASE_FILE:-$MARIADB_DATABASE_FILE}")"
+exec "$dump" $host -u "${user:-root}" --single-transaction --quick --triggers --no-tablespaces --databases "$(from "${MYSQL_DATABASE:-$MARIADB_DATABASE}" "${MYSQL_DATABASE_FILE:-$MARIADB_DATABASE_FILE}")"
 "#
 
 // Exit code 98: a server is here, but a dump of it could not be loaded again as it was.

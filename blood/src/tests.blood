@@ -4614,6 +4614,10 @@ test "dumps_find_names_that_are_in_files" {
         assert ddd.posix.apply_metadata("${root}/mysql", me.uid, me.gid, 493u32, 1000000u64, false)
         assert dump_says(root, ddd.orchestrator.MYSQL_DUMP_SCRIPT, ["MYSQL_ROOT_PASSWORD=pw"].to_vec()).ends_with("--all-databases")
         assert dump_says(root, ddd.orchestrator.MYSQL_DUMP_SCRIPT, ["MYSQL_USER=me"].to_vec()).ends_with("--all-databases")
+        // A server reachable only over TCP 127.0.0.1 (no local Unix socket)
+        std.sys.write_text("${root}/mysql", "#!/bin/sh\n[ \"$$1\" = -h ] && [ \"$$2\" = 127.0.0.1 ] && [ \"$$MYSQL_PWD\" = pw ]\n")?
+        assert ddd.posix.apply_metadata("${root}/mysql", me.uid, me.gid, 493u32, 1000000u64, false)
+        assert dump_says(root, ddd.orchestrator.MYSQL_DUMP_SCRIPT, ["MYSQL_ROOT_PASSWORD=pw"].to_vec()).starts_with("-h 127.0.0.1 -u root ")
     }
 }
 
