@@ -829,6 +829,124 @@ test "mcp_jsonrpc_protocol_and_safety_guards" {
     }
 }
 
+@derive(std.Json)
+struct ToolAnswer { result: ToolResult = ToolResult {} }
+
+@derive(std.Json)
+struct ToolResult { content: Vec<ToolText> = [], isError: bool = false }
+
+@derive(std.Json)
+struct ToolText { text: str = "" }
+
+/// The saved settings of container:web.
+fn web_settings(root: str) -> ddd.state.ContainerSettings needs { std.sys.Fs } { ddd.state.settings_of(ddd.state.load_container_settings(root), "container:web") }
+
+/// The answer of a tool: whether it is an error, and its text.
+fn tool_said(ctx: ddd.mcp.McpContext, name: str, args: str) -> (bool, str) needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    let r = ddd.mcp.handle_mcp_jsonrpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}", ctx) ?? ""
+    let answer = try { std.json.decode<ToolAnswer>(r)? } catch { _ => ToolAnswer {} }
+    let text = if answer.result.content.is_empty() { "" } else { answer.result.content[0u64].text.clone() }
+    (answer.result.isError, text)
+}
+
+test "tools_change_only_the_settings_they_name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_mcp_settings")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let full = ddd.mcp.McpContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.Full, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "test" }
+        let ro = full.clone()
+        ro.role = ddd.auth.AuthRole.ReadOnly
+        let (get, set) = ("ddd_get_container_settings", "ddd_set_container_settings")
+
+        assert ddd.mcp.is_readonly_mcp_tool(get) && !ddd.mcp.is_readonly_mcp_tool(set) && !ddd.mcp.is_readonly_mcp_tool("ddd_run_schedule")
+        for name in ["ddd_get_container_settings", "ddd_set_container_settings", "ddd_run_schedule"] { assert ddd.mcp.tools_list_json().contains("{\"name\":\"${name}\"") && ddd.mcp.llms_txt().contains("`${name}`: ") }
+
+        assert !tool_said(full, set, "{\"target\":\"container:web\",\"exclude\":[\"/cache/\",\"web:/tmp\"],\"leave_out\":[\"*.log\"],\"quiesce_mode\":\"stop\",\"include_image\":\"never\",\"media_ok\":true}").0
+        let s = web_settings(root)
+        assert s.exclude == ["/cache", "web:/tmp"].to_vec() && s.leave_out == ["*.log"].to_vec() && s.quiesce_mode == "stop" && s.include_image == "never" && s.media_ok
+
+        // A command needs a confirmation, also to change or to remove it
+        let no = tool_said(full, set, "{\"target\":\"container:web\",\"pre_exec\":\"login topsecret\"}")
+        assert no.0 && no.1.contains("confirm:true") && web_settings(root).pre_exec == ""
+        assert !tool_said(full, set, "{\"target\":\"container:web\",\"pre_exec\":\"login topsecret\",\"post_exec\":\"bye\",\"exec_timeout_s\":90,\"confirm\":true}").0
+        assert tool_said(full, set, "{\"target\":\"container:web\",\"post_exec\":\"rm x\"}").0 && tool_said(full, set, "{\"target\":\"container:web\",\"post_exec\":\"\",\"reset\":true}").0
+        assert web_settings(root).pre_exec == "login topsecret" && web_settings(root).post_exec == "bye" && web_settings(root).exclude.len() == 2u64
+
+        // The rest stays; null, the mark for a command and the same command again change nothing
+        assert !tool_said(full, set, "{\"target\":\"container:web\",\"exclude\":[],\"leave_out\":null,\"include_image\":\"\",\"pre_exec\":\"********\",\"post_exec\":\"bye\"}").0
+        let s = web_settings(root)
+        assert s.exclude.is_empty() && s.leave_out == ["*.log"].to_vec() && s.include_image == "" && s.quiesce_mode == "stop" && s.media_ok
+        assert s.pre_exec == "login topsecret" && s.post_exec == "bye" && s.exec_timeout_s == 90u64
+
+        // What is wrong is refused as a whole
+        for bad in ["{}", "{\"target\":\"container:web\"}", "{\"target\":\"web\",\"media_ok\":true}", "{\"target\":\"container:web\",\"exclude\":\"/a\"}", "{\"target\":\"container:web\",\"exclude\":[1]}", "{\"target\":\"container:web\",\"exclude\":[\"cache\"]}",
+                    "{\"target\":\"container:web\",\"leave_out\":[\"*\"]}", "{\"target\":\"container:web\",\"quiesce_mode\":\"nap\"}", "{\"target\":\"container:web\",\"include_image\":\"backup\"}", "{\"target\":\"container:web\",\"media_ok\":\"yes\"}", "{\"target\":\"container:web\",\"exec_timeout_s\":-1}",
+                    "{\"target\":\"container:web\",\"skipmedia\":true}", "{\"target\":\"container:web\",\"skip_media\":true,\"media_ok\":true}", "{\"target\":\"container:web\",\"skip_media\":true}", "{\"target\":\"stack:s\",\"pre_exec\":\"x\",\"confirm\":true}"] {
+            assert tool_said(full, set, bad).0
+        }
+        assert std.json.encode(web_settings(root)) == std.json.encode(s) && ddd.state.load_container_settings(root).len() == 1u64
+
+        // Who may only look sees no commands and changes nothing
+        assert !tool_said(full, set, "{\"target\":\"stack:arr\",\"exclude\":[\"sonarr:/tv\"]}").0
+        let all = tool_said(full, get, "{}")
+        assert !all.0 && all.1.contains("login topsecret") && all.1.contains("stack:arr") && all.1.contains("\"settings\":[")
+        for args in ["{}", "{\"target\":\"container:web\"}"] {
+            let (failed, text) = tool_said(ro, get, args)
+            assert !failed && text.contains("********") && !text.contains("topsecret") && !text.contains("bye")
+        }
+        let one = tool_said(full, get, "{\"target\":\"stack:arr\"}")
+        assert !one.0 && one.1.contains("sonarr:/tv") && one.1.contains("\"saved\":true") && !one.1.contains("container:web")
+        assert tool_said(full, get, "{\"target\":\"stack:none\"}").1.contains("\"saved\":false") && tool_said(full, get, "{\"target\":\"none\"}").0 && tool_said(full, get, "{\"target\":5}").0
+        let denied = tool_said(ro, set, "{\"target\":\"container:web\",\"reset\":true}")
+        assert denied.0 && denied.1.contains("read-only") && std.json.encode(web_settings(root)) == std.json.encode(s)
+
+        // Forget everything
+        assert !tool_said(full, set, "{\"target\":\"container:web\",\"reset\":true}").0
+        assert ddd.state.load_container_settings(root).len() == 1u64
+        let changed: u64 = 0u64
+        for a in ddd.state.load_audit(root) {
+            assert !a.detail.contains("topsecret")
+            if a.action == "container_settings" && a.ok { changed = changed + 1u64 }
+        }
+        assert changed == 5u64
+
+        // Without the drive nothing is written
+        let gone = full.clone()
+        gone.self_cfg.expect_marker = true
+        let lost = tool_said(gone, set, "{\"target\":\"container:web\",\"media_ok\":true}")
+        assert lost.0 && lost.1.contains("not mounted") && web_settings(root).media_ok == false
+        assert tool_said(gone, "ddd_run_schedule", "{\"id\":\"a\"}").1.contains("not mounted")
+    }
+}
+
+test "a_tool_runs_a_job_and_waits_for_it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_mcp_run")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let full = ddd.mcp.McpContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.Full, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "test" }
+        let ro = full.clone()
+        ro.role = ddd.auth.AuthRole.ReadOnly
+        let run = "ddd_run_schedule"
+        assert tool_said(ro, run, "{\"id\":\"a\"}").1.contains("read-only")
+        for none in ["{}", "{\"id\":\" \"}", "{\"id\":5}"] { let (failed, text) = tool_said(full, run, none); assert failed && text.contains("Missing id") }
+        let unknown = tool_said(full, run, "{\"id\":\"a\"}")
+        assert unknown.0 && unknown.1.contains("Schedule not found")
+
+        // There is no Docker here, so the run fails, and says so
+        assert ddd.state.save_schedules(root, [ddd.state.ScheduleItem { id: "a", target_kind: "container", target_name: "web", schedule: "6h" }].to_vec())
+        let (failed, text) = tool_said(full, run, "{\"id\":\"a\"}")
+        assert failed && text.contains("\"job\":{") && text.contains("\"status\":\"failed\"")
+        assert ddd.state.load_schedules(root)[0u64].last_status == "failed" && ddd.state.load_schedules(root)[0u64].last_run_epoch > 0u64
+
+        // The text that the caller of the server gets is that of the server
+        let asked = ""
+        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } })
+        assert asked == "b" && (r ?? "").contains("done here") && (r ?? "").contains("\"isError\":false")
+    }
+}
+
 test "stack_service_options_select_mounts_per_container" {
     let cfg_mount = ddd.golden_record.MountInfo { mount_type: "bind", source: "/srv/app", destination: "/config" }
     let movies = ddd.golden_record.MountInfo { mount_type: "volume", source: "nas-movies", destination: "/movies" }
@@ -1595,7 +1713,7 @@ test "the_guide_for_agents_says_how_to_begin" {
     let read = try { let _ = std.json.Value.parse(tools)?; true } catch { _ => false }
     assert read
     let job = try { tools.split_once("\"name\":\"ddd_create_schedule\"")?.after.split_once("\"name\":\"ddd_")?.before } catch { _ => "" }
-    assert job.contains("Job-specific override: mounts") && job.contains("Job-specific override: files") && job.contains("POST /api/container-settings")
+    assert job.contains("Job-specific override: mounts") && job.contains("Job-specific override: files") && job.contains("ddd_set_container_settings")
     assert tools.contains("without ANY volume or bind mount")
 }
 
@@ -4135,15 +4253,15 @@ test "a_tool_changes_jobs_only_where_they_are_kept" {
 
         // The server has a job in memory that waits for its turn. Its file is behind.
         let kept = [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h", last_status: "queued" }].to_vec()
-        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) })
+        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         assert r is .Some(_)
         assert kept.len() == 2u64 && kept[0u64].last_status == "queued" && kept[1u64].id.starts_with("sch_")
         assert ddd.state.load_schedules(root).is_empty()
-        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) })
+        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         assert kept.len() == 1u64 && kept[0u64].id.starts_with("sch_")
 
         // Not saved is not done
-        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) })
+        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         if lost is .Some(s) { assert s.contains("\"isError\":true") }
 
         // A process of its own changes the file

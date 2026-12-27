@@ -86,7 +86,7 @@ fn one_of(value: str, allowed: str) -> bool {
 }
 
 /// "/path" or "container:/path", without a slash at the end: the path of a mount never has one.
-fn mount_name(raw: str) -> Option<str> {
+pub fn mount_name(raw: str) -> Option<str> {
     let s = raw.trim()
     while s.len() > 1u64 && s.ends_with("/") { let v: view str = s[0u64..(s.len() - 1u64)]; s = v.to_owned() }
     if s.starts_with("/") { return if s.len() > 1u64 { .Some(s) } else { .None } }
@@ -96,12 +96,12 @@ fn mount_name(raw: str) -> Option<str> {
     .Some(s)
 }
 
-fn is_target(t: str) -> bool {
+pub fn is_target(t: str) -> bool {
     let (kind, name) = ddd.state.split_target(t)
     !kind.is_empty() && !name.contains(" ")
 }
 
-const TARGET_HELP: str = "is not a target such as stack:blog or container:web"
+pub const TARGET_HELP: str = "is not a target such as stack:blog or container:web"
 
 fn is_full_path(p: str) -> bool { ddd.golden_record.convert_windows_path_to_docker_desktop(p).starts_with("/") }
 
@@ -317,6 +317,18 @@ pub fn media_mounts(snap: ddd.orchestrator.DiscoverySnapshot, target: str, exclu
         }
     }
     .Some(out)
+}
+
+/// A note for each of these mounts that no container of the target has.
+pub fn unknown_mounts(snap: ddd.orchestrator.DiscoverySnapshot, target: str, mounts: Vec<str>) -> Vec<str> {
+    let there = containers_of(snap, target)
+    let out = Vec.new<str>()
+    for x in mounts {
+        let known = false
+        for c in there { for m in c.mount_details { if ddd.orchestrator.is_excluded([x.clone()].to_vec(), c.name, m.destination) { known = true } } }
+        if !known { out.push("${target} has no mount ${x} right now") }
+    }
+    out
 }
 
 fn containers_of(snap: ddd.orchestrator.DiscoverySnapshot, target: str) -> Vec<ddd.orchestrator.DiscoveredContainer> {
@@ -626,11 +638,11 @@ fn refuse(a: Args, why: str) -> u8 needs { std.sys.Stdio } {
     1u8
 }
 
-fn look_at_docker(ctx: ddd.mcp.McpContext) -> Option<ddd.orchestrator.DiscoverySnapshot> needs { std.sys.Net } {
+pub fn look_at_docker(ctx: ddd.mcp.McpContext) -> Option<ddd.orchestrator.DiscoverySnapshot> needs { std.sys.Net } {
     try { .Some(ddd.orchestrator.discover_containers(ctx.sock_path, ctx.self_cfg)?) } catch { _ => .None }
 }
 
-const NO_DOCKER: str = "Docker does not answer. Is /var/run/docker.sock mounted?"
+pub const NO_DOCKER: str = "Docker does not answer. Is /var/run/docker.sock mounted?"
 
 /// The settings of a container or stack in one line.
 pub fn settings_line(s: ddd.state.ContainerSettings) -> str {
@@ -644,18 +656,13 @@ pub fn settings_line(s: ddd.state.ContainerSettings) -> str {
     if out.is_empty() { "nothing set" } else { printable(std.text.join(out, "; ")) }
 }
 
-fn settings_of(all: Vec<ddd.state.ContainerSettings>, target: str) -> ddd.state.ContainerSettings {
-    for s in all { if s.target == target { return s.clone() } }
-    ddd.state.ContainerSettings { target: target.clone() }
-}
-
 fn show_container(c: ddd.orchestrator.DiscoveredContainer, all: Vec<ddd.state.ContainerSettings>, indent: str) needs { std.sys.Stdio } {
     let is_set = false
     for s in all { if s.target == "container:${c.name}" { is_set = true } }
     say("${indent}container:${c.name}  ${c.state}  ${printable(c.image)}${if c.db_type.is_empty() { "" } else { "  [${c.db_type}]" }}${if c.is_self { "  [this DDD]" } else { "" }}")
-    if is_set { say("${indent}  settings: ${settings_line(settings_of(all, "container:${c.name}"))}") }
-    let off = settings_of(all, "container:${c.name}").exclude
-    if !c.stack_name.is_empty() { for x in settings_of(all, "stack:${c.stack_name}").exclude { off.push(x.clone()) } }
+    if is_set { say("${indent}  settings: ${settings_line(ddd.state.settings_of(all, "container:${c.name}"))}") }
+    let off = ddd.state.settings_of(all, "container:${c.name}").exclude
+    if !c.stack_name.is_empty() { for x in ddd.state.settings_of(all, "stack:${c.stack_name}").exclude { off.push(x.clone()) } }
     for m in c.mount_details {
         say("${indent}  ${m.mount_type}  ${printable(m.source)} -> ${printable(m.destination)}${if m.read_only { "  [read-only]" } else { "" }}${if m.looks_like_media { "  [media]" } else { "" }}${if ddd.orchestrator.is_excluded(off, c.name, m.destination) { "  [left out]" } else { "" }}")
     }
@@ -678,10 +685,10 @@ fn containers(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.s
     0u8
 }
 
-fn settings_json(all: Vec<ddd.state.ContainerSettings>, target: str, notes: Vec<str>) -> str {
+pub fn settings_json(all: Vec<ddd.state.ContainerSettings>, target: str, notes: Vec<str>) -> str {
     let saved = false
     for s in all { if s.target == target { saved = true } }
-    "{\"ok\":true,\"target\":${std.json.encode(target)},\"saved\":${if saved { "true" } else { "false" }},\"settings\":${std.json.encode(settings_of(all, target))},\"notes\":${std.json.encode(notes)}}"
+    "{\"ok\":true,\"target\":${std.json.encode(target)},\"saved\":${if saved { "true" } else { "false" }},\"settings\":${std.json.encode(ddd.state.settings_of(all, target))},\"notes\":${std.json.encode(notes)}}"
 }
 
 fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -690,7 +697,7 @@ fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys
     let target = if a.pos.len() > 1u64 { a.pos[1u64].clone() } else { "" }
     let notes = Vec.new<str>()
     if form != "get" {
-        let before = settings_of(ddd.state.load_container_settings(dir), target)
+        let before = ddd.state.settings_of(ddd.state.load_container_settings(dir), target)
         let next = ddd.state.ContainerSettings { target: target.clone() }
         if form == "set" {
             let media: Vec<str> = []
@@ -700,12 +707,7 @@ fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys
                     match media_mounts(snap, target, left_out) {
                         .Some(found) => {
                             if a.has("--skip-media") { if found.is_empty() { notes.push("${target} has no other mounts that look like media or downloads") } else { media = found } }
-                            let there = containers_of(snap, target)
-                            for x in a.exclude {
-                                let known = false
-                                for c in there { for m in c.mount_details { if ddd.orchestrator.is_excluded([x.clone()].to_vec(), c.name, m.destination) { known = true } } }
-                                if !known { notes.push("${target} has no mount ${x} right now") }
-                            }
+                            for n in unknown_mounts(snap, target, a.exclude) { notes.push(n.clone()) }
                         }
                         .None => {
                             if a.has("--skip-media") { return refuse(a, "There is no ${target} right now, so its media cannot be found. Name the mounts with --exclude") }
@@ -731,7 +733,7 @@ fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys
     if target.is_empty() {
         if all.is_empty() { say("No container or stack has settings of its own") }
         for s in all { say("${printable(s.target)}  ${settings_line(s)}") }
-    } else { say("${target}  ${settings_line(settings_of(all, target))}") }
+    } else { say("${target}  ${settings_line(ddd.state.settings_of(all, target))}") }
     told(notes)
     0u8
 }
@@ -788,7 +790,7 @@ fn save_job(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys
     }
     let bad = ddd.state.schedule_error(item)
     if !bad.is_empty() { return refuse(a, bad) }
-    let (_, saved) = ddd.state.ask_for_change(ctx.backup_dir, ddd.state.JobChange { add: [item.clone()].to_vec() }, PATIENCE)
+    let (_, saved) = ddd.state.ask_for_change(ctx.backup_dir, ddd.state.JobChange { add: [item.clone()].to_vec() }, ddd.state.PATIENCE)
     ddd.mcp.record_audit(ctx, "schedule_save", ddd.state.job_title(item), saved, "schedule=${item.schedule}")
     if !saved { return refuse(a, "The job could not be saved. Is the backup folder writable?") }
     let now = shown_jobs([job_with(ddd.state.load_schedules(ctx.backup_dir), item.id) ?? item.clone()].to_vec())[0u64].clone()
@@ -799,9 +801,6 @@ fn save_job(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys
     if !warning.is_empty() { say("Note: ${printable(warning)}") }
     0u8
 }
-
-/// How long to wait for the server, in tenths of a second.
-const PATIENCE: u64 = 100u64
 
 /// What a job that covers several targets says about each.
 @derive(std.Json)
@@ -822,32 +821,14 @@ fn tell_result(a: Args, job: ddd.state.JobRecord) -> u8 needs { std.sys.Stdio } 
     1u8
 }
 
-/// Wait for a job of the server, which knows best how it stands.
+/// Wait for a job of the server and tell how it goes.
 fn follow(a: Args, dir: str, jid: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let (silent, stage): (u64, str) = (0u64, "")
-    while true {
-        match ddd.state.ask_about_run(dir, ddd.state.RunAsk { job: jid.clone() }, PATIENCE) {
-            .Ok(r) => {
-                silent = 0u64
-                if r.job.is_empty() { return refuse(a, "DDD was started anew and no longer knows how ${jid} stands. See 'ddd schedule list'") }
-                let j = r.job[0u64].clone()
-                if ddd.server.is_over(j) { return tell_result(a, j) }
-                if !a.json && j.stage != stage { complain(printable(j.stage)) }
-                stage = j.stage.clone()
-            }
-            .Err(_) => {
-                silent = silent + 1u64
-                if silent == 3u64 { return refuse(a, "DDD no longer answers. ${jid} may have been cut off. See 'ddd schedule list'") }
-            }
-        }
-        std.sys.Clock.sleep(std.time.seconds(1i64))
-    }
-    1u8
+    match ddd.server.follow_job(dir, jid, { (stage: str) -> () => if !a.json { complain(printable(stage)) } }) { .Ok(j) => tell_result(a, j), .Err(e) => refuse(a, e) }
 }
 
 fn run_job(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: str) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let id = a.pos[1u64].clone()
-    match ddd.state.ask_about_run(ctx.backup_dir, ddd.state.RunAsk { run: id.clone() }, PATIENCE) {
+    match ddd.state.ask_about_run(ctx.backup_dir, ddd.state.RunAsk { run: id.clone() }, ddd.state.PATIENCE) {
         .Ok(r) => {
             if !r.error.is_empty() { return refuse(a, r.error) }
             if !a.has("--no-wait") { return follow(a, ctx.backup_dir, r.job_id) }
@@ -855,16 +836,13 @@ fn run_job(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: s
             0u8
         }
         .Err(why) => {
-            if why is ddd.state.Unheard.Lost { return refuse(a, "The request could not be handed to DDD, or got no answer. See 'ddd schedule list'") }
+            if why is ddd.state.Unheard.Lost { return refuse(a, ddd.server.NO_ANSWER) }
             if a.has("--no-wait") { return refuse(a, "No DDD server is running that could do this. Leave out --no-wait to run the job in this command") }
             if !a.json { complain("No DDD server is running, so this command runs the job itself") }
             let self_cfg = ddd.docker_api.discover_self_config(ctx.sock_path, ctx.backup_dir, worker_image, backup_source)
             let unmounted = ddd.mount_guard.problem(self_cfg)
             if !unmounted.is_empty() { return refuse(a, unmounted) }
-            // So that a DDD that starts now leaves alone what this command makes.
-            let work = ddd.restore.begin_work(ctx.backup_dir)
-            defer ddd.restore.end_turn(work)
-            match ddd.server.run_schedule_here(ctx.sock_path, self_cfg, ctx.backup_dir, ctx.place, id) { .Ok(job) => tell_result(a, job), .Err(e) => refuse(a, e) }
+            match ddd.server.run_schedule_here(ctx.sock_path, self_cfg, ctx.backup_dir, ctx.place, ddd.zones.find(std.sys.Env.var("TZ") ?? "") ?? ddd.zones.Zone.utc(), id, "cli") { .Ok(job) => tell_result(a, job), .Err(e) => refuse(a, e) }
         }
     }
 }
@@ -875,7 +853,7 @@ fn schedule(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: 
     if form == "run" { return run_job(a, ctx, worker_image, backup_source) }
     if form == "rm" {
         let id = a.pos[1u64].clone()
-        let (found, saved) = ddd.state.ask_for_change(ctx.backup_dir, ddd.state.JobChange { delete: id.clone() }, PATIENCE)
+        let (found, saved) = ddd.state.ask_for_change(ctx.backup_dir, ddd.state.JobChange { delete: id.clone() }, ddd.state.PATIENCE)
         let bad = if !found { "There is no job '${id}'" } else if !saved { "The change could not be saved. Is the backup folder writable?" } else { "" }
         ddd.mcp.record_audit(ctx, "schedule_delete", id, bad.is_empty(), if bad.is_empty() { "deleted" } else { bad.clone() })
         if !bad.is_empty() { return refuse(a, bad) }
