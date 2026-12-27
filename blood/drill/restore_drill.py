@@ -768,6 +768,30 @@ def scenario_db_part():
                 expect(f"{name}, {what}: the database and all beside it are back", (look(), sql("select v from t")), want)
 
 
+def scenario_db_folder():
+    """A database that ran during the backup, with its data in a folder of the host that is missing or empty now."""
+    reset("dst")
+    ready = lambda: wait("the database", lambda: docker("dst", "exec", "inn", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"))
+    on("dst", "sh", "-c", "rm -rf /srv/app; mkdir -p /srv/app/pgdata")
+    docker("dst", "run", "-d", "--name", "inn", "-v", "/srv/app/pgdata:/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=x", "postgres:15-alpine")
+    ready()
+    docker("dst", "exec", "inn", "psql", "-U", "postgres", "-c", "create table t as select 7 as v")
+    one = back_up("inn")["archive_name"]
+    stack = api("dst", "POST", "/api/backup/stack?sync=1", {"stack": "s", "containers": ["inn"]})["archive_name"]
+    for name, run in (("alone", lambda: restore(one)), ("in a stack", lambda: api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": stack, "mode": "direct"})),
+                      ("in a stack that is undone as a whole", lambda: api("dst", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": stack, "mode": "direct", "if_one_fails": "undo"}))):
+        for folder, prepare in (("missing", "rm -rf /srv/app"), ("empty", "rm -rf /srv/app; mkdir -p /srv/app/pgdata")):
+            docker("dst", "rm", "-f", "inn", check=False)
+            on("dst", "sh", "-c", prepare)
+            r = run()
+            check(f"a database {name} is restored into a folder that is {folder}", r.get("ok"), r.get("error"))
+            if r.get("ok"):
+                ready()
+                expect("with its data", docker("dst", "exec", "inn", "psql", "-U", "postgres", "-Atc", "select v from t", check=False), "7")
+                expect("its owner, and nothing of DDD", on("dst", "sh", "-c", "stat -c '%u %a' /srv/app/pgdata; ls -A /srv/app/pgdata | grep -F .ddd", check=False), "70 700")
+    on("dst", "rm", "-rf", "/srv/app")
+
+
 def scenario_db_twice(volumes=False):
     """A database whose data a second mount shows as well: a folder above it, or the same volume or folder again."""
     reset("dst")
@@ -2928,7 +2952,7 @@ def scenario_sandbox_lifecycle():
 
 
 NEEDS = {"connections": "", "sandbox_lifecycle": "", "metrics": "", "hooks": "", "webdav": "", "config": "", "patterns": "", "rehearsal": "", "rot": "", "cli": "", "files": "", "files_encrypted": "", "offsite": "", "ages": "", "encrypted": "", "messages": "", "failed_dump": "", "retries": "", "unmounted": "", "mcp": "", "changes": "", "changes_stack": "", "jobs": "", "small_databases": "", "mongo": "", "makers": "", "versions": "", "own_image": "", "beside": None, "db_choice": None, "direct": "stack", "sandbox": "stack", "compose": "stack", "single": None, "single_compose": "web", "again": "web",
-         "moved": "web", "nested": None, "pick": None, "app_folder": "", "network_drive": "", "live_drive": "", "inside": "", "db_part": "", "db_twice": "", "db_twice_volumes": "", "db_helper": "", "left_out": ""}
+         "moved": "web", "nested": None, "pick": None, "app_folder": "", "network_drive": "", "live_drive": "", "inside": "", "db_part": "", "db_folder": "", "db_twice": "", "db_twice_volumes": "", "db_helper": "", "left_out": ""}
 
 
 # None: works with the archives of the shared stack; "": brings everything itself; else the archive to carry over.

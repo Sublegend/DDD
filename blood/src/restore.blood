@@ -1686,7 +1686,8 @@ fn plan_mounts(
             if !is_file && inner.is_empty() { filled.push((host.clone(), wdst.clone(), root.clone())) }
             if !is_file && !inner.is_empty() { p.mixed.push(host.clone()) }
             if covered { p.covered.push(wdst.clone()) }
-            if replace && is_db && db.skip == "." { p.dump_fills = wdst.clone() }
+            // Also into an empty folder: the worker leaves a note in it, and PostgreSQL does not start beside that.
+            if is_db && db.skip == "." { p.dump_fills = wdst.clone() }
             add_target(mut p, if is_file { parent } else { host.clone() }, wdst, if is_file { "${wdst}/${name}" } else { wdst.clone() }, root, replace, if is_db { db.skip.clone() } else { "" }, if is_db { db.conf.clone() } else { [] }, inner)
             continue
         }
