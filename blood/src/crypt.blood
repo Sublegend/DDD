@@ -557,10 +557,11 @@ pub struct Reader {
     raw: std.bytes.Bytes,
 }
 
-/// `size`: of the file.
-pub fn Reader.open(fd: std.os.Fd, size: u64) -> Reader needs { std.sys.Fs, Keys } {
-    let r = Reader { sha: std.crypto.Sha256.new(), error: "", locked: false, sealed: false, key: [0u8; 32], counter: 0u64, at: 0u64, size: size, raw: std.bytes.Bytes.with_capacity(SEALED_PIECE) }
-    let _ = try { std.sys.Fs.read_at(fd, 0u64, MAX_HEADER_BYTES + 16u64, mut r.raw)? } catch { _ => 0u64 }
+/// The archive is `len` bytes from `from` on, which is the whole file or an archive inside a stack bundle.
+pub fn Reader.open(fd: std.os.Fd, len: u64, from: u64 = 0u64) -> Reader needs { std.sys.Fs, Keys } {
+    let r = Reader { sha: std.crypto.Sha256.new(), error: "", locked: false, sealed: false, key: [0u8; 32], counter: 0u64, at: from, size: from + len, raw: std.bytes.Bytes.with_capacity(SEALED_PIECE) }
+    let head = if len < MAX_HEADER_BYTES + 16u64 { len } else { MAX_HEADER_BYTES + 16u64 }
+    let _ = try { std.sys.Fs.read_at(fd, from, head, mut r.raw)? } catch { _ => 0u64 }
     if !is_sealed(r.raw.view_of()) { return r }
     r.sealed = true
     let .Some(header) = header_in(r.raw.view_of()) else {
@@ -573,13 +574,13 @@ pub fn Reader.open(fd: std.os.Fd, size: u64) -> Reader needs { std.sys.Fs, Keys 
         return r
     } }
     let start = header.len() + 16u64
-    if r.raw.len() < start || size < start + 16u64 {
+    if r.raw.len() < start || len < start + 16u64 {
         r.error = "This encrypted backup is cut off"
         return r
     }
     r.key = hkdf(file_key, r.raw.view_of()[header.len()..start], "payload")
     r.sha.update(r.raw.view_of()[0u64..start])
-    r.at = start
+    r.at = from + start
     r
 }
 
@@ -588,7 +589,8 @@ pub fn Reader.next(mut r: Reader, fd: std.os.Fd, mut into: std.bytes.Bytes) -> u
     into.clear()
     if !r.error.is_empty() || r.at >= r.size { return 0u64 }
     if !r.sealed {
-        let n = try { std.sys.Fs.read_at(fd, r.at, PIECE, mut into)? } catch { _ => 0u64 }
+        let left = r.size - r.at
+        let n = try { std.sys.Fs.read_at(fd, r.at, if left < PIECE { left } else { PIECE }, mut into)? } catch { _ => 0u64 }
         if n == 0u64 { r.error = "The file cannot be read to its end" }
         r.sha.update(into.view_of())
         r.at = r.at + n
@@ -629,23 +631,31 @@ pub fn header_of(path: str) -> str needs { std.sys.Fs } {
     } catch { _ => "" }
 }
 
-/// The SHA-256 of a file as it is on the disk, for which no key is needed. Empty when it cannot be read to its end.
-pub fn sha256_as_stored(path: str) -> str needs { std.sys.Fs } {
-    let sha = std.crypto.Sha256.new()
+/// Add `len` bytes of a file to a hash, or all that follow. Returns whether they could be read.
+pub fn hash_part(path: str, from: u64, len: Option<u64>, mut sha: std.crypto.Sha256) -> bool needs { std.sys.Fs } {
     let piece = std.bytes.Bytes.with_capacity(1048576u64)
-    let at = 0u64
+    let at = from
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
         while true {
+            let left = match len { .Some(l) => from + l - at, .None => 1048576u64 }
+            if left == 0u64 { return true }
             piece.clear()
-            let n = std.sys.Fs.read_at(fd, at, 1048576u64, mut piece)?
-            if n == 0u64 { break }
+            let n = std.sys.Fs.read_at(fd, at, if left < 1048576u64 { left } else { 1048576u64 }, mut piece)?
+            if n == 0u64 { return len is .None }
             sha.update(piece.view_of())
             at = at + n
         }
-        ddd.posix.hex_encode_32(sha.finish())
-    } catch { _ => "" }
+        true
+    } catch { _ => false }
+}
+
+/// The SHA-256 of a file, or of a part of it, as it is on the disk, for which no key is needed. Empty when it cannot be
+/// read to its end.
+pub fn sha256_as_stored(path: str, from: u64 = 0u64, len: Option<u64> = .None) -> str needs { std.sys.Fs } {
+    let sha = std.crypto.Sha256.new()
+    if hash_part(path, from, len, mut sha) { ddd.posix.hex_encode_32(sha.finish()) } else { "" }
 }
 
 /// What a worker needs to open these archives, as a variable for its container.

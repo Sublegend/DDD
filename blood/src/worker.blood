@@ -1641,7 +1641,7 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
     let from_base_bytes: u64 = 0u64
     let from_base_verified: u64 = 0u64
     if problem.is_empty() && !wanted.is_empty() {
-        let b = ddd.tar_gzip.read_base(job.base_path, base_sha, wanted, targets.clone(), job.apply_permissions)
+        let b = ddd.tar_gzip.read_base(ddd.tar_gzip.whole(job.base_path), base_sha, wanted, targets.clone(), job.apply_permissions)
         if !b.ok { problem = "The full backup could not be used: ${b.error}" }
         from_base = b.extracted_files
         from_base_bytes = b.extracted_bytes

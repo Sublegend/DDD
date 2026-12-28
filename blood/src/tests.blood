@@ -1206,6 +1206,104 @@ test "stack_inspect_verifies_every_service_file" {
     }
 }
 
+/// A stack bundle with the containers "web" and "db", in a folder of its own.
+fn test_bundle(root: str, stack: str, seal: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } fails { std.sys.IoError } {
+    let parts = Vec.new<ddd.orchestrator.ContainerBackupResult>()
+    std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"web\"},\"host_config\":{\"mounts\":[{\"type\":\"volume\",\"source\":\"data\",\"destination\":\"/data\"}]}}")?
+    for name in ["web", "db"] {
+        let src = "${root}/src_${name}"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text("${src}/hello", "hello from ${name}")?
+        std.sys.write_text("${src}/large", "${name} 0123456789".repeat(40000u64))?
+        let job = test_job(root, name, [ddd.worker.MountSpec { source_dir: src, arc_prefix: "data/volumes/data", kind: "volume" }])
+        if seal { job.seal_header = ddd.crypt.Keys.seal().header; job.output_path = "${root}/${name}.tar.gz.age" }
+        let made = run_test_backup(root, job)
+        assert made.ok
+        parts.push(ddd.orchestrator.ContainerBackupResult { ok: true, container_name: name.clone(), archive_path: made.archive_path.clone(), archive_sha256: made.archive_sha256.clone() })
+    }
+    std.sys.Fs.make_dir_all("${root}/backups")?
+    let file = "stack_${stack}_1700000000${if seal { ".age.tar" } else { ".tar" }}"
+    let _ = ddd.orchestrator.bundle_stack_tar(stack, "${root}/backups/${file}", parts, 1700000000u64, true)?
+    file
+}
+
+test "a_stack_is_checked_and_seen_where_it_is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm } { let key = ddd.crypt.keygen(); provide { ddd.crypt.Keys.Held(ddd.crypt.KeySet.parse(key, "")) } {
+        for seal in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("ddd_in_place")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = dir.path()
+            let file = test_bundle(root, "app", seal)?
+            let here = "${root}/backups"
+            let before = ddd.crypt.sha256_as_stored("${here}/${file}")
+
+            // Nothing can be written there, so nothing is unpacked there either.
+            std.sys.Fs.make_dir_all("${here}/.ddd")?
+            let ids = ddd.posix.stat_meta_ids(here)
+            assert ddd.posix.apply_metadata(here, ids.uid, ids.gid, 0o555u32, 1700000000u64, false)
+            let scan = ddd.restore.inspect_archive(here, file)
+            assert scan.error == "" && scan.ok
+            assert scan.files_verified == 6u64 && scan.checksums_expected == 6u64
+            // The hash of the whole bundle is that of the file, although it is put together from its parts.
+            assert scan.archive_sha256 == before
+            assert scan.entries.len() == 3u64 && scan.entries[1u64].sha256.len() == 64u64
+            assert ddd.posix.apply_metadata(here, ids.uid, ids.gid, 0o755u32, 1700000000u64, false)
+
+            let top = ddd.browse.look(here, file, "db", "data/volumes/data", "")
+            assert top.error == "" && top.items.len() == 2u64
+            let t = ddd.browse.take(here, file, "db", "data/volumes/data/hello")
+            assert t.error == "" && std.sys.Fs.read_text(t.file)? == "hello from db"
+            assert std.sys.Fs.list(t.stage)?.len() == 1u64 // the file, and no archive
+            std.sys.Fs.remove_tree(t.stage)?
+            let none = ddd.browse.look(here, file, "cache", "", "")
+            assert none.error.contains("cache")
+
+            // Damage in the middle of one service: that one is named, and the hash still covers all of the file.
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(std.sys.Fs.read("${here}/${file}")?.view_of())
+            let bundle = ddd.tar_gzip.Bundle.open("${here}/${file}")
+            let .Some(web) = bundle.of("web") else { assert false; continue }
+            bytes.put_u32_le(web.from + (web.len ?? 0u64) / 2u64, 7u32)
+            std.sys.Fs.write("${here}/${file}", bytes.view_of().to_vec())?
+            let bad = ddd.restore.inspect_archive(here, file)
+            assert !bad.ok && !bad.locked && bad.error.starts_with("web: ")
+            assert bad.archive_sha256 == ddd.crypt.sha256_as_stored("${here}/${file}")
+            assert !ddd.browse.look(here, file, "web", "", "").ok
+            assert ddd.browse.look(here, file, "db", "", "").ok
+
+            // Cut off inside the last service, and right behind it
+            let .Some(db) = bundle.of("db") else { assert false; continue }
+            for end in [db.from + 100u64, db.from + (db.len ?? 0u64)] {
+                std.sys.Fs.write("${here}/${file}", bytes.view_of()[0u64..end].to_vec())?
+                assert !ddd.restore.inspect_archive(here, file).ok
+            }
+            for e in std.sys.Fs.list(here)? { assert !e.name.starts_with(".stack_pf_") }
+        }
+    } }
+}
+
+test "a_made_up_size_in_a_stack_ends_nothing" {
+    provide { std.sys.Host, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_made_up")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for size in [8589934591u64, 9223372036854775807u64, 18446744073709551615u64] {
+            let b = std.bytes.Bytes.new()
+            let record = " size=${size}\n"
+            let text = "${record.len() + 2u64}${record}"
+            b.push_bytes(ddd.tar_gzip.build_entry_header("PaxHeaders/x", 420u32, 0u32, 0u32, text.len(), 0u64, 120u8, "").view_of())
+            b.push_str(text)
+            while b.len() % 512u64 != 0u64 { b.push_bytes([0u8]) }
+            b.push_bytes(ddd.tar_gzip.build_entry_header("containers/web.tar.gz", 420u32, 0u32, 0u32, 5u64, 0u64, 48u8, "").view_of())
+            // More than is read at once, so that the rest is passed over
+            for _ in 0u64..20000u64 { b.push_str("12345678") }
+            std.sys.Fs.write("${root}/stack_x_1.tar", b.view_of().to_vec())?
+            let r = ddd.restore.inspect_archive(root, "stack_x_1.tar")
+            assert !r.ok && r.error.contains("truncated")
+        }
+    }
+}
+
 test "restored_labels_rejoin_stack_only_in_place" {
     let gr = std.json.Value.parse("{\"config\":{\"labels\":{\"com.docker.compose.project\":\"myapp\",\"traefik.enable\":\"true\",\"ddd.restored_from\":\"old.tar.gz\",\"ddd.db.type\":\"postgres\",\"ddd.stack\":\"mine\",\"ddd.drill\":\"true\",\"ddd.sandbox\":\"x\"}}}")?
     let back = std.json.Value.parse(ddd.restore.restore_labels_json(gr, true, "db.tar.gz", ""))?
@@ -2522,7 +2620,7 @@ test "small_backups_hold_only_changes_and_restore_exactly" {
         assert scan.ok
         assert scan.base_archive == "full.tar.gz" && scan.base_files == 5u64 && wanted.len() == 5u64
         assert scan.files_verified == small.checksums_count - 5u64
-        assert ddd.tar_gzip.read_base("${root}/full.tar.gz", full.archive_sha256, wanted, [], false).ok
+        assert ddd.tar_gzip.read_base(ddd.tar_gzip.whole("${root}/full.tar.gz"), full.archive_sha256, wanted, [], false).ok
 
         let target = ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/d", dest_dir: "${root}/out", replace_existing: true }
         std.sys.Fs.make_dir_all("${root}/out")?

@@ -1016,13 +1016,8 @@ fn state_tell(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>
 
 /// Read one archive again. Only a new finding is worth a message; a good archive leaves nothing but the time. Returns
 /// whether it could be read.
-fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem, was_bad: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, it: ddd.orchestrator.BackupArchiveItem, was_bad: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let started = ddd.posix.now_epoch_secs()
-    let no_room = ddd.care.room_error(ctx.backup_dir, items, it)
-    if !no_room.is_empty() {
-        state_record_audit(st_shared, ctx.backup_dir, "verify", "ddd", it.filename, false, no_room, started)
-        return false
-    }
     let stamp = ddd.state.check_stamp(ctx.backup_dir, it.filename)
     let scan = ddd.restore.check_archive(ctx.backup_dir, it.filename)
     // Deleted while it was being read, or the whole folder is gone: that says nothing about the archive.
@@ -1130,7 +1125,7 @@ fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<
             if ddd.care.next_check(ddd.care.not_tried(items, tried, ddd.posix.now_epoch_secs()), ddd.state.load_read_at(ctx.backup_dir), known, settings.verify_every_days, ddd.posix.now_epoch_secs()) is .Some(it) {
                 let was_bad = !ddd.care.damaged(ctx.backup_dir, [it.filename.clone()].to_vec(), checks).is_empty()
                 tried.insert(it.filename.clone(), ddd.posix.now_epoch_secs())
-                more = read_again(ctx, st_shared, items, it, was_bad)
+                more = read_again(ctx, st_shared, it, was_bad)
                 continue
             }
         }
