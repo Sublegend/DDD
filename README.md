@@ -21,7 +21,7 @@
 ![Platforms](docs/assets/badge-platform.svg)
 ![License](docs/assets/badge-license.svg)
 
-Single `6.18 MiB` `FROM scratch` container (`~3.0 MiB` compressed) written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.25`) — full **Backup → Verify → Guided Restore** with an embedded Web UI, CLI, Prometheus metrics, and MCP server.
+Single `6.59 MiB` `FROM scratch` container (`~3.1 MiB` compressed) written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.25`) — full **Backup → Verify → Guided Restore** with an embedded Web UI, CLI, Prometheus metrics, and MCP server.
 
 </div>
 
