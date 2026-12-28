@@ -844,10 +844,13 @@ fn state_record_check(
     stamp: str,
     ok: bool,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    if stamp.is_empty() { return }
+    if !stamp.is_empty() { state_record_read(st_shared, backup_dir, filename, ddd.state.check_note(ok, stamp)) }
+}
+
+fn state_record_read(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, backup_dir: str, filename: str, note: str) needs { std.sys.Fs, std.sys.Clock } {
     state_adopt_notes(st_shared, backup_dir)
     std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
-        st.verified.insert(filename.clone(), ddd.state.check_note(ok, stamp))
+        st.verified.insert(filename.clone(), note.clone())
         if !st.can_save(backup_dir) { return }
         ddd.state.note_read_at(backup_dir, filename, ddd.posix.now_epoch_secs())
         let _ = ddd.state.save_checks(backup_dir, st.verified)
@@ -1081,8 +1084,12 @@ fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex
     // Deleted while it was being read, or the whole folder is gone: that says nothing about the archive.
     if !(try { std.sys.Fs.exists(it.path)? } catch { _ => false }) || !folder_problem(ctx, st_shared).is_empty() { return false }
     let end_s = ddd.posix.now_epoch_secs()
-    if scan.locked || stamp != ddd.state.check_stamp(ctx.backup_dir, it.filename) {
-        ddd.state.note_read_at(ctx.backup_dir, it.filename, end_s)
+    // Another file came in its place meanwhile. That one has its own turn.
+    if stamp != ddd.state.check_stamp(ctx.backup_dir, it.filename) { return true }
+    if scan.locked {
+        let noted = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str => (st.verified.get_str(it.filename) ?? "").clone() }
+        // What was found out while the key was there still holds.
+        if ddd.state.was_read(noted, stamp) { ddd.state.note_read_at(ctx.backup_dir, it.filename, end_s) } else { state_record_read(st_shared, ctx.backup_dir, it.filename, ddd.state.locked_note(stamp)) }
         return true
     }
     state_record_check(st_shared, ctx.backup_dir, it.filename, stamp, scan.ok)
@@ -1163,6 +1170,7 @@ fn run_drill_job(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mu
 fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, scheduled: std.sync.Channel<JobWork>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let more = false
     let tried = Map.new<str, u64>()
+    let looks = Map.new<str, str>() // what each archive looked like a round ago
     let explained: Option<str> = .None // what the README in the backup folder says
     while true {
         std.sys.Clock.sleep(std.time.seconds(if more { 1i64 } else { 30i64 }))
@@ -1178,11 +1186,17 @@ fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<
         explained = ddd.sets.keep_readme(ctx.backup_dir, items, ctx.zone, explained)
         if settings.verify_every_days > 0u64 {
             let known = Vec.new<str>()
+            let now_looks = Map.new<str, str>()
             for it in items {
-                let noted = try { checks.get_str(it.filename)?.clone() } catch { _ => continue }
-                if ddd.state.check_result(noted, ddd.state.check_stamp(ctx.backup_dir, it.filename)) is .Some(_) { known.push(it.filename.clone()) }
+                let stamp = ddd.state.check_stamp(ctx.backup_dir, it.filename)
+                now_looks.insert(it.filename.clone(), stamp.clone())
+                if ddd.state.was_read(checks.get_str(it.filename) ?? "", stamp) { known.push(it.filename.clone()) }
+                // Another file under this name has not been tried.
+                if (looks.get_str(it.filename) ?? "") != stamp { let _ = tried.remove(it.filename) }
             }
-            if ddd.care.next_check(ddd.care.not_tried(items, tried, ddd.posix.now_epoch_secs()), ddd.state.load_read_at(ctx.backup_dir), known, settings.verify_every_days, ddd.posix.now_epoch_secs()) is .Some(it) {
+            let ready = ddd.care.settled(items, known, now_looks, looks)
+            looks = move now_looks
+            if ddd.care.next_check(ddd.care.not_tried(ready, tried, ddd.posix.now_epoch_secs()), ddd.state.load_read_at(ctx.backup_dir), known, settings.verify_every_days, ddd.posix.now_epoch_secs()) is .Some(it) {
                 let was_bad = !ddd.care.damaged(ctx.backup_dir, [it.filename.clone()].to_vec(), checks).is_empty()
                 tried.insert(it.filename.clone(), ddd.posix.now_epoch_secs())
                 more = read_again(ctx, st_shared, it, was_bad)

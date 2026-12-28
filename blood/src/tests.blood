@@ -1834,6 +1834,10 @@ test "a_check_is_remembered_until_the_file_changes" {
         assert ddd.state.check_result(noted, ddd.state.check_stamp(root, small)) == .None
         assert ddd.state.check_stamp(root, "gone_1.tar.gz") == ""
         assert ddd.state.check_result("ok ", "") == .None
+        // One without its key was read, but nothing is known about it.
+        let sealed = ddd.state.locked_note("5 1")
+        assert ddd.state.was_read(sealed, "5 1") && !ddd.state.was_read(sealed, "5 2") && !ddd.state.was_read("locked ", "") && ddd.state.check_result(sealed, "5 1") == .None
+        assert ddd.state.was_read(ddd.state.check_note(false, "5 1"), "5 1")
     }
 }
 
@@ -4142,9 +4146,20 @@ test "every_archive_is_read_again_in_its_turn" {
     assert due_check(all, at, ["a", "b"].to_vec(), 30u64, now) == "c"
     at.insert("c", "${now - 5u64 * day}")
     assert due_check(all, at, ["a", "b"].to_vec(), 30u64, now) == "c"
+    // Deleted and brought back: it was read a day ago, but that was not this file.
+    at.insert("c", "${now - day}")
+    assert due_check(all, at, ["a", "b"].to_vec(), 30u64, now) == "c"
+    assert due_check(all, at, known, 30u64, now) == ""
+    // One that is still being copied has to wait, and one that is known does not.
+    let looks = Map.new<str, str>()
+    for (n, l) in [("a", "1"), ("b", "1"), ("c", "2")] { looks.insert(n.clone(), l.clone()) }
+    let before = Map.new<str, str>()
+    for (n, l) in [("b", "1"), ("c", "1")] { before.insert(n.clone(), l.clone()) }
+    let calm = ddd.care.settled(all, ["a"].to_vec(), looks, before)
+    assert calm.len() == 2u64 && calm[0u64].filename == "a" && calm[1u64].filename == "b"
     // The clock of the computer it came from is ahead.
     let ahead = kept_file("d", now + 9u64 * day)
-    assert ddd.care.last_read(ahead, "${now}", false, now) == now
+    assert ddd.care.last_read(ahead, "${now}", true, now) == now
     // One that could not be read is not tried again at once, although nothing was noted.
     let tried = Map.new<str, u64>()
     tried.insert("c", now)
