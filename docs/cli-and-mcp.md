@@ -12,6 +12,8 @@ docker exec ddd /ddd list <archive> data/volumes           # list files inside a
 docker exec ddd /ddd backup my-app --no-secrets            # scrub passwords for sharing
 docker exec ddd /ddd stack my-stack --changes              # incremental stack backup
 docker exec ddd /ddd verify --all                          # verify SHA-256 of every archive
+docker exec ddd /ddd download <archive> > backup.tar       # copy a backup out, with the full backup it needs (--all: with all that build on it)
+docker exec ddd /ddd unpack <file>                         # take such a file apart that lies in the backup folder
 docker exec ddd /ddd restore <archive>                     # sandbox clone beside the original
 docker exec ddd /ddd restore <archive> --mode direct       # in-place restore under original names
 docker exec ddd /ddd restore <archive> --mode direct --if-one-fails keep  # stack, one service at a time

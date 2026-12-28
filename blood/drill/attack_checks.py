@@ -250,15 +250,19 @@ def run():
         s = call(OPEN, "GET", f"/api/backups/{path}/download")[0]
         check(f"download of {path} is refused", s in (400, 404), s)
 
+    check("read-only cannot unpack", (s := call(LOCKED, "POST", "/api/backups/web_1.tar.gz/unpack", b"", **ro)[0]) == 403, s)
+    s = call(OPEN, "POST", "/api/backups/..%2F..%2Fetc%2Fx.tar/unpack", b"", Origin=f"http://127.0.0.1:{OPEN}")[0]
+    check("unpacking something outside of the backup folder is refused", s in (400, 404), s)
+
     # Every route there is, so that a new one is looked at as well
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "server.blood"), encoding="utf-8") as f:
         source = f.read()
     routes = sorted(set(re.findall(r'req\.method == "([A-Z]+)" && req\.path == "([^"]+)"', source)))
     # Those with a name in them stand here by hand. This notices a new one.
     parts = set(re.findall(r'(?:req\.path|rest)\.(?:starts|ends)_with\("(/[^"]+)"\)', source))
-    check("no route with a name in it is new", parts == {"/api/backups/", "/api/jobs/", "/api/schedules/", "/inspect", "/files", "/files/download", "/download", "/cancel", "/run"}, parts)
+    check("no route with a name in it is new", parts == {"/api/backups/", "/api/jobs/", "/api/schedules/", "/inspect", "/files", "/files/download", "/download", "/unpack", "/cancel", "/run"}, parts)
     routes += [("DELETE", "/api/backups/web_1.tar.gz"), ("DELETE", "/api/schedules/x"), ("POST", "/api/schedules/x/run"), ("POST", "/api/jobs/x/cancel"), ("GET", "/api/jobs/x"), ("GET", "/api/backups/web_1.tar.gz/inspect"),
-               ("GET", "/api/backups/web_1.tar.gz/download"), ("GET", "/api/backups/web_1.tar.gz/files"), ("GET", "/api/backups/web_1.tar.gz/files/download")]
+               ("GET", "/api/backups/web_1.tar.gz/download"), ("GET", "/api/backups/web_1.tar.gz/files"), ("GET", "/api/backups/web_1.tar.gz/files/download"), ("POST", "/api/backups/web_1.tar.gz/unpack")]
     check("the routes were found", len(routes) > 40, routes)
     may, public = {"/mcp", "/api/restore/preflight", "/api/restore/stack/preflight"}, {"/", "/index.html", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout", "/llms.txt"}
     for method, path in routes:

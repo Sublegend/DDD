@@ -56,6 +56,11 @@ pub enum JobWork {
         req: ddd.browse.FilesRequest,
         actor_ip: str,
     }
+    Unpack {
+        job_id: str,
+        name: str,
+        actor_ip: str,
+    }
     Fetch {
         job_id: str,
         name: str,
@@ -271,6 +276,9 @@ fn send_not_saved(fd: std.os.Fd) needs { std.sys.Net } {
     send_json(fd, 500u64, "Internal Server Error", "{\"ok\":false,\"error\":\"This could not be saved, so nothing has changed. The backup folder is full, not writable or not mounted\"}")
 }
 
+/// A browser must never open a download as a page of DDD.
+const FILE_RULES: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nCache-Control: no-store\r\n"
+
 fn send_file_as(fd: std.os.Fd, file_path: str, content_type: str, disposition: str) needs { std.sys.Net, std.sys.Fs } {
     let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(file_path)?) } catch { _ => .None }
     let st = match st_opt {
@@ -290,7 +298,7 @@ fn send_file_as(fd: std.os.Fd, file_path: str, content_type: str, disposition: s
     }
     defer std.sys.Fs.close_quiet(move file_fd)
 
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: ${content_type}\r\nContent-Disposition: ${disposition}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nCache-Control: no-store\r\nContent-Length: ${st.len}\r\nConnection: close\r\n\r\n"
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: ${content_type}\r\nContent-Disposition: ${disposition}\r\n${FILE_RULES}Content-Length: ${st.len}\r\nConnection: close\r\n\r\n"
     let hb: [u8] = hdr
     let sent_hdr = try { std.sys.Net.send(fd, hb)?; true } catch { _ => false }
     if !sent_hdr { return }
@@ -303,6 +311,21 @@ fn send_file_as(fd: std.os.Fd, file_path: str, content_type: str, disposition: s
         let ok = try { std.sys.Net.send(fd, buf.view_of()[0..n])?; true } catch { _ => false }
         if !ok { break }
     }
+}
+
+fn send_set(fd: std.os.Fd, ctx: ServerContext, items: Vec<ddd.orchestrator.BackupArchiveItem>) needs { std.sys.Net, std.sys.Fs } {
+    let p = match ddd.sets.Pack.open(ctx.backup_dir, items, ctx.zone) {
+        .Ok(p) => move p,
+        .Err(why) => {
+            send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":${jstr(why)}}")
+            return
+        }
+    }
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nContent-Disposition: attachment; filename=\"${p.name}\"\r\n${FILE_RULES}Content-Length: ${p.size}\r\nConnection: close\r\n\r\n"
+    if try { std.sys.Net.send(fd, std.bytes.of_str(hdr).view_of())?; true } catch { _ => false } {
+        let _ = p.send({ (piece: [u8]) -> bool => try { std.sys.Net.send(fd, piece)?; true } catch { _ => false } })
+    }
+    p.close()
 }
 
 fn is_request_authenticated(cfg: ddd.auth.AuthConfig, req: HttpRequest, now_epoch: u64) -> bool {
@@ -569,18 +592,30 @@ fn handle_archive_upload(
         }
     }
 
-    let written: u64 = 0u64
     let ok_write = true
+    // The first 512 bytes tell whether this is one archive, or a file with several.
+    let first = std.bytes.Bytes.with_capacity(65536u64)
     let lv = leftover.view_of()
-    if !lv.is_empty() {
-        let take = if lv.len() > content_len { content_len } else { lv.len() }
-        let w = try { std.sys.Fs.write_all(out_fd, lv[0..take])?; true } catch { _ => false }
-        if w { written = written + take } else { ok_write = false }
-    }
-
-    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    first.push_bytes(lv[0..(if lv.len() > content_len { content_len } else { lv.len() })])
+    let some = std.bytes.Bytes.with_capacity(512u64)
     let slow = false
     let minute = std.perf.now_ns()
+    while first.len() < 512u64 && first.len() < content_len {
+        some.clear()
+        if std.perf.now_ns() - minute >= 60000000000u64 { slow = true; ok_write = false; break }
+        let lacks = (if content_len < 512u64 { content_len } else { 512u64 }) - first.len()
+        let n = recv_idle(fd, mut some, lacks, 60000u64)
+        if n == 0u64 { ok_write = false; break }
+        first.push_bytes(some.view_of()[0..n])
+    }
+    let written = first.len()
+    let several = ddd.sets.is_set(first.view_of())
+    let split = ddd.sets.Split.into(ctx.backup_dir)
+    if several { let _ = split.feed(first.view_of()) } else if !(try { std.sys.Fs.write_all(out_fd, first.view_of())?; true } catch { _ => false }) { ok_write = false }
+    let in_vain: u64 = 0u64
+
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    minute = std.perf.now_ns()
     let before = written
     while ok_write && written < content_len {
         chunk.clear()
@@ -596,11 +631,32 @@ fn handle_archive_upload(
             ok_write = false
             break
         }
+        if several {
+            written = written + n
+            // A browser only shows the answer when it could send everything, so a bit more is taken after an error.
+            if !split.feed(chunk.view_of()[0..n]) { in_vain = in_vain + n }
+            if in_vain > 67108864u64 { break }
+            continue
+        }
         let w = try { std.sys.Fs.write_all(out_fd, chunk.view_of()[0..n])?; true } catch { _ => false }
         if w { written = written + n } else { ok_write = false }
     }
 
     let closed = try { std.sys.Fs.close(move out_fd)?; true } catch { _ => false }
+    if several && (ok_write || !split.error.is_empty()) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        match split.finish() {
+            .Ok(parts) => {
+                send_json(fd, 200u64, "OK", "{\"ok\":true,\"filename\":${jstr(parts[parts.len() - 1u64].filename)},\"size_bytes\":${written},\"parts\":${std.json.encode(parts)}}")
+                return true
+            }
+            .Err(why) => {
+                send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":${jstr(why)}}")
+                return false
+            }
+        }
+    }
+    split.give_up()
     if !ok_write || !closed || written != content_len {
         let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
         if slow {
@@ -1105,6 +1161,7 @@ fn run_drill_job(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mu
 fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, scheduled: std.sync.Channel<JobWork>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let more = false
     let tried = Map.new<str, u64>()
+    let explained: Option<str> = .None // what the README in the backup folder says
     while true {
         std.sys.Clock.sleep(std.time.seconds(if more { 1i64 } else { 30i64 }))
         more = false
@@ -1116,6 +1173,7 @@ fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<
         }
         if busy { continue }
         let items = ddd.orchestrator.list_backup_archives(ctx.backup_dir)
+        explained = ddd.sets.keep_readme(ctx.backup_dir, items, ctx.zone, explained)
         if settings.verify_every_days > 0u64 {
             let known = Vec.new<str>()
             for it in items {
@@ -1370,6 +1428,29 @@ fn run_fetch(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<
     state_record_audit(st_shared, ctx.backup_dir, "offsite_fetch", actor, name, ok, msg, end_s)
 }
 
+/// Take a file with several backups apart that somebody put into the backup folder.
+fn run_unpack(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job_id: str, name: str, actor: str, now_s: u64) needs { ddd.crypt.Keys, std.sys.Net, std.sys.Fs, std.sys.Clock, ddd.posix.PosixPerm } {
+    let shown = ddd.state.JobRecord { id: job_id.clone(), kind: "unpack", target: name.clone(), status: "running", stage: "Unpacking…", started_epoch: now_s }
+    state_update_job(st_shared, shown.clone(), "job_update", "Unpacking ${name}…", now_s)
+    let last: u64 = 0u64
+    let work = ddd.restore.begin_work(ctx.backup_dir)
+    defer ddd.restore.end_turn(work)
+    let unmounted = folder_problem(ctx, st_shared)
+    let done: Result<Vec<ddd.sets.Part>, str> = if !unmounted.is_empty() { .Err(unmounted) } else { ddd.sets.unpack(ctx.backup_dir, name, { (n: u64, all: u64) -> bool => fetch_goes_on(ctx, st_shared, shown, if all == 0u64 { 0u64 } else { n * 100u64 / all }, mut last) }) }
+    ddd.orchestrator.clear_cancel(ctx.backup_dir, job_id)
+    let end_s = ddd.posix.now_epoch_secs()
+    let (parts, err): (Vec<ddd.sets.Part>, str) = match done { .Ok(v) => (v.clone(), ""), .Err(e) => ([], e.clone()) }
+    let why = if err == "stopped" { ddd.orchestrator.CANCELLED.clone() } else { err }
+    let ok = why.is_empty()
+    let msg = if ok { "The ${parts.len()} backups in ${name} are ready" } else if why == ddd.orchestrator.CANCELLED { "Cancelled" } else { "${name} could not be unpacked: ${why}" }
+    state_update_job(st_shared, ddd.state.JobRecord {
+        id: job_id.clone(), kind: "unpack", target: name.clone(), status: job_status(ok, why), progress_pct: 100u64,
+        stage: if ok { "Complete" } else if why == ddd.orchestrator.CANCELLED { "Cancelled" } else { "Failed" }, started_epoch: now_s, finished_epoch: end_s,
+        archive_name: if ok { parts[parts.len() - 1u64].filename.clone() } else { "" }, error: why.clone(), result_json: "{\"ok\":${if ok { "true" } else { "false" }},\"parts\":${std.json.encode(parts)},\"error\":${jstr(why)}}",
+    }, if ok { "backup_done" } else { "job_failed" }, msg, end_s)
+    state_record_audit(st_shared, ctx.backup_dir, "unpack", actor, name, ok, msg, end_s)
+}
+
 /// What to say about a job that leaves something out by itself; empty when it does not.
 pub fn own_exclusions_hint(item: ddd.state.ScheduleItem) -> str {
     if item.exclude.is_empty() && item.leave_out.is_empty() { return "" }
@@ -1434,7 +1515,7 @@ fn state_reject_job(
 
 /// Can this job be stopped? "open" when it can, "over" when it has ended, "restore" when it never can.
 pub fn cancel_state(kind: str, status: str) -> str {
-    if !["backup", "stack_backup", "backup_job", "offsite_fetch"].to_vec().contains(kind) { return "restore" }
+    if !["backup", "stack_backup", "backup_job", "offsite_fetch", "unpack"].to_vec().contains(kind) { return "restore" }
     if status == "queued" || status == "running" { "open" } else { "over" }
 }
 
@@ -2384,7 +2465,7 @@ fn handle_connection(
         }
         let checks = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Map<str, str> => st.verified.clone() }
         let ver_json = checks_json(ctx.backup_dir, items, checks)
-        let js = "{\"ok\":true,\"total_bytes\":${total},\"archives\":${std.json.encode(items)},\"verified\":${ver_json},\"scopes\":${scope_json},\"made_by\":${made_json},\"job_titles\":${title_json}}"
+        let js = "{\"ok\":true,\"total_bytes\":${total},\"archives\":${std.json.encode(items)},\"verified\":${ver_json},\"scopes\":${scope_json},\"made_by\":${made_json},\"job_titles\":${title_json},\"sets\":${std.json.encode(ddd.sets.find(ctx.backup_dir, items))}}"
         send_json(fd, 200u64, "OK", js)
         return .None
     }
@@ -2461,12 +2542,37 @@ fn handle_connection(
                 send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid filename\"}")
                 return .None
             }
-            if start_transfer(st_shared) {
-                send_file_stream(fd, "${ctx.backup_dir}/${fname}", fname)
-                end_transfer(st_shared)
-            } else {
-                send_busy(fd)
+            // With others that build on the same full backup, or that one: all in one file
+            let include = Vec.new<str>()
+            for part in query_param(req.query, "include").split(",") { if !part.is_empty() { include.push(url_decode(part)) } }
+            let chosen = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+            if !include.is_empty() {
+                match ddd.sets.choose(ddd.orchestrator.list_backup_archives(ctx.backup_dir), fname, include) {
+                    .Ok(v) => { for it in v { chosen.push(it.clone()) } }
+                    .Err(why) => {
+                        send_json(fd, if why == "Archive not found" { 404u64 } else { 409u64 }, if why == "Archive not found" { "Not Found" } else { "Conflict" }, "{\"ok\":false,\"error\":${jstr(why)}}")
+                        return .None
+                    }
+                }
             }
+            if !start_transfer(st_shared) {
+                send_busy(fd)
+                return .None
+            }
+            if chosen.len() > 1u64 { send_set(fd, ctx, chosen) } else { send_file_stream(fd, "${ctx.backup_dir}/${fname}", fname) }
+            end_transfer(st_shared)
+            return .None
+        }
+        if req.method == "POST" && rest.ends_with("/unpack") {
+            let fv: view str = rest[0..(rest.len() - 7u64)]
+            let fname = url_decode_path(fv.to_owned())
+            if !ddd.posix.is_archive_name(fname) {
+                send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid filename\"}")
+                return .None
+            }
+            let jid = state_alloc_job(st_shared, "unpack", fname, now_s)
+            let queued = enqueue_job(st_shared, ctx.backup_dir, jobs.now, JobWork.Unpack { job_id: jid.clone(), name: fname.clone(), actor_ip: peer_ip.clone() }, jid, "unpack", fname, now_s)
+            send_json(fd, if queued { 202u64 } else { 503u64 }, if queued { "Accepted" } else { "Service Unavailable" }, "{\"ok\":${if queued { "true" } else { "false" }},\"job_id\":${jstr(jid)}${if queued { "" } else { ",\"error\":\"Too many jobs are waiting\"" }}}")
             return .None
         }
         if req.method == "DELETE" && !rest.contains("/") {
@@ -3397,6 +3503,7 @@ fn job_worker_loop(
             JobWork.Backup { job_id, items, schedule, opts, service_options, keep, actor_ip, schedule_id } => {
                 run_backup(ctx, st_shared, job_id, items, schedule, for_job(opts, job_id), service_options, keep, actor_ip, schedule_id, now_s)
             }
+            JobWork.Unpack { job_id, name, actor_ip } => run_unpack(ctx, st_shared, job_id, name, actor_ip, now_s),
             JobWork.Fetch { job_id, name, actor_ip } => run_fetch(ctx, st_shared, job_id, name, actor_ip, now_s),
             JobWork.Files { job_id, req, actor_ip } => {
                 let job = ddd.state.JobRecord { id: job_id.clone(), kind: "files_restore", target: req.archive_filename.clone(), status: "running", progress_pct: 35u64, stage: "Unpacking and checking", started_epoch: now_s }

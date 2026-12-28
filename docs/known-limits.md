@@ -32,7 +32,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 ## Backups, Retention & Time Zones
 
 - **No block-level deduplication:** Incremental backups are file-level, and stack bundles keep each service's archive self-contained. DDD is built for Docker app stacks, configs, and databases — for 500 GB media libraries or deep retention of large mutating binary blobs, pair it with a block-deduplicating tool such as Restic or Kopia.
-- **Incremental dependencies:** An incremental archive (`name_T2~T1.tar.gz`) cannot be restored without its base full archive (`name_T1.tar.gz`). Copy both when moving hosts manually.
+- **Incremental dependencies:** An incremental archive (`name_T2~T1.tar.gz`) cannot be restored without its base full archive (`name_T1.tar.gz`). Copy both when moving hosts manually, or use **Download**, which packs them into one file.
 - **Retention scope:** Job retention rules only prune archives created by that same job; manual backups and older pre-job archives stay until you delete them.
 - **Shared stack volumes:** Copied once per referencing service in a stack bundle so any individual service can be restored standalone; unpacked only once on full-stack restore.
 - **Time zone rules:** Built-in tzdata reflects 2026 rules (custom POSIX `TZ` strings also work; Morocco/Western Sahara Ramadan shifts are omitted).

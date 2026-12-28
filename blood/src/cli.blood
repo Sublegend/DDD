@@ -70,6 +70,7 @@ fn knows(cmd: str, flag: str) -> bool {
         else if cmd == "backup" || cmd == "stack" { "--level --quiesce --no-secrets --changes --json" }
         else if cmd == "list" { "--json --service" }
         else if cmd == "verify" { "--json --all" }
+        else if cmd == "download" { "--all --to" }
         else if cmd == "restore" { "--json --mode --name --service --db --image --folders --replace-folders --if-one-fails --app-folder --app-from --bind --no-start --file --to --overwrite" }
         else if cmd == "config" { "--json --secrets --dry-run --from-offsite" }
         else if cmd == "containers" { "--json --sizes" }
@@ -222,6 +223,7 @@ pub fn parse(args: Vec<str>) -> Args {
     if a.cmd == "list" && n > 2u64 { a.error = "Name one archive, and one folder in it" }
     if a.cmd == "list" && a.services.len() > 1u64 { a.error = "Name one service" }
     if a.cmd == "verify" && (if a.all { n > 0u64 } else { n == 0u64 }) { a.error = if a.all { "Name archives or use --all, not both" } else { "Name an archive, or use --all" } }
+    if (a.cmd == "download" || a.cmd == "unpack") && n != 1u64 { a.error = "Name one ${if a.cmd == "unpack" { "file" } else { "archive" }}" }
     if a.cmd == "config" {
         let what = if n == 0u64 { "" } else { a.pos[0u64].clone() }
         if what == "export" {
@@ -407,10 +409,16 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "verify" {
         return "ddd verify <archive>... | --all [--json]\n\nRead archives and check every file against its SHA-256, with the full backup a small one builds on.${shared}"
     }
+    if cmd == "download" {
+        return "ddd download <archive> [--all] [--to <folder>]\n\nCopy a backup out of DDD, complete: an incremental one comes in one file with the full backup it needs. Uploading that\nfile to another DDD brings all of them back. Without --to, the file goes to the standard output:\n  docker exec ddd /ddd download <archive> > backup.tar\nPowerShell damages files that way. There, write cmd /c \"docker exec ... > backup.tar\".\n\n  --all          with every other backup that builds on the same full one\n  --to <folder>  write it into this folder in the container, and print its path${shared}"
+    }
+    if cmd == "unpack" {
+        return "ddd unpack <file>\n\nTake a file from 'ddd download' or the web page apart that lies in the backup folder. The file is gone afterwards, and the\nbackups that were in it are there instead.${shared}"
+    }
     if cmd == "restore" {
         return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
     }
-    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
+    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd download <archive>           copy a backup out, with the full backup it needs\n  ddd unpack <file>                bring the backups of such a file back\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
 }
 
 /// Does the server on this computer answer? That is all it says: a backup that failed is no reason for Docker or its
@@ -473,6 +481,35 @@ fn list(a: Args, dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Rand
     for it in v.items { say("${pad(if it.kind == "symlink" { "link" } else { size_text(it.size) }, 10u64)}  ${printable(it.path)}${if it.kind == "dir" { "/" } else { "" }}") }
     if v.total > v.items.len() { complain("${v.items.len()} of ${v.total} shown") }
     0u8
+}
+
+fn download(a: Args, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let include = [if a.all { "all" } else { "needed" }].to_vec()
+    let items = match ddd.sets.choose(ddd.orchestrator.list_backup_archives(dir), a.pos[0u64], include) { .Ok(v) => move v, .Err(why) => { complain(why); return 1u8 } }
+    let zone = ddd.zones.find((std.sys.Env.var("TZ") ?? "").trim()) ?? ddd.zones.Zone.utc()
+    let p = match ddd.sets.Pack.open(dir, items, zone) { .Ok(p) => move p, .Err(why) => { complain(why); return 1u8 } }
+    defer p.close()
+    if a.to.is_empty() {
+        let ok = p.send({ (piece: [u8]) -> bool => try { std.sys.Stdio.write_out(piece)?; true } catch { _ => false } })
+        complain(if ok { "${p.name}: ${items.len()} backup(s)" } else { "${p.name} could not be sent to its end" })
+        return if ok { 0u8 } else { 1u8 }
+    }
+    let path = "${a.to}/${p.name}"
+    let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?) } catch { e => { complain(if e.kind is std.sys.IoKind.Exists { "${path} is already there" } else { "${path} could not be written${ddd.posix.why_not_written(e.kind)}" }); return 1u8 } }
+    let fd = std.os.from_raw(raw)
+    let ok = p.send({ (piece: [u8]) -> bool => try { std.sys.Fs.write_all(fd, piece)?; true } catch { _ => false } })
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
+    if ok && closed { say(path); return 0u8 }
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    complain("${path} could not be written")
+    1u8
+}
+
+fn unpack(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Fs, std.sys.Stdio, ddd.posix.PosixPerm } {
+    match ddd.sets.unpack(ctx.backup_dir, a.pos[0u64], { (_: u64, _: u64) -> bool => true }) {
+        .Ok(parts) => { for p in parts { say("${printable(p.filename)}${if p.here { "  (was here already)" } else { "" }}") }; 0u8 }
+        .Err(why) => { complain(why); 1u8 }
+    }
 }
 
 @derive(std.Json)
@@ -972,7 +1009,7 @@ fn schedule(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: 
 /// Everything but `worker`, `serve`, `mcp`, `keygen` and `version`.
 pub fn run(a: Args, sock_path: str, backup_dir: str, worker_image: str, backup_source: str) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // None of these needs to know which container this is.
-    let self_cfg = if ["list", "verify", "config", "settings", "schedule"].to_vec().contains(a.cmd) { ddd.docker_api.SelfMountConfig { backup_dir: backup_dir.clone(), ca_file: (std.sys.Env.var("DDD_CA_FILE") ?? "").trim(), expect_marker: ddd.mount_guard.expects_marker(backup_dir, ddd.mount_guard.MEMORY, ddd.mount_guard.is_on(std.sys.Env.var("DDD_REQUIRE_MOUNT_MARKER") ?? "")), no_mount: ddd.mount_guard.nothing_mounted(backup_dir) } } else { ddd.docker_api.discover_self_config(sock_path, backup_dir, worker_image, backup_source) }
+    let self_cfg = if ["list", "verify", "download", "unpack", "config", "settings", "schedule"].to_vec().contains(a.cmd) { ddd.docker_api.SelfMountConfig { backup_dir: backup_dir.clone(), ca_file: (std.sys.Env.var("DDD_CA_FILE") ?? "").trim(), expect_marker: ddd.mount_guard.expects_marker(backup_dir, ddd.mount_guard.MEMORY, ddd.mount_guard.is_on(std.sys.Env.var("DDD_REQUIRE_MOUNT_MARKER") ?? "")), no_mount: ddd.mount_guard.nothing_mounted(backup_dir) } } else { ddd.docker_api.discover_self_config(sock_path, backup_dir, worker_image, backup_source) }
     let ctx = ddd.mcp.McpContext { sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), role: ddd.auth.AuthRole.Full, place: ddd.offsite.Place.from_env(self_cfg.ca_file), actor: "cli" }
     let unmounted = ddd.mount_guard.problem(self_cfg)
     if !unmounted.is_empty() { complain(unmounted); return 1u8 }
@@ -984,6 +1021,8 @@ pub fn run(a: Args, sock_path: str, backup_dir: str, worker_image: str, backup_s
     defer ddd.restore.end_turn(work)
     if a.cmd == "list" { return list(a, backup_dir) }
     if a.cmd == "verify" { return verify(a, ctx) }
+    if a.cmd == "download" { return download(a, backup_dir) }
+    if a.cmd == "unpack" { return unpack(a, ctx) }
     if a.cmd == "config" { return config(a, ctx) }
     if a.cmd == "restore" { return restore(a, ctx) }
 
