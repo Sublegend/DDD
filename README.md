@@ -27,7 +27,7 @@ Single `6.18 MiB` `FROM scratch` container (`~3.0 MiB` compressed) written in pu
 
 <br />
 
-https://github.com/user-attachments/assets/0a173ca5-c12f-41b9-98af-f00887a778a1
+https://github.com/user-attachments/assets/7a6d35f2-3f82-49a8-a003-7c876d978066
 
 <br />
 
