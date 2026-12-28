@@ -2400,6 +2400,15 @@ fn handle_connection(
                 send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid filename\"}")
                 return .None
             }
+            // Only what there is to see, for whoever does not want to wait until all of it was read
+            if query_param(req.query, "check") == "false" {
+                let scan = ddd.restore.glance(ctx.backup_dir, fname)
+                if role == ddd.auth.AuthRole.ReadOnly { scan = ddd.restore.without_secrets(scan) }
+                let last = ddd.restore.last_check(ctx.backup_dir, fname)
+                let said = match last.result { .Some(ok) => if ok { "true" } else { "false" }, .None => "null" }
+                send_json(fd, 200u64, "OK", "{\"ok\":true,\"last_check\":{\"ok\":${said},\"epoch\":${last.at}},\"scan\":${std.json.encode(scan)}}")
+                return .None
+            }
             let stamp = ddd.state.check_stamp(ctx.backup_dir, fname)
             let scan = ddd.restore.inspect_archive(ctx.backup_dir, fname)
             if !scan.locked { state_record_check(st_shared, ctx.backup_dir, fname, stamp, scan.ok) }

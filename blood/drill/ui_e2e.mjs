@@ -337,6 +337,11 @@ async function main() {
     await browser.click('tr.in-grp td:nth-child(2)');
     await waitFor('Inspect Files loaded', () => browser.evalJs(`document.getElementById('drawer').classList.contains('open') && !!document.querySelector('.ftree button[data-act="ins-fold"]')`), 20000);
     check('clicking middle of nested backup row opens Inspect on Files tab', true);
+    const glance = await browser.evalJs(`({ text: document.getElementById('dBody').innerText, full: !!ins.full, last: ins.last, manifest: !!ins.scan.manifest_json })`);
+    check('a backup opens without being checked again, and says when it was', !glance.full && glance.last.ok === true && glance.last.epoch > 0 && /Verified .*\d/.test(glance.text) && glance.manifest, JSON.stringify(glance));
+    await browser.click('#insVerify');
+    await waitFor('the check asked for', () => browser.evalJs(`!!ins.full && !ins.checking && /SHA-256 verified, \\d+ of \\d+ files match/.test(document.getElementById('dBody').innerText)`), 20000);
+    check('Verify checks every file and keeps the list open', await browser.evalJs(`!!document.querySelector('.ftree button[data-act="ins-fold"]')`));
 
     // 5. Selective file restore: single primary button invariant + stays in Inspect drawer
     await browser.click('.ftree button[data-act="ins-fold"]');

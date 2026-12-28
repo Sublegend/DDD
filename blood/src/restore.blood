@@ -1010,10 +1010,36 @@ pub fn look_at_backup(backup_dir: str, archive_filename: str, collect_entries: b
     let work = begin_work(backup_dir)
     defer end_turn(work)
     let side = ddd.tar_gzip.Side.new()
-    let (scan, listed) = ddd.tar_gzip.check_archive_at(ddd.tar_gzip.whole("${backup_dir}/${archive_filename}"), collect_entries, mut side)
+    let (scan, listed) = ddd.browse.check(backup_dir, archive_filename, "", ddd.tar_gzip.whole("${backup_dir}/${archive_filename}"), collect_entries, mut side)
     if !scan.ok || scan.base_archive.is_empty() { return scan }
     let bases = Bases { backup_dir: backup_dir.clone(), open: [] }
     with_base(scan, bases.check(scan, listed))
+}
+
+/// What the last check of an archive said, as long as it is still the same file, and when that was.
+pub struct LastCheck {
+    result: Option<bool>,
+    at: u64, // 0 when it is not known
+}
+
+pub fn last_check(backup_dir: str, archive_filename: str) -> LastCheck needs { std.sys.Fs } {
+    let noted = try { ddd.state.load_checks(backup_dir).get_str(archive_filename)?.clone() } catch { _ => "" }
+    let result = ddd.state.check_result(noted, ddd.state.check_stamp(backup_dir, archive_filename))
+    if result is .None { return LastCheck { result: .None, at: 0u64 } }
+    let at = try { std.num.parse_u64(ddd.state.load_read_at(backup_dir).get_str(archive_filename)?)? } catch { _ => 0u64 }
+    LastCheck { result: result, at: at }
+}
+
+/// What there is to show about an archive before anybody checks it. Only its beginning is read, and what is known about
+/// its files from before. `ok` says that it can be opened, not that it is intact.
+pub fn glance(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let path = "${backup_dir}/${archive_filename}"
+    if archive_filename.ends_with(".tar") { return ddd.tar_gzip.Bundle.open(path).scan }
+    if ddd.browse.has_list(backup_dir, archive_filename, "") { return ddd.browse.known(backup_dir, archive_filename, "", ddd.tar_gzip.whole(path)) }
+    let r = ddd.tar_gzip.read_record(ddd.tar_gzip.whole(path))
+    r.ok = !r.golden_record_json.is_empty() && !r.locked
+    if r.ok { r.error = "" }
+    r
 }
 
 /// The same for an archive of any kind, without the list of its files.
@@ -2763,9 +2789,9 @@ struct Checked {
 }
 
 /// Check every service archive of a stack bundle where it is, against the manifest and file by file. The bundle is read
-/// once from start to end, and nothing is written. Returns them in the order of the manifest,
+/// once from start to end, and nothing is written but the lists of its files. Returns them in the order of the manifest,
 /// and the SHA-256 of the whole bundle, empty when it could not be read to its end.
-fn check_members(backup_dir: str, bundle: ddd.tar_gzip.Bundle, members: Vec<StackMemberMeta>) -> (Vec<Checked>, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn check_members(backup_dir: str, bundle: ddd.tar_gzip.Bundle, archive_filename: str, members: Vec<StackMemberMeta>) -> (Vec<Checked>, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // In the order they have in the file
     let order = Vec.new<(u64, u64)>()
     for i in 0u64..members.len() { order.push((match bundle.file(members[i].inner_file) { .Some(p) => p.from, .None => 18446744073709551615u64 }, i)) }
@@ -2789,7 +2815,7 @@ fn check_members(backup_dir: str, bundle: ddd.tar_gzip.Bundle, members: Vec<Stac
         let again = at.from < hashed
         side.in_bundle = !again
         if !again { whole = ddd.crypt.hash_part(bundle.path, hashed, .Some(at.from - hashed), mut side.outer) && whole }
-        let (scan, listed) = ddd.tar_gzip.check_archive_at(at, false, mut side)
+        let (scan, listed) = ddd.browse.check(backup_dir, archive_filename, mem.name, at, false, mut side)
         if !again {
             // What is left of an archive that is damaged or has no key
             let end = at.from + (at.len ?? 0u64)
@@ -2831,7 +2857,7 @@ pub fn inspect_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.T
         scan.ok = false
         scan.error = "stack_manifest.json lists no services"
     }
-    let (all, sha) = check_members(backup_dir, bundle, members)
+    let (all, sha) = check_members(backup_dir, bundle, archive_filename, members)
     scan.archive_sha256 = sha
     for i in 0u64..members.len() {
         let part = all[i].scan
@@ -2892,7 +2918,7 @@ pub fn preflight_stack_archive(
     let all_ver = true
     let all_direct = true
 
-    let read = check_members(self_cfg.backup_dir, bundle, members).0
+    let read = check_members(self_cfg.backup_dir, bundle, archive_filename, members).0
     for p in read {
         if p.scan.locked { return StackPreflightResponse { ok: false, error: p.error.clone(), archive_filename: archive_filename.clone(), services: [] } }
     }

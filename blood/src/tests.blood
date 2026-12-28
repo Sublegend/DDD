@@ -1247,10 +1247,17 @@ test "a_stack_is_checked_and_seen_where_it_is" {
             // The hash of the whole bundle is that of the file, although it is put together from its parts.
             assert scan.archive_sha256 == before
             assert scan.entries.len() == 3u64 && scan.entries[1u64].sha256.len() == 64u64
+            let quick = ddd.restore.glance(here, file)
+            assert quick.ok && quick.files_verified == 0u64 && quick.stack_manifest_json.contains("\"db\"")
+            assert ddd.restore.last_check(here, file).result is .None
             assert ddd.posix.apply_metadata(here, ids.uid, ids.gid, 0o755u32, 1700000000u64, false)
 
+            // The check leaves the lists behind, but never those of an encrypted backup.
+            assert ddd.restore.inspect_archive(here, file).ok
+            assert ddd.browse.has_list(here, file, "web") == !seal && ddd.browse.has_list(here, file, "db") == !seal
             let top = ddd.browse.look(here, file, "db", "data/volumes/data", "")
             assert top.error == "" && top.items.len() == 2u64
+            assert ddd.browse.has_list(here, file, "db")
             let t = ddd.browse.take(here, file, "db", "data/volumes/data/hello")
             assert t.error == "" && std.sys.Fs.read_text(t.file)? == "hello from db"
             assert std.sys.Fs.list(t.stage)?.len() == 1u64 // the file, and no archive
@@ -1276,10 +1283,33 @@ test "a_stack_is_checked_and_seen_where_it_is" {
             for end in [db.from + 100u64, db.from + (db.len ?? 0u64)] {
                 std.sys.Fs.write("${here}/${file}", bytes.view_of()[0u64..end].to_vec())?
                 assert !ddd.restore.inspect_archive(here, file).ok
+                assert !ddd.restore.glance(here, file).ok
             }
             for e in std.sys.Fs.list(here)? { assert !e.name.starts_with(".stack_pf_") }
         }
     } }
+}
+
+test "a_service_name_leads_out_of_no_folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_service_name")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let here = "${root}/backups"
+        let good = std.sys.Fs.read("${here}/${test_bundle(root, "app", false)?}")?
+        let .Some(web) = ddd.tar_gzip.Bundle.open("${here}/stack_app_1700000000.tar").of("web") else { assert false; return }
+        let text = "{\"stack_name\":\"x\",\"containers\":[{\"name\":\"/../../../../evil\",\"archive\":\"containers/web.tar.gz\"}]}"
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(ddd.tar_gzip.build_entry_header("stack_manifest.json", 420u32, 0u32, 0u32, text.len(), 0u64, 48u8, "").view_of())
+        b.push_str(text)
+        while b.len() % 512u64 != 0u64 { b.push_bytes([0u8]) }
+        b.push_bytes(good.view_of()[(web.from - 512u64)..good.len()])
+        std.sys.Fs.write("${here}/stack_bad_1.tar", b.view_of().to_vec())?
+        // What the path would need to lead somewhere
+        std.sys.Fs.make_dir_all("${here}/.ddd/browse/stack_bad_1.tar+")?
+        assert ddd.restore.inspect_archive(here, "stack_bad_1.tar").files_verified == 3u64
+        for at in [root, here, "${here}/.ddd"] { for e in std.sys.Fs.list(at)? { assert !e.name.contains("evil") } }
+    }
 }
 
 test "a_made_up_size_in_a_stack_ends_nothing" {
@@ -1300,6 +1330,32 @@ test "a_made_up_size_in_a_stack_ends_nothing" {
             std.sys.Fs.write("${root}/stack_x_1.tar", b.view_of().to_vec())?
             let r = ddd.restore.inspect_archive(root, "stack_x_1.tar")
             assert !r.ok && r.error.contains("truncated")
+            assert !ddd.restore.glance(root, "stack_x_1.tar").ok
+        }
+    }
+}
+
+test "the_list_of_a_new_archive_is_taken_over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_adopt")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let file = test_bundle(root, "app", false)?
+        let here = "${root}/backups"
+        let wait = "${root}/lists"
+        std.sys.Fs.make_dir_all(wait)?
+        for name in ["web", "db"] {
+            let .Some(at) = ddd.tar_gzip.Bundle.open("${here}/${file}").of(name) else { assert false; continue }
+            let side = ddd.tar_gzip.Side.new()
+            let (scan, listed) = ddd.tar_gzip.check_archive_at(at, "${wait}/${name}.body", false, mut side)
+            assert scan.ok && !side.list_lost
+            ddd.browse.keep_for_later(here, wait, name, scan, listed, "${wait}/${name}.body")
+        }
+        ddd.browse.adopt_lists(here, wait, file, ["web", "db"].to_vec())
+        for name in ["web", "db"] {
+            assert ddd.browse.has_list(here, file, name)
+            let v = ddd.browse.look(here, file, name, "data/volumes/data", "")
+            assert v.ok && v.items.len() == 2u64 && v.roots.len() == 1u64
         }
     }
 }

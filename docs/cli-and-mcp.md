@@ -108,7 +108,7 @@ curl -b cookies.txt http://localhost:8080/api/containers
 1. **Discover** — `GET /api/containers` lists stacks and containers with their mounts. `looks_like_media: true` in `mount_details` marks a mount whose container path looks like media or downloads (`/movies`, `/data/tv`, `/downloads`; never below a `config` folder). It is a hint only: nothing is left out until the settings say so.
 2. **Set defaults** — `POST /api/container-settings` for each stack or container (`ContainerSettings`). Media, download, and cache exclusions belong here. The call replaces the target's whole entry, so read `GET /api/container-settings` first and send back what should stay.
 3. **Create jobs** — `POST /api/schedules` with targets, time, and retention. Jobs inherit the defaults from step 2.
-4. **Run and verify** — `POST /api/schedules/<id>/run?wait=true`, or without `?wait=true` and follow `GET /api/jobs/<id>`. Then check `GET /api/backups/<file>/inspect`.
+4. **Run and verify** — `POST /api/schedules/<id>/run?wait=true`, or without `?wait=true` and follow `GET /api/jobs/<id>`. Then check `GET /api/backups/<file>/inspect`, which reads the whole archive (`?check=false` only shows what is in it and how its last check went).
 
 ```bash
 curl -X POST http://localhost:8080/api/container-settings \

@@ -22,6 +22,7 @@ Storage media can silently corrupt data over time. By default, DDD re-reads ever
 - If an archive is damaged, DDD alerts you, displays a banner at the top of the Web UI, sets `"backups_ok": false`, and notes whether an offsite copy exists.
 - Adjust the frequency or turn checks off under **Settings → Regular checks**.
 - Stack bundles are checked where they are. Nothing is unpacked, so no extra free space is needed, and a backup folder on a network drive is only read from once.
+- Opening a backup in the Web UI does not check it again: it shows when the last check was, and **Verify** starts one now.
 
 ### Automated Restore Drills
 

@@ -269,7 +269,7 @@ For a single run with other options use `POST /api/backup/container` or `POST /a
 - `GET  /api/events` — Server-Sent Events stream for live job progress.
 - `GET  /api/backups` — Archive catalog, verified map, scopes map, total bytes. `base`: the full archive a small one builds on; `needed_by`: the reverse. `made_by` and `job_titles`: the job that made an archive, by file name.
 - `POST /api/backups/upload?filename=<name.tar.gz>` — Streaming raw binary upload (atomic `.tmp` -> final). `409` if the name is taken, `507` if the file does not fit on the disk. At most 6 uploads and downloads run at once (`503`).
-- `GET  /api/backups/<file>/inspect` — Stream SHA-256 verification + Golden Record + Compose preview.
+- `GET  /api/backups/<file>/inspect` — Stream SHA-256 verification + Golden Record + Compose preview. Reads the whole archive; with `?check=false` only its beginning, and `last_check` says how the last verification went (`ok` is null if there was none).
 - `GET  /api/backups/<file>/files?service=&folder=&search=` — What is in one folder of an archive, or a search by name. Without `folder`: the mounts, by their path in the container. A stack archive needs `service`; without it the answer lists `services`. At most 500 `items`; `total` counts all.
 - `GET  /api/backups/<file>/files/download?service=&path=` — One file, or a folder as `.tar.gz`, checked against its SHA-256. Refused to read-only tokens.
 - `GET  /api/backups/<file>/download` — Streaming archive download.
