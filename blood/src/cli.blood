@@ -410,7 +410,7 @@ pub fn help_text(cmd: str) -> str {
         return "ddd verify <archive>... | --all [--json]\n\nRead archives and check every file against its SHA-256, with the full backup a small one builds on.${shared}"
     }
     if cmd == "download" {
-        return "ddd download <archive> [--all] [--to <folder>]\n\nCopy a backup out of DDD, complete: an incremental one comes in one file with the full backup it needs. Uploading that\nfile to another DDD brings all of them back. Without --to, the file goes to the standard output:\n  docker exec ddd /ddd download <archive> > backup.tar\nPowerShell damages files that way. There, write cmd /c \"docker exec ... > backup.tar\".\n\n  --all          with every other backup that builds on the same full one\n  --to <folder>  write it into this folder in the container, and print its path${shared}"
+        return "ddd download <archive> [--all] [--to <folder>]\n\nCopy a backup out of DDD, complete: an incremental one comes in one file with the full backup it needs. Uploading that\nfile to another DDD brings all of them back. Without --to, the file goes to the standard output:\n  docker exec ddd /ddd download <archive> > backup.tar\nA full backup alone comes as it is, so give it the ending it has in DDD, such as .tar.gz.\nPowerShell damages files that way. There, write cmd /c \"docker exec ... > backup.tar\".\n\n  --all          with every other backup that builds on the same full one\n  --to <folder>  write it into this folder in the container, and print its path${shared}"
     }
     if cmd == "unpack" {
         return "ddd unpack <file>\n\nTake a file from 'ddd download' or the web page apart that lies in the backup folder. The file is gone afterwards, and the\nbackups that were in it are there instead.${shared}"
@@ -495,12 +495,15 @@ fn download(a: Args, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
         return if ok { 0u8 } else { 1u8 }
     }
     let path = "${a.to}/${p.name}"
-    let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?) } catch { e => { complain(if e.kind is std.sys.IoKind.Exists { "${path} is already there" } else { "${path} could not be written${ddd.posix.why_not_written(e.kind)}" }); return 1u8 } }
+    if try { std.sys.Fs.exists(path)? } catch { _ => false } { complain("${path} is already there"); return 1u8 }
+    // It gets its name when it is complete: the folder may be one that a DDD looks at.
+    let half = "${path}.download_${std.perf.now_ns()}.tmp"
+    let raw = try { std.os.into_raw(std.sys.Fs.open(half, std.sys.OpenHow.CreateNew)?) } catch { e => { complain("${path} could not be written${ddd.posix.why_not_written(e.kind)}"); return 1u8 } }
     let fd = std.os.from_raw(raw)
     let ok = p.send({ (piece: [u8]) -> bool => try { std.sys.Fs.write_all(fd, piece)?; true } catch { _ => false } })
     let closed = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
-    if ok && closed { say(path); return 0u8 }
-    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    if ok && closed && ddd.orchestrator.install_new(half, path) { say(path); return 0u8 }
+    let _ = try { std.sys.Fs.remove(half)? } catch { _ => () }
     complain("${path} could not be written")
     1u8
 }
