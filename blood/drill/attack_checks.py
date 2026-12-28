@@ -5,7 +5,7 @@
 Starts two containers from the image, one without a password and one with. They get no Docker socket, so nothing here can
 touch the containers on this machine. Both are removed at the end.
 """
-import concurrent.futures, gzip, hashlib, io, json, os, re, socket, subprocess, sys, tarfile, time, urllib.error, urllib.request
+import concurrent.futures, gzip, hashlib, io, json, os, re, socket, subprocess, sys, tarfile, tempfile, time, urllib.error, urllib.request
 
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "ddd:drill"
 OPEN, LOCKED = 18091, 18092
@@ -253,6 +253,52 @@ def run():
     check("read-only cannot unpack", (s := call(LOCKED, "POST", "/api/backups/web_1.tar.gz/unpack", b"", **ro)[0]) == 403, s)
     s = call(OPEN, "POST", "/api/backups/..%2F..%2Fetc%2Fx.tar/unpack", b"", Origin=f"http://127.0.0.1:{OPEN}")[0]
     check("unpacking something outside of the backup folder is refused", s in (400, 404), s)
+
+    check("nor can another website unpack", (s := call(OPEN, "POST", "/api/backups/x.tar/unpack", b"", Origin="https://evil.example")[0]) == 403, s)
+
+    # Files with several backups: all of it is taken, or nothing
+    def several(listed, entries, cut=None):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as t:
+            note = json.dumps({"ddd_set": 1, "archives": [{"filename": n, "size_bytes": s} for n, s in listed]}).encode()
+            for i, d in [(tarfile.TarInfo("ddd_set.json"), note)] + entries:
+                i.size = len(d)
+                t.addfile(i, io.BytesIO(d))
+        return buf.getvalue()[:cut]
+    def entry(name, **pax):
+        i = tarfile.TarInfo(name)
+        i.pax_headers = pax
+        return i
+    box = "ddd-attack-open"
+    here = lambda: docker("exec", box, "/ddd", "list").stdout
+    was = here()
+    two = [("set_2.tar.gz", 4), ("set_3~2.tar.gz", 4)]
+    for what, data in {
+        "a name that leads elsewhere": several([("../set_1.tar.gz", 4)], [(entry("../set_1.tar.gz"), b"evil")]),
+        "another name in a pax header": several([("set_1.tar.gz", 4)], [(entry("set_1.tar.gz", path="../../etc/x.tar.gz"), b"evil")]),
+        "the same backup twice": several([("set_1.tar.gz", 4)] * 2, [(entry("set_1.tar.gz"), b"evil")] * 2),
+        "one that is not listed": several(two[:1], [(entry(n), b"evil") for n, _ in two]),
+        "one that is missing": several(two, [(entry("set_2.tar.gz"), b"evil")]),
+        "a link instead of a backup": several(two[:1], [(link("set_2.tar.gz", "/etc/passwd"), b"")]),
+        "sizes that no file has": several([(n, 2**64 - 1) for n, _ in two], [(entry(n), b"evil") for n, _ in two]),
+        "no end": several(two, [(entry(n), b"evil") for n, _ in two], 2600),
+    }.items():
+        s = upload(OPEN, "backups_x.tar", data)
+        check(f"a file with several backups is refused: {what}", s == 400 and here() == was and alive(OPEN), (s, here()))
+    check("a proper one is taken", (s := upload(OPEN, "backups_x.tar", several(two, [(entry(n), b"evil") for n, _ in two]))) == 200 and "set_3~2.tar.gz" in here(), s)
+    for n, _ in two[::-1]:
+        call(OPEN, "DELETE", f"/api/backups/{n}")
+
+    # The same made-up sizes, in a file that was copied into the folder
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "backups_odd.tar"), "wb") as f:
+            f.write(several([(n, 2**64 - 1) for n, _ in two], [(entry(n), b"evil") for n, _ in two]))
+        r = docker("cp", os.path.join(d, "backups_odd.tar"), f"{box}:/backups/")
+        s = call(OPEN, "GET", "/api/backups")
+        check("made-up sizes in a copied file stop nothing", r.returncode == 0 and s[0] == 200 and b"backups_odd.tar" not in s[1] and alive(OPEN), (r.stderr, s))
+        s = docker("exec", box, "/ddd", "unpack", "backups_odd.tar")
+        check("nor does unpacking it", s.returncode == 1 and "damaged" in s.stderr and here() == was, s)
+        call(OPEN, "DELETE", "/api/backups/backups_odd.tar")
 
     # Every route there is, so that a new one is looked at as well
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "server.blood"), encoding="utf-8") as f:

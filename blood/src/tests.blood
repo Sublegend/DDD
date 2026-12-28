@@ -5790,6 +5790,34 @@ test "backups_that_belong_together_travel_in_one_file" {
             assert std.sys.Fs.list(bad)?.is_empty()
         }
 
+        // Sizes that no file has, in one that somebody copied here
+        for sizes in [["18446744073709551615", "1"], ["18446744073709551615", "18446744073709551615"], ["1", "18446744073709551000"]] {
+            let b = std.bytes.Bytes.new()
+            let note = "{\"ddd_set\":1,\"archives\":[{\"filename\":\"web_1.tar.gz\",\"size_bytes\":${sizes[0u64]}},{\"filename\":\"web_2~1.tar.gz\",\"size_bytes\":${sizes[1u64]}}]}"
+            b.push_bytes(ddd.tar_gzip.build_entry_header("ddd_set.json", 420u32, 0u32, 0u32, note.len(), 0u64, 48u8, "").view_of())
+            b.push_str(note)
+            while b.len() < 8192u64 { b.push_byte(0u8) }
+            std.sys.Fs.write("${bad}/odd.tar", b.view_of().to_vec())?
+            assert ddd.sets.find(bad, []).is_empty()
+            assert ddd.sets.unpack(bad, "odd.tar", { (_: u64, _: u64) -> bool => true }) is .Err(_)
+            assert split_into(bad, b.view_of(), 512u64) is .Err(_)
+            assert std.sys.Fs.list(bad)?.len() == 1u64
+            std.sys.Fs.remove("${bad}/odd.tar")?
+        }
+
+        // Encrypted ones travel the same way.
+        for n in ["web_1700000000.tar.gz.age", "web_1700100000~1700000000.tar.gz.age"] { std.sys.write_text("${from}/locked_${n}", "secret ${n}")? }
+        let locked = match ddd.sets.choose(ddd.orchestrator.list_backup_archives(from), "locked_web_1700100000~1700000000.tar.gz.age", ["needed"].to_vec()) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let lp = match ddd.sets.Pack.open(from, locked, utc) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let sealed = std.bytes.Bytes.new()
+        assert lp.send({ (piece: [u8]) -> bool => { sealed.push_bytes(piece); true } })
+        lp.close()
+        assert sealed.len() == lp.size && parts_in(split_into(bad, sealed.view_of(), 700u64)).len() == 2u64
+        for l in locked {
+            assert std.sys.Fs.read_text("${bad}/${l.filename}")? == std.sys.Fs.read_text("${from}/${l.filename}")?
+            std.sys.Fs.remove("${bad}/${l.filename}")?
+        }
+
         // More than 8 GiB does not fit into an ordinary header.
         let big = std.bytes.Bytes.new()
         let note = "{\"ddd_set\":1,\"archives\":[{\"filename\":\"web_1.tar.gz\",\"size_bytes\":9663676416}]}"
@@ -5804,8 +5832,10 @@ test "backups_that_belong_together_travel_in_one_file" {
 
         // One that somebody copied into the backup folder
         let set = "${bad}/${p.name}"
-        std.sys.Fs.write(set, out.view_of()[0u64..2000u64].to_vec())?
-        assert ddd.sets.find(bad, []).is_empty()
+        for cut in [2000u64, out.len() - 2048u64] {
+            std.sys.Fs.write(set, out.view_of()[0u64..cut].to_vec())?
+            assert ddd.sets.find(bad, []).is_empty()
+        }
         std.sys.Fs.write(set, out.view_of().to_vec())?
         let found = ddd.sets.find(bad, ddd.orchestrator.list_backup_archives(bad))
         assert found.len() == 1u64 && found[0u64].missing == 3u64 && found[0u64].archives.len() == 3u64

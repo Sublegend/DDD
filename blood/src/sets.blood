@@ -168,7 +168,7 @@ pub fn Pack.open(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, zone:
     push_entry(mut p.head, MARK, std.json.encode(note), at)
     let text = readme(items, zone)
     if !text.is_empty() { push_entry(mut p.head, README, text, at) }
-    p.size = p.size + p.head.len()
+    p.size = if items.len() == 1u64 { items[0u64].size_bytes } else { p.size + p.head.len() }
     .Ok(move p)
 }
 
@@ -262,6 +262,8 @@ pub fn Split.feed(mut s: Split, data: [u8]) -> bool needs { std.sys.Fs } {
             }
         }
     }
+    // What was written may be all the room there was, and the rest of an upload can take a while.
+    if !s.error.is_empty() { s.give_up() }
     s.error.is_empty()
 }
 
@@ -307,15 +309,16 @@ fn Split.file_begins(mut s: Split, name: str, size: u64) needs { std.sys.Fs } {
     if !listed || size == 0u64 { s.error = BROKEN.clone(); return }
     let path = "${s.dir}/${name}"
     let there: Option<u64> = try { .Some(std.sys.Fs.stat(path)?.len) } catch { _ => .None }
-    s.parts.push(Part { filename: name.clone(), here: there is .Some(_) })
     if there is .Some(len) {
+        s.parts.push(Part { filename: name.clone(), here: true })
         if len != size { s.error = "Another file with the name '${name}' is already here. Delete it first" }
         return
     }
     s.kind = "file"
     let why = ""
     s.out = try { std.os.into_raw(std.sys.Fs.open("${path}.${s.tag}", std.sys.OpenHow.CreateNew)?) } catch { e => { why = ddd.posix.why_not_written(e.kind); -1i32 } }
-    if s.out < 0i32 { s.error = "The backups in the file could not be written${why}" }
+    if s.out < 0i32 { s.error = "The backups in the file could not be written${why}"; return }
+    s.parts.push(Part { filename: name.clone(), here: false })
 }
 
 fn Split.entry_ends(mut s: Split) needs { std.sys.Fs } {
@@ -409,16 +412,19 @@ pub fn find(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>) -> Vec<Fou
         let size = try { std.sys.Fs.stat("${dir}/${e.name}")?.len } catch { _ => continue }
         let .Some(n) = read_note("${dir}/${e.name}") else { continue }
         let f = Found { filename: e.name.clone(), size_bytes: size, archives: [], missing: 0u64 }
-        let all: u64 = 0u64
+        // The least that such a file takes: its first entry, the archives with a header each, and the end. The sizes stand
+        // in the file and can be any number, so they are only taken off what is there.
+        let left = if size > 2048u64 { size - 2048u64 } else { 0u64 }
+        let whole = size > 2048u64
         for a in n.archives {
-            all = all + a.size_bytes
+            if whole && a.size_bytes < left && left - a.size_bytes >= 512u64 + padding(a.size_bytes) { left = left - a.size_bytes - 512u64 - padding(a.size_bytes) } else { whole = false }
             f.archives.push(a.filename.clone())
             let here = false
             for it in items { if it.filename == a.filename && it.size_bytes == a.size_bytes { here = true } }
             if !here { f.missing = f.missing + 1u64 }
         }
         // Somebody may still be copying it.
-        if size > all { out.push(move f) }
+        if whole { out.push(move f) }
     }
     out
 }
@@ -431,7 +437,11 @@ pub fn unpack(dir: str, name: str, tell: |u64, u64| -> bool) -> Result<Vec<Part>
     let .Some(note) = read_note(path) else { return .Err("'${name}' is not a file with several backups of DDD") }
     let all = try { std.sys.Fs.stat(path)?.len } catch { _ => 0u64 }
     let need: u64 = 0u64
-    for a in note.archives { if !(try { std.sys.Fs.exists("${dir}/${a.filename}")? } catch { _ => false }) { need = need + a.size_bytes } }
+    for a in note.archives {
+        if try { std.sys.Fs.exists("${dir}/${a.filename}")? } catch { _ => false } { continue }
+        if a.size_bytes > all || need > all - a.size_bytes { return .Err(BROKEN.clone()) }
+        need = need + a.size_bytes
+    }
     let full = ddd.tar_gzip.no_room(ddd.posix.free_bytes(dir), need)
     if !full.is_empty() { return .Err(full) }
     let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { _ => return .Err("'${name}' cannot be read") }
