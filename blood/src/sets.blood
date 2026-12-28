@@ -1,0 +1,465 @@
+namespace ddd.sets;
+
+// Several backups in one file, to take them somewhere else. A backup that holds only what changed is of no use without
+// its full one, so a download brings both. The file is a plain tar with the archives in it as they are: DDD takes it
+// apart again when it is uploaded, and without DDD any tar program does. The first entry says what is in it.
+
+const MARK: str = "ddd_set.json"
+pub const README: str = "README.txt"
+const README_HEAD: str = "About the incremental backups here (written by DDD)"
+const MAX_NOTE_BYTES: u64 = 4194304u64
+const MAX_PAX_BYTES: u64 = 65536u64
+const PIECE_BYTES: u64 = 262144u64
+const BROKEN: str = "The file is damaged or incomplete, so nothing was taken from it"
+
+@derive(std.Json)
+pub struct Listed {
+    filename: str,
+    size_bytes: u64,
+}
+
+@derive(std.Json)
+pub struct Note {
+    ddd_set: u64,
+    archives: Vec<Listed>,
+}
+
+fn is_ours(name: str) -> bool {
+    let end = ddd.posix.archive_ending(name)
+    ddd.posix.is_archive_name(name) && (end.starts_with(".tar.gz") || name.starts_with("stack_"))
+}
+
+// ---- Which backups belong together ----
+
+/// The archives for a download of `name`, the full one first. `include`: names of others that build on the same full one,
+/// or "all" of them. The full one always comes along when something needs it.
+pub fn choose(items: Vec<ddd.orchestrator.BackupArchiveItem>, name: str, include: Vec<str>) -> Result<Vec<ddd.orchestrator.BackupArchiveItem>, str> {
+    let base = ""
+    let found = false
+    for it in items { if it.filename == name { found = true; base = it.base.clone() } }
+    if !found { return .Err("Archive not found") }
+    let root = if base.is_empty() { name.clone() } else { base }
+    let every = include.contains("all")
+    let wanted = [name.clone()].to_vec()
+    for n in include { if n != "all" && n != "needed" && !wanted.contains(n) { wanted.push(n.clone()) } }
+    let out = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+    let small = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+    let taken: u64 = 0u64
+    for it in items {
+        let asked = wanted.contains(it.filename)
+        if it.filename == root {
+            out.push(it.clone())
+            if asked { taken = taken + 1u64 }
+        } else if it.base == root && (every || asked) {
+            small.push(it.clone())
+            if asked { taken = taken + 1u64 }
+        }
+    }
+    if taken != wanted.len() { return .Err("Only backups that build on the same full backup go into one file") }
+    if out.is_empty() { return .Err("The full backup '${root}' is not here") }
+    small.sort_by { (a: ddd.orchestrator.BackupArchiveItem, b: ddd.orchestrator.BackupArchiveItem) -> std.Ordering => a.modified_epoch.cmp(b.modified_epoch) }
+    for s in small { out.push(s.clone()) }
+    .Ok(move out)
+}
+
+fn local(epoch: u64, zone: ddd.zones.Zone) -> str {
+    let here = epoch.to_i64() + zone.offset_at(epoch.to_i64())
+    let iso = ddd.posix.format_epoch_iso(if here < 0i64 { 0u64 } else { here.to_u64() })
+    if iso.len() < 16u64 { return iso }
+    let day: view str = iso[0u64..10u64]
+    let time: view str = iso[11u64..16u64]
+    "${day} ${time}"
+}
+
+/// A name for the download. It must not look like an archive itself.
+pub fn file_name(items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zone) -> str {
+    let last = items[items.len() - 1u64]
+    let day = local(last.modified_epoch, zone).split(" ")[0u64].clone()
+    "backups_${last.target_name}_${day}.tar"
+}
+
+/// What to know about the incremental backups among these, for someone who looks at the files without DDD. Empty when
+/// there are none.
+pub fn readme(items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zone) -> str {
+    let groups = Vec.new<str>()
+    let names = Vec.new<str>()
+    for it in items {
+        if ddd.posix.is_archive_name(it.filename) { names.push(it.filename.clone()) } else { continue }
+        if it.base.is_empty() { continue }
+        let key = "${it.kind}:${it.target_name}"
+        if !groups.contains(key) { groups.push(key) }
+    }
+    if groups.is_empty() { return "" }
+    groups.sort()
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("${README_HEAD}\n\nDDD made these backups: https://github.com/Sublegend/DDD\n\nA name with a ~ in it is an incremental backup. It holds only what changed since an\nearlier full backup, so it takes two files to restore it: itself and that full backup.\nCopy both, and do not rename them.\n")
+    for g in groups {
+        let mine = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+        let needed = Vec.new<str>()
+        for it in items {
+            if "${it.kind}:${it.target_name}" != g || it.base.is_empty() || !names.contains(it.filename) { continue }
+            if !needed.contains(it.base) { needed.push(it.base.clone()) }
+        }
+        for it in items { if names.contains(it.filename) && ("${it.kind}:${it.target_name}" == g) && (!it.base.is_empty() || needed.contains(it.filename)) { mine.push(it.clone()) } }
+        mine.sort_by { (x: ddd.orchestrator.BackupArchiveItem, y: ddd.orchestrator.BackupArchiveItem) -> std.Ordering => x.modified_epoch.cmp(y.modified_epoch) }
+        b.push_str("\n${mine[0u64].target_name}${if mine[0u64].kind == "stack" { " (stack)" } else { "" }}\n")
+        for it in mine {
+            let when = local(it.modified_epoch, zone)
+            if it.base.is_empty() {
+                b.push_str("  ${when}  Full         ${it.filename}\n")
+            } else {
+                b.push_str("  ${when}  Incremental  ${it.filename}\n                                 needs ${it.base}${if names.contains(it.base) { "" } else { " (which is not here)" }}\n")
+            }
+        }
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+/// Keep the README in the backup folder up to date, as long as there is something to say. `last`: what this returned the
+/// time before. One that somebody else wrote stays as it is, and one that was deleted only comes back with news.
+pub fn keep_readme(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zone, last: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let text = readme(items, zone)
+    if last is .Some(l) { if l == text { return last.clone() } }
+    let path = "${dir}/${README}"
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => return last.clone() }
+    let old = if there { try { std.sys.Fs.read_text(path)? } catch { _ => return last.clone() } } else { "" }
+    if there && !old.starts_with(README_HEAD) { return .Some(text) }
+    if old == text { return .Some(text) }
+    let done = if text.is_empty() { try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false } } else { ddd.state.atomic_write_text(path, text) }
+    if done { .Some(text) } else { last.clone() }
+}
+
+// ---- Packing ----
+
+fn padding(size: u64) -> u64 { (512u64 - size % 512u64) % 512u64 }
+
+fn push_entry(mut b: std.bytes.Bytes, name: str, text: str, mtime: u64) {
+    b.push_bytes(ddd.tar_gzip.build_entry_header(name, 420u32, 0u32, 0u32, text.len(), mtime, 48u8, "").view_of())
+    b.push_str(text)
+    let zeros: [u8; 512] = [0u8; 512]
+    b.push_bytes(zeros[0u64..padding(text.len())])
+}
+
+/// Archives that are ready to be sent as one file. A single one goes out as it is.
+pub struct Pack {
+    name: str,
+    size: u64,
+    head: std.bytes.Bytes,
+    files: Vec<(i32, u64)>, // open, so that a backup job cannot delete one meanwhile; and how long it is
+    heads: Vec<std.bytes.Bytes>,
+}
+
+pub fn Pack.open(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zone) -> Result<Pack, str> needs { std.sys.Fs } {
+    let p = Pack { name: if items.len() == 1u64 { items[0u64].filename.clone() } else { file_name(items, zone) }, size: 1024u64, head: std.bytes.Bytes.new(), files: [], heads: [] }
+    let note = Note { ddd_set: 1u64, archives: [] }
+    for it in items {
+        let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${it.filename}", std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { std.sys.IoError { .. } => -1i32 }
+        if raw < 0i32 {
+            p.close()
+            return .Err("'${it.filename}' cannot be read")
+        }
+        p.files.push((raw, it.size_bytes))
+        note.archives.push(Listed { filename: it.filename.clone(), size_bytes: it.size_bytes })
+        let h = ddd.tar_gzip.build_entry_header(it.filename, 420u32, 0u32, 0u32, it.size_bytes, it.modified_epoch, 48u8, "")
+        p.size = p.size + h.len() + it.size_bytes + padding(it.size_bytes)
+        p.heads.push(move h)
+    }
+    let at = items[items.len() - 1u64].modified_epoch
+    push_entry(mut p.head, MARK, std.json.encode(note), at)
+    let text = readme(items, zone)
+    if !text.is_empty() { push_entry(mut p.head, README, text, at) }
+    p.size = if items.len() == 1u64 { items[0u64].size_bytes } else { p.size + p.head.len() }
+    .Ok(move p)
+}
+
+/// Give all of it to `emit`, piece by piece. False when that stopped, or when an archive could not be read to its end.
+pub fn Pack.send(p: Pack, emit: |[u8]| -> bool) -> bool needs { std.sys.Fs } {
+    if p.files.len() == 1u64 { return p.send_file(0u64, emit) }
+    let zeros: [u8; 1024] = [0u8; 1024]
+    if !emit(p.head.view_of()) { return false }
+    for i in 0u64..p.files.len() {
+        if !emit(p.heads[i].view_of()) || !p.send_file(i, emit) { return false }
+        let pad = padding(p.files[i].1)
+        if pad > 0u64 && !emit(zeros[0u64..pad]) { return false }
+    }
+    emit(zeros[0u64..1024u64])
+}
+
+fn Pack.send_file(p: Pack, i: u64, emit: |[u8]| -> bool) -> bool needs { std.sys.Fs } {
+    let (raw, left) = p.files[i]
+    let fd = std.os.from_raw(raw)
+    let buf = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+    let ok = true
+    while ok && left > 0u64 {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some_max(fd, mut buf, if left < PIECE_BYTES { left } else { PIECE_BYTES })? } catch { _ => 0u64 }
+        ok = n > 0u64 && emit(buf.view_of()[0u64..n])
+        left = left - n
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+pub fn Pack.close(p: Pack) needs { std.sys.Fs } {
+    for (raw, _) in p.files { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
+}
+
+// ---- Taking apart ----
+
+@derive(std.Json)
+pub struct Part {
+    filename: str,
+    here: bool, // it was in the backup folder already
+}
+
+pub struct Split {
+    dir: str,
+    tag: str,
+    error: str,
+    note: Option<Note>,
+    parts: Vec<Part>,
+    ended: bool,
+    head: std.bytes.Bytes,
+    pax: ddd.tar_gzip.PaxOverrides,
+    kind: str,              // of the current entry: "note", "pax", "file" or "skip"
+    text: std.bytes.Bytes,  // of a note or pax entry
+    left: u64,
+    pad: u64,
+    out: i32,
+}
+
+/// Is this the beginning of such a file? It takes the first 512 bytes to tell.
+pub fn is_set(head: [u8]) -> bool {
+    head.len() >= 512u64 && ddd.tar_gzip.extract_cstr_field(head[0u64..100u64]) == MARK && ddd.tar_gzip.header_checksum_ok(head[0u64..512u64])
+}
+
+pub fn Split.into(dir: str) -> Split {
+    Split { dir: dir.clone(), tag: "upload_${std.perf.now_ns()}.tmp", error: "", note: .None, parts: [], ended: false, head: std.bytes.Bytes.with_capacity(512u64), pax: ddd.tar_gzip.empty_pax(), kind: "skip", text: std.bytes.Bytes.new(), left: 0u64, pad: 0u64, out: -1i32 }
+}
+
+/// Take the next piece. False when something is wrong: `error` says what.
+pub fn Split.feed(mut s: Split, data: [u8]) -> bool needs { std.sys.Fs } {
+    let at: u64 = 0u64
+    while at < data.len() && s.error.is_empty() && !s.ended {
+        let rest = data.len() - at
+        if s.left > 0u64 {
+            let n = if rest < s.left { rest } else { s.left }
+            if s.kind == "file" { s.write(data[at..(at + n)]) } else if s.kind != "skip" { s.text.push_bytes(data[at..(at + n)]) }
+            s.left = s.left - n
+            at = at + n
+            if s.left == 0u64 { s.entry_ends() }
+        } else if s.pad > 0u64 {
+            let n = if rest < s.pad { rest } else { s.pad }
+            s.pad = s.pad - n
+            at = at + n
+        } else {
+            let want = 512u64 - s.head.len()
+            let n = if rest < want { rest } else { want }
+            s.head.push_bytes(data[at..(at + n)])
+            at = at + n
+            if s.head.len() == 512u64 {
+                s.entry_begins()
+            }
+        }
+    }
+    // What was written may be all the room there was, and the rest of an upload can take a while.
+    if !s.error.is_empty() { s.give_up() }
+    s.error.is_empty()
+}
+
+fn Split.write(mut s: Split, data: [u8]) needs { std.sys.Fs } {
+    if s.out < 0i32 { return }
+    let fd = std.os.from_raw(s.out)
+    let why = try { std.sys.Fs.write_all(fd, data)?; "" } catch { e => "The backups in the file could not be written${ddd.posix.why_not_written(e.kind)}" }
+    let _ = std.os.into_raw(move fd)
+    if !why.is_empty() { s.error = why }
+}
+
+fn Split.entry_begins(mut s: Split) needs { std.sys.Fs } {
+    let h = std.mem.replace(mut s.head, std.bytes.Bytes.with_capacity(512u64))
+    let v = h.view_of()
+    if ddd.tar_gzip.is_all_zero_512(v) { s.ended = true; return }
+    if !ddd.tar_gzip.header_checksum_ok(v) { s.error = BROKEN.clone(); return }
+    let kind = v[156u64]
+    let size = if s.pax.has_size { s.pax.size } else { ddd.tar_gzip.parse_octal_field(v[124u64..136u64]) }
+    let name = if s.pax.path.is_empty() { ddd.tar_gzip.extract_cstr_field(v[0u64..100u64]) } else { s.pax.path.clone() }
+    s.text.clear()
+    s.left = size
+    s.pad = padding(size)
+    s.kind = "skip"
+    if kind == 120u8 {
+        s.kind = "pax"
+        if size > MAX_PAX_BYTES { s.error = BROKEN.clone() }
+        return
+    }
+    s.pax = ddd.tar_gzip.empty_pax()
+    if kind == 48u8 || kind == 0u8 {
+        if s.note is .None {
+            s.kind = "note"
+            if name != MARK || size > MAX_NOTE_BYTES || size == 0u64 { s.error = BROKEN.clone() }
+        } else if name != README { s.file_begins(name, size) }
+    }
+    if s.left == 0u64 && s.error.is_empty() { s.entry_ends() }
+}
+
+fn Split.file_begins(mut s: Split, name: str, size: u64) needs { std.sys.Fs } {
+    let listed = false
+    if s.note is .Some(n) { for a in n.archives { if a.filename == name && a.size_bytes == size { listed = true } } }
+    for p in s.parts { if p.filename == name { listed = false } }
+    if !listed || size == 0u64 { s.error = BROKEN.clone(); return }
+    let path = "${s.dir}/${name}"
+    let there: Option<u64> = try { .Some(std.sys.Fs.stat(path)?.len) } catch { _ => .None }
+    if there is .Some(len) {
+        s.parts.push(Part { filename: name.clone(), here: true })
+        if len != size { s.error = "Another file with the name '${name}' is already here. Delete it first" }
+        return
+    }
+    s.kind = "file"
+    let why = ""
+    s.out = try { std.os.into_raw(std.sys.Fs.open("${path}.${s.tag}", std.sys.OpenHow.CreateNew)?) } catch { e => { why = ddd.posix.why_not_written(e.kind); -1i32 } }
+    if s.out < 0i32 { s.error = "The backups in the file could not be written${why}"; return }
+    s.parts.push(Part { filename: name.clone(), here: false })
+}
+
+fn Split.entry_ends(mut s: Split) needs { std.sys.Fs } {
+    if s.kind == "pax" { ddd.tar_gzip.parse_pax_records(s.text.view_of(), mut s.pax) }
+    if s.kind == "note" {
+        match note_of(try { s.text.to_str()? } catch { _ => "" }) {
+            .Some(n) => s.note = .Some(n),
+            .None => s.error = BROKEN.clone(),
+        }
+    }
+    if s.kind == "file" { s.close_file() }
+    s.text.clear()
+}
+
+fn Split.close_file(mut s: Split) needs { std.sys.Fs } {
+    if s.out < 0i32 { return }
+    let closed = try { std.sys.Fs.close(std.os.from_raw(s.out))?; true } catch { _ => false }
+    s.out = -1i32
+    if !closed && s.error.is_empty() { s.error = "The backups in the file could not be written" }
+}
+
+fn note_of(text: str) -> Option<Note> {
+    let n = try { std.json.decode<Note>(text)? } catch { _ => return .None }
+    if n.ddd_set != 1u64 || n.archives.is_empty() { return .None }
+    for a in n.archives { if !is_ours(a.filename) || ddd.server.sanitize_upload_filename(ddd.docker_api.url_encode_segment(a.filename)) is .None { return .None } }
+    .Some(n)
+}
+
+/// Everything has arrived: give the archives their names. All of them, or the reason why not. The full one, which comes
+/// first in the file, gets its name first, so that no small one is ever here without it.
+pub fn Split.finish(mut s: Split) -> Result<Vec<Part>, str> needs { std.sys.Fs } {
+    let count = match s.note { .Some(n) => n.archives.len(), .None => 0u64 }
+    if s.error.is_empty() && (!s.ended || count == 0u64 || s.parts.len() != count) { s.error = BROKEN.clone() }
+    if !s.error.is_empty() { s.give_up(); return .Err(s.error.clone()) }
+    for p in s.parts {
+        if p.here { continue }
+        let path = "${s.dir}/${p.filename}"
+        if !ddd.orchestrator.install_new("${path}.${s.tag}", path) {
+            s.give_up()
+            return .Err("'${p.filename}' could not be put into the backup folder")
+        }
+    }
+    .Ok(s.parts.clone())
+}
+
+/// Leave nothing half done behind.
+pub fn Split.give_up(mut s: Split) needs { std.sys.Fs } {
+    s.close_file()
+    for p in s.parts { if !p.here { let _ = try { std.sys.Fs.remove("${s.dir}/${p.filename}.${s.tag}")? } catch { _ => () } } }
+}
+
+// ---- Such files in the backup folder ----
+
+/// A file with several backups that somebody put into the backup folder.
+@derive(std.Json)
+pub struct Found {
+    filename: str,
+    size_bytes: u64,
+    archives: Vec<str>,
+    missing: u64, // how many of them are not in the backup folder
+}
+
+/// What the first entry of a file says, if it is such a file and all of it is there.
+fn read_note(path: str) -> Option<Note> needs { std.sys.Fs } {
+    let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { _ => return .None }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    let want: u64 = 512u64
+    let part = std.bytes.Bytes.new()
+    while b.len() < want {
+        part.clear()
+        let n = try { std.sys.Fs.read_some_max(fd, mut part, if want - b.len() < 65536u64 { want - b.len() } else { 65536u64 })? } catch { _ => 0u64 }
+        if n == 0u64 { return .None }
+        b.push_bytes(part.view_of()[0u64..n])
+        if want == 512u64 && b.len() == 512u64 {
+            if !is_set(b.view_of()) { return .None }
+            let size = ddd.tar_gzip.parse_octal_field(b.view_of()[124u64..136u64])
+            if size > MAX_NOTE_BYTES { return .None }
+            want = 512u64 + size
+        }
+    }
+    note_of(try { std.text.from_utf8_slice(b.view_of()[512u64..b.len()])? } catch { _ => "" })
+}
+
+pub fn find(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>) -> Vec<Found> needs { std.sys.Fs } {
+    let out = Vec.new<Found>()
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for e in entries {
+        if ddd.posix.archive_ending(e.name) != ".tar" || e.name.starts_with("stack_") || !ddd.posix.is_archive_name(e.name) { continue }
+        let size = try { std.sys.Fs.stat("${dir}/${e.name}")?.len } catch { _ => continue }
+        let .Some(n) = read_note("${dir}/${e.name}") else { continue }
+        let f = Found { filename: e.name.clone(), size_bytes: size, archives: [], missing: 0u64 }
+        // The least that such a file takes: its first entry, the archives with a header each, and the end. The sizes stand
+        // in the file and can be any number, so they are only taken off what is there.
+        let left = if size > 2048u64 { size - 2048u64 } else { 0u64 }
+        let whole = size > 2048u64
+        for a in n.archives {
+            if whole && a.size_bytes < left && left - a.size_bytes >= 512u64 + padding(a.size_bytes) { left = left - a.size_bytes - 512u64 - padding(a.size_bytes) } else { whole = false }
+            f.archives.push(a.filename.clone())
+            let here = false
+            for it in items { if it.filename == a.filename && it.size_bytes == a.size_bytes { here = true } }
+            if !here { f.missing = f.missing + 1u64 }
+        }
+        // Somebody may still be copying it.
+        if whole { out.push(move f) }
+    }
+    out
+}
+
+/// Take a file in the backup folder apart. It is gone afterwards: what was in it is there now. `tell` gets how much is
+/// done, and of how much, and can stop it.
+pub fn unpack(dir: str, name: str, tell: |u64, u64| -> bool) -> Result<Vec<Part>, str> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let path = "${dir}/${name}"
+    if !ddd.posix.is_archive_name(name) { return .Err("Invalid filename") }
+    let .Some(note) = read_note(path) else { return .Err("'${name}' is not a file with several backups of DDD") }
+    let all = try { std.sys.Fs.stat(path)?.len } catch { _ => 0u64 }
+    let need: u64 = 0u64
+    for a in note.archives {
+        if try { std.sys.Fs.exists("${dir}/${a.filename}")? } catch { _ => false } { continue }
+        if a.size_bytes > all || need > all - a.size_bytes { return .Err(BROKEN.clone()) }
+        need = need + a.size_bytes
+    }
+    let full = ddd.tar_gzip.no_room(ddd.posix.free_bytes(dir), need)
+    if !full.is_empty() { return .Err(full) }
+    let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { _ => return .Err("'${name}' cannot be read") }
+    let fd = std.os.from_raw(raw)
+    let s = Split.into(dir)
+    let buf = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+    let done: u64 = 0u64
+    let stopped = false
+    while true {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some_max(fd, mut buf, PIECE_BYTES)? } catch { _ => 0u64 }
+        if n == 0u64 || !s.feed(buf.view_of()[0u64..n]) { break }
+        done = done + n
+        if !tell(done, all) { stopped = true; break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if stopped { s.give_up(); return .Err("stopped") }
+    let r = s.finish()
+    if r is .Ok(_) { let _ = try { std.sys.Fs.remove(path)? } catch { _ => () } }
+    r
+}

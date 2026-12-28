@@ -687,6 +687,9 @@ async function main() {
 
     // Colours that say something stay apart, also on the row below the mouse
     const tones = `(() => { const s = getComputedStyle(document.querySelector('#dockerList .row')); return ['--ok', '--warn', '--err'].map(v => s.getPropertyValue(v).trim()).concat(s.backgroundColor); })()`;
+    // The bar of a running job moves the rows away from the mouse when it comes or goes.
+    await waitFor('no job runs', () => browser.evalJs(`!Object.values(state.jobs).some(jobActive)`), 30000);
+    await sleep(400);
     await browser.hover('#dockerList .row .name');
     await sleep(400);
     const hovered = await browser.evalJs(tones);
@@ -776,6 +779,15 @@ async function main() {
     await browser.evalJs(`pick('app-one_1700000100.tar.gz.age', blob1)`);
     const twice = await upText();
     check('a backup that is here already is not sent again', /already here/.test(twice) && await browser.evalJs(`!up.xhr`), twice);
+    const clash = await browser.evalJs(`(async () => {
+      const keep = up, d = new DataTransfer(), i = document.getElementById('uploadInput');
+      for (const n of ['app-one_1700000100.tar.gz.age', 'other_1700000100.tar.gz']) d.items.add(new File(['x'], n));
+      i.files = d.files; i.dispatchEvent(new Event('change', { bubbles: true }));
+      const said = document.getElementById('upWin').innerText;
+      up = keep; showUpload();
+      return said;
+    })()`);
+    check('another file under the name of a backup that is here is not passed over in silence', /Upload failed/.test(clash) && /app-one_1700000100\.tar\.gz\.age is already here/.test(clash), clash);
     await browser.click('[data-act="up-look"]');
     check('Look inside opens the files', await browser.evalJs(`drawer === 'inspect' && ins.file === 'app-one_1700000100.tar.gz.age'`));
     await browser.evalJs(`closeDrawer(); pick('junk_1700000100.tar.gz', 'this is no archive')`);
@@ -788,6 +800,124 @@ async function main() {
     check('and the list does not call it damaged', /Damaged/.test(word.plain) && /Full backup missing/.test(word.gone) && !/Damaged/.test(word.gone), JSON.stringify(word));
     await browser.click('[data-act="up-close"]');
     await browser.evalJs(`(async () => { for (const f of ['junk_1700000100.tar.gz', 'app-one_1700000100.tar.gz.age']) await api('/api/backups/' + f, { method: 'DELETE' }); await loadBackups(); })()`);
+
+    // Incremental backups: what belongs together travels together, and the day that was meant is the one that is offered
+    const ddd = (...args) => dind('exec', 'ddd', '/ddd', ...args);
+    for (const word of ['monday', 'tuesday']) {
+      dind('exec', 'app-one', 'sh', '-c', `echo ${word} > /data/day.txt`);
+      ddd('backup', 'app-one', '--changes');
+      await sleep(1100);
+    }
+    await browser.evalJs(`(async () => { await loadBackups(); switchView('backups'); bView.open.add('container:app-one'); renderBackups(); })()`);
+    const kin = await browser.evalJs(`(() => { const s = state.backups.filter(b => b.target_name === 'app-one' && b.base); return { small: s.map(b => b.filename), full: s[0].base, meta: [...document.querySelectorAll('tr.in-grp')].find(r => r.innerHTML.includes(s[0].filename)).querySelector('.meta').textContent }; })()`);
+    const [tue, mon] = kin.small;
+    check('an incremental backup says which full one it needs', kin.small.length === 2 && /Incremental/.test(kin.meta) && /needs /.test(kin.meta), JSON.stringify(kin));
+    const packed = await browser.evalJs(`(async () => {
+      const seen = {}, box = f => [...document.querySelectorAll('[data-pack]')].find(e => e.dataset.pack === f), go = document.getElementById('packGo');
+      const on = () => [...document.querySelectorAll('[data-pack]')].filter(e => e.checked).map(e => e.dataset.pack);
+      openPack(${JSON.stringify(kin.full)}); seen.full = on(); seen.fullUrl = packUrl(); closePack();
+      document.querySelector('[data-act="pack"][data-file="${mon}"]').click();
+      seen.open = !document.getElementById('packWin').hidden && document.getElementById('app').inert;
+      seen.mon = on(); seen.monUrl = packUrl(); seen.locked = box(${JSON.stringify(kin.full)}).disabled;
+      document.getElementById('packAll').click();
+      seen.all = on(); seen.allUrl = packUrl(); seen.text = document.getElementById('packWin').innerText;
+      window.monBlob = await (await fetch(seen.monUrl)).blob();
+      const r = await fetch(seen.allUrl); window.allBlob = await r.blob();
+      seen.name = r.headers.get('content-disposition'); seen.size = allBlob.size; seen.monSize = monBlob.size;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      seen.closed = document.getElementById('packWin').hidden && !document.getElementById('app').inert;
+      for (const f of ${JSON.stringify([kin.full, mon, tue])}) window['b' + f] = await (await fetch('/api/backups/' + encodeURIComponent(f) + '/download')).blob();
+      return seen;
+    })()`);
+    check('a full backup can be downloaded by itself', packed.full.length === 1 && !packed.fullUrl.includes('include'), JSON.stringify(packed));
+    check('an incremental one always comes with its full one', packed.open && packed.locked && packed.mon.join() === [kin.full, mon].join() && packed.monSize > 0 && packed.monSize < packed.size, JSON.stringify(packed));
+    check('or with all that build on it', packed.all.length === 3 && /3 backups in one file/.test(packed.text) && /backups_app-one_\d{4}-\d\d-\d\d\.tar/.test(packed.name) && packed.closed, JSON.stringify(packed));
+
+    const clearKin = () => browser.evalJs(`(async () => { closeUpload(); await api('/api/backups/' + encodeURIComponent(${JSON.stringify(kin.full)}) + '?dependents=1', { method: 'DELETE' }); await loadBackups(); })()`);
+    const upState = () => browser.evalJs(`({ title: document.getElementById('upTitle').textContent, text: document.getElementById('upWin').innerText, name: up.name, days: [...document.querySelectorAll('#upDay option')].map(o => o.value), chosen: document.getElementById('upDay')?.value || '' })`);
+    const pickAll = list => browser.evalJs(`(() => { const d = new DataTransfer(); for (const [name, key] of ${JSON.stringify(list)}) d.items.add(new File([window[key]], name)); const i = document.getElementById('uploadInput'); i.files = d.files; i.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await clearKin();
+    await pickAll([['backups_app-one_2026-12-28 (1).tar', 'allBlob']]);
+    await upReady();
+    const three = await upState();
+    check('the file is taken apart, and the newest backup in it is suggested', three.days.join() === [tue, mon, kin.full].join() && three.chosen === tue && /Which backup/.test(three.title) && /full backup is intact/.test(three.text), JSON.stringify(three));
+    const whole = () => browser.evalJs(`({ said: document.getElementById('upSet').innerText, ok: ${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f]) })`);
+    const checked = await waitFor('all of them are checked', async () => { const w = await whole(); return /full backup and its 2 incremental ones are verified/.test(w.said) && w; }, 20000);
+    check('all backups in the file are checked, not only the chosen one', checked.ok.every(v => v === true), JSON.stringify(checked));
+    const says = await browser.evalJs(`(() => {
+      const f = ${JSON.stringify([kin.full, mon, tue])}, keep = { ...state.verified }, set = more => ({ names: f, done: new Set([f[2]]), ...more }), line = s => { const d = document.createElement('div'); d.innerHTML = setLine(s, f[2]); return d.innerText.trim(); };
+      const seen = { earlier: line(set({ over: true })) };
+      state.verified[f[1]] = false; seen.bad = line(set({ over: true })); seen.day = fullTime(state.backups.find(b => b.filename === f[1]).modified_epoch);
+      delete state.verified[f[0]]; delete state.verified[f[1]]; seen.busy = line(set());
+      state.verified = keep; seen.gone = damagedOf(['gone_1.tar.gz']).length;
+      return seen;
+    })()`);
+    check('how the others are is said in plain words, with the day', says.busy === 'Checking 2 others that belong to it… You can restore this one now.' && says.bad === `Another backup is damaged: ${says.day}. You can still restore this one.` && says.earlier === 'The 2 others that belong to it passed an earlier check' && says.gone === 0, JSON.stringify(says));
+    await browser.evalJs(`(() => { const d = document.getElementById('upDay'); d.value = ${JSON.stringify(mon)}; d.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await upReady();
+    await browser.click('[data-act="up-restore"]');
+    check('an older one can be chosen, and Restore is about that one', await browser.evalJs(`drawer === 'restore' && rs.file === ${JSON.stringify(mon)}`));
+    await browser.evalJs(`closeDrawer()`);
+
+    await clearKin();
+    await pickAll([[mon, 'b' + mon]]);
+    await upReady();
+    const alone = await upState();
+    check('an incremental backup without its full one asks for it by name', alone.text.includes(kin.full) && /Upload full backup/.test(alone.text) && !alone.days.length, JSON.stringify(alone));
+    await pickAll([[tue, 'b' + tue]]);
+    await upReady();
+    const wrong = await upState();
+    check('another file is not taken for it', wrong.name === mon && wrong.text.includes(`${tue} is not the full backup it needs`), JSON.stringify(wrong));
+    await pickAll([[kin.full.replace('.tar', ' (1).tar'), 'b' + kin.full]]);
+    await upReady();
+    const back = await upState();
+    check('then the window is about the incremental one again, not the full one', back.name === mon && back.chosen === mon && /app-one can be restored now/.test(back.title), JSON.stringify(back));
+    await browser.click('[data-act="up-restore"]');
+    check('and Restore restores that day', await browser.evalJs(`drawer === 'restore' && rs.file === ${JSON.stringify(mon)}`));
+    await browser.evalJs(`closeDrawer()`);
+
+    await clearKin();
+    await pickAll([[tue, 'b' + tue], [mon, 'b' + mon], [kin.full, 'b' + kin.full]]);
+    await upReady();
+    const loose = await upState();
+    check('single files can be uploaded together', loose.days.length === 3 && loose.chosen === tue, JSON.stringify(loose));
+    await browser.evalJs(`closeUpload()`);
+
+    // The same file, copied into the backup folder
+    const setName = ddd('download', mon, '--all', '--to', '/backups').split('/').pop();
+    await clearKin();
+    const notice = await browser.evalJs(`document.getElementById('setList').innerText`);
+    check('such a file in the backup folder is noticed', notice.includes(setName) && /3 backups/.test(notice) && /Unpack/.test(notice), notice);
+    await browser.click('[data-act="unpack"]');
+    await waitFor('the file is unpacked', () => browser.evalJs(`!!up && up.phase === 'ready' && !state.sets.length`), 20000);
+    const unpacked = await upState();
+    check('it can be unpacked there, and is gone then', unpacked.days.length === 3 && unpacked.chosen === tue, JSON.stringify(unpacked));
+    await waitFor('the unpacked ones are checked', async () => /full backup and its 2 incremental ones are verified/.test((await whole()).said), 20000);
+    await browser.evalJs(`closeUpload()`);
+    // Deleted and brought back, a file is another one: what was known about the old one does not count.
+    const list = '/var/lib/docker/volumes/ddd_backups/_data';
+    sh('docker', ['exec', HOST_NAME, 'touch', `${list}/${kin.full}`]);
+    await browser.evalJs(`loadBackups()`);
+    const stale = await browser.evalJs(`${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f] ?? null)`);
+    await browser.evalJs(`openInspect(${JSON.stringify(mon)})`);
+    await browser.click('#insVerify');
+    const set = await waitFor('the set is verified', () => browser.evalJs(`/full backup and its 2 incremental ones are verified/.test(document.getElementById('insSet')?.innerText || '') && ${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f])`), 20000);
+    check('Verify covers everything that belongs together', stale.every(v => v === null) && set.every(v => v === true), JSON.stringify({ stale, set }));
+    await browser.evalJs(`closeDrawer()`);
+    // Nobody asks this time, and the time of the last check is a minute old.
+    sh('docker', ['exec', HOST_NAME, 'touch', `${list}/${kin.full}`]);
+    const cared = await waitFor('the regular check', async () => { await browser.evalJs(`loadBackups()`); const v = await browser.evalJs(`state.verified[${JSON.stringify(kin.full)}] ?? null`); return v; }, 120000);
+    check('a file that was replaced is checked again soon by itself', cared === true, String(cared));
+    const readme = await waitFor('the README', () => { try { return sh('docker', ['exec', HOST_NAME, 'cat', '/var/lib/docker/volumes/ddd_backups/_data/README.txt']); } catch { return ''; } }, 60000);
+    check('a README in the backup folder says what belongs together', readme.includes(mon) && readme.includes(`needs ${kin.full}`) && !/demo-stack/.test(readme), readme);
+
+    const wide = [];
+    for (const w of [390, 375, 360, 320]) {
+      await browser.setViewport(w, 720, true);
+      wide.push(await browser.evalJs(`(() => { const r = document.getElementById('signOut').getBoundingClientRect(), t = [...document.querySelectorAll('.tab')].pop().getBoundingClientRect(), b = document.getElementById('bloodToggle').getBoundingClientRect(); return { w: ${w}, right: Math.round(r.right), over: document.querySelector('.bar').scrollWidth - innerWidth, gap: Math.round(b.left - t.right) }; })()`));
+    }
+    check('on a phone everything in the header is in reach', wide.every(x => x.right <= x.w && x.over <= 0 && x.gap >= 4), JSON.stringify(wide));
+    await browser.setViewport(1280, 800, false);
 
     const link = await browser.evalJs(`(() => { const a = document.querySelector('.brand a'); return { to: a.href, text: a.textContent, expected: 'v' + (state.health.version || ''), tab: a.target, rel: a.rel, asked: performance.getEntriesByType('resource').map(r => r.name).filter(n => !n.startsWith(location.origin) && /^http/.test(n)) }; })()`);
     check('the version leads to the releases, and the page itself asks no other server', link.to === 'https://github.com/Sublegend/DDD/releases' && link.expected.length > 1 && link.text === link.expected && link.tab === '_blank' && /noreferrer/.test(link.rel) && !link.asked.length, JSON.stringify(link));

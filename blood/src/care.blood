@@ -6,12 +6,14 @@ namespace ddd.care;
 const DAY: u64 = 86400u64
 
 /// When an archive was last read. Every archive is checked as soon as it is made, so one that DDD knows as good but has
-/// no time for was checked back then. 0 for one that was never read, or was replaced since.
+/// no time for was checked back then. 0 for one that was never read, or was replaced since: `known` is about the file
+/// that is there now, while the time may be that of another one with the same name.
 pub fn last_read(it: ddd.orchestrator.BackupArchiveItem, noted: str, known: bool, now_s: u64) -> u64 {
+    if !known { return 0u64 }
     let at = std.text.parse_u64(noted) ?? 0u64
     // A file from a computer whose clock is ahead would count as new forever.
     if at < it.modified_epoch && it.modified_epoch <= now_s { at = 0u64 }
-    if at == 0u64 && known { it.modified_epoch } else { at }
+    if at == 0u64 { it.modified_epoch } else { at }
 }
 
 /// The archive that has waited longest to be read again, if one of them has waited long enough. `every` is in days, and
@@ -28,6 +30,18 @@ pub fn next_check(items: Vec<ddd.orchestrator.BackupArchiveItem>, read_at: Map<s
         found = .Some(it.clone())
     }
     found
+}
+
+/// The archives that are known already, or have not changed for half a minute. One that changes is still being copied
+/// here. `since`: when each of them was first seen as it is.
+pub fn settled(items: Vec<ddd.orchestrator.BackupArchiveItem>, known: Vec<str>, since: Map<str, u64>, now_s: u64) -> Vec<ddd.orchestrator.BackupArchiveItem> {
+    let out = Vec.new<ddd.orchestrator.BackupArchiveItem>()
+    for it in items {
+        let at = try { since.get_str(it.filename)?.clone() } catch { _ => now_s }
+        // A clock that was put back must not stop the checks.
+        if known.contains(it.filename) || now_s < at || now_s - at >= 30u64 { out.push(it.clone()) }
+    }
+    out
 }
 
 /// The archives whose turn it may be. One is only tried once a day, also when there was no room for it or the time of the

@@ -402,6 +402,12 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
 .up-about { margin-top: 3px; font-size: 13px; color: var(--muted); }
 .up .verify { margin-top: 16px; }
 .up footer { margin-top: 22px; }
+.up-pick { display: block; margin-top: 14px; }
+.up-pick span { display: block; margin-bottom: 6px; font-size: 13px; color: var(--dim); }
+.pack-list { max-height: min(46vh, 380px); overflow-y: auto; margin-top: 14px; border-top: 1px solid var(--line); }
+.pack-more { display: flex; justify-content: space-between; gap: 12px; margin-top: 12px; font-size: 13px; color: var(--dim); }
+.found { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; padding: 11px 14px; border: 1px solid var(--line-strong); border-radius: var(--r); font-size: 13.5px; }
+.found > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .up-track { height: 8px; margin-top: 18px; border-radius: 99px; background: #2b2f37; overflow: hidden; }
 .up-track i { display: block; position: relative; width: 0; height: 100%; border-radius: 99px; background: var(--ok); overflow: hidden; transition: width 0.35s ease-out; }
 .up-track i::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.4), transparent); animation: sheen 1.6s ease-in-out infinite; }
@@ -483,8 +489,23 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
   .bar-right { gap: 6px; }
   #signOut { padding: 0 6px; margin-right: -6px; }
 }
+#signOut .ic { display: none; }
 /* A phone has room for the mark only. */
 @media (max-width: 480px) { .brand .logo, html[data-blood="1"] .brand .logo.logo { width: 17px; height: 18px; overflow: hidden; } }
+@media (max-width: 480px) {
+  .bar-in { gap: 12px; padding-left: 12px; padding-right: 12px; }
+  .tabs { gap: 11px; }
+  .bar-right { gap: 4px; }
+  #conn, .bar-right [data-act="refresh"] { display: none; }
+  #signOut { width: 26px; padding: 0; margin: 0; justify-content: center; }
+  #signOut span { display: none; }
+  #signOut .ic { display: block; }
+}
+@media (max-width: 350px) {
+  .bar-in { gap: 9px; }
+  .tabs { gap: 9px; }
+  .tab { font-size: 13px; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
   .login .logo-block { transform: none; }
@@ -722,6 +743,7 @@ fn ui_body_html() -> str {
   </symbol>
   <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.3"/><path d="m13.2 13.2-3-3"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.7L13.4 6"/><path d="M13.4 2.8V6h-3.2"/></symbol>
+  <symbol id="i-out" viewBox="0 0 16 16"><path d="M6.5 2.5h-3v11h3M10 5l3 3-3 3M13 8H6.5"/></symbol>
   <symbol id="i-x" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
   <symbol id="i-check" viewBox="0 0 16 16"><path d="m3.2 8.6 3 3 6.6-7.2"/></symbol>
   <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.4 14.2 13H1.8zM8 6.6v3M8 11.4v.1"/></symbol>
@@ -765,7 +787,7 @@ fn ui_body_html() -> str {
         <span class="num" id="memory" title="Memory used by DDD"></span>
         <button class="blood-btn" id="bloodToggle" data-act="blood-toggle" aria-pressed="false" title="Toggle Blood mode"><span class="blood-dot" aria-hidden="true"></span><span>Blood</span></button>
         <button class="icon-btn" data-act="refresh" title="Refresh" aria-label="Refresh"><svg class="ic"><use href="#i-refresh"/></svg></button>
-        <button class="btn quiet sm" id="signOut" data-act="logout" hidden>Sign out</button>
+        <button class="btn quiet sm" id="signOut" data-act="logout" title="Sign out" aria-label="Sign out" hidden><svg class="ic"><use href="#i-out"/></svg><span>Sign out</span></button>
       </div>
     </div>
   </header>
@@ -839,7 +861,7 @@ fn ui_body_html() -> str {
         <div class="tools">
           <div class="search"><svg class="ic"><use href="#i-search"/></svg><input id="bSearch" class="input" type="search" placeholder="Search" aria-label="Search backups" /></div>
           <select id="bJob" class="input" style="width:auto;max-width:190px" aria-label="Filter by job" hidden></select>
-          <input id="uploadInput" type="file" accept=".tar.gz,.gz,.tar,.age" hidden />
+          <input id="uploadInput" type="file" accept=".tar.gz,.gz,.tar,.age" multiple hidden />
           <button class="btn primary" id="uploadBtn" data-act="upload"><svg class="ic"><use href="#i-up"/></svg><span id="uploadLabel">Upload</span></button>
         </div>
       </div>
@@ -849,6 +871,7 @@ fn ui_body_html() -> str {
           <option value="size-down">Largest first</option><option value="size-up">Smallest first</option>
         </select>
       </div>
+      <div id="setList"></div>
       <div id="backupList"></div>
       <div id="offsiteList" hidden></div>
     </section>
@@ -1048,6 +1071,9 @@ fn ui_body_html() -> str {
 <div id="upWin" class="dialog up" role="dialog" aria-modal="true" aria-labelledby="upTitle" hidden>
   <div><h2 id="upTitle"></h2><div id="upBody"></div><footer id="upFoot"></footer></div>
 </div>
+<div id="packWin" class="dialog up" role="dialog" aria-modal="true" aria-labelledby="packTitle" hidden>
+  <div><h2 id="packTitle"></h2><div id="packBody"></div><footer id="packFoot"></footer></div>
+</div>
 <div id="dialog" class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dlgTitle" hidden>
   <div><h2 id="dlgTitle"></h2><p id="dlgText"></p><footer><button class="btn" id="dlgNo">Cancel</button><button class="btn danger" id="dlgYes"></button></footer></div>
 </div>
@@ -1062,7 +1088,7 @@ const $ = id => document.getElementById(id);
 const state = {
   view: 'docker', filter: 'all',
   discovery: { stacks: [], standalone: [], total_containers: 0 }, dockerError: '',
-  offsite: {}, bucket: null, backups: [], totalBytes: 0, verified: {}, scopes: {}, madeBy: {}, jobTitles: {},
+  offsite: {}, bucket: null, backups: [], sets: [], totalBytes: 0, verified: {}, scopes: {}, madeBy: {}, jobTitles: {},
   schedules: [], zone: { name: 'UTC', offset: 0, error: '' }, nextRuns: {}, own: [], history: [], audit: [], settings: {}, disk: {}, health: {},
   notArchive: {}, jobs: {}, showAll: {}, mountSizes: {}, flash: ''
 };
@@ -1284,8 +1310,11 @@ async function loadBackups() {
     const [res, off] = await Promise.all([api('/api/backups'), api('/api/offsite').catch(() => ({}))]);
     state.offsite = off.offsite || state.offsite;
     state.backups = (res.archives || []).slice().sort((a, b) => b.modified_epoch - a.modified_epoch);
+    state.sets = res.sets || [];
     state.totalBytes = res.total_bytes || 0;
     state.verified = res.verified || {};
+    /* Another file may get the name of one that is gone. */
+    for (const f of Object.keys(state.notArchive)) if (!state.backups.some(b => b.filename === f)) delete state.notArchive[f];
     state.scopes = res.scopes || {};
     state.madeBy = res.made_by || {};
     state.jobTitles = res.job_titles || {};
@@ -1510,6 +1539,26 @@ function setFilter(f) {
 /* ---------- backups view ---------- */
 /* It holds only what changed since a full backup that is not here. */
 const baseGone = b => !!b && !!b.base && !state.backups.some(x => x.filename === b.base);
+/* A full backup and those that build on it, oldest first. Empty when the full one is not here. */
+function familyOf(b) {
+  const root = b.base || b.filename;
+  if (!state.backups.some(x => x.filename === root)) return [];
+  return state.backups.filter(x => x.filename === root || x.base === root).sort((x, y) => !!x.base - !!y.base || x.modified_epoch - y.modified_epoch);
+}
+const shortDay = epoch => new Date(epoch * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+/* Which full backup it takes to restore this one: by its day, or by its name when it has to be found first. */
+function needsText(b) {
+  if (!b.base) return '';
+  const full = state.backups.find(x => x.filename === b.base);
+  if (!full) return `<span class="warn" title="Upload ${esc(b.base)}">needs ${esc(b.base)}</span>`;
+  const day = shortDay(full.modified_epoch);
+  return `<span title="${esc(full.filename)}">needs ${esc(day === shortDay(b.modified_epoch) ? fullTime(full.modified_epoch) : day)}</span>`;
+}
+/* With others that belong to it, there is something to choose. */
+function downloadBtn(b, cls, text, label) {
+  const attrs = `class="${cls}" title="${text ? '' : esc(label.title)}" aria-label="${esc(label.aria)}"`;
+  return familyOf(b).length > 1 ? `<button ${attrs} data-act="pack" data-file="${esc(b.filename)}">${icon('down')}${text}</button>` : `<a ${attrs} href="/api/backups/${encodeURIComponent(b.filename)}/download">${icon('down')}${text}</a>`;
+}
 function integrity(file) {
   if (state.notArchive[file]) return `<span class="state err">${icon('warn')}Not a backup</span>`;
   const v = state.verified[file];
@@ -1553,7 +1602,7 @@ function backupGroups(rows) {
 function backupActions(b, top) {
   const of = (top ? 'the latest backup of ' + b.target_name : b.filename), one = top ? ' the latest backup' : '';
   return `<div style="display:inline-flex;align-items:center;gap:4px">${top ? '<span class="only-top">Latest only</span>' : ''}
-    <a class="icon-btn bk-icon" href="/api/backups/${encodeURIComponent(b.filename)}/download" title="Download${one}" aria-label="Download ${esc(of)}">${icon('down')}</a>
+    ${downloadBtn(b, 'icon-btn bk-icon', '', { title: 'Download' + one, aria: 'Download ' + of })}
     <button class="icon-btn bk-icon" data-act="delete" data-file="${esc(b.filename)}" title="Delete${one}" aria-label="Delete ${esc(of)}">${icon('trash')}</button>
     <button class="btn sm bk-restore" style="margin-left:6px" data-act="restore" data-file="${esc(b.filename)}" ${top ? 'title="Restore the latest backup" ' : ''}aria-label="Restore ${esc(b.target_name)}">Restore</button>
   </div>`;
@@ -1564,6 +1613,7 @@ function backupMeta(b, extra) {
     extra && extra.newest ? 'Latest' : '',
     extra && extra.kind ? (b.kind === 'stack' ? 'Stack' : 'Container') : '',
     state.scopes[b.filename] === 'partial' ? '<span class="warn">Incomplete</span>' : scopeName(b.filename),
+    needsText(b),
     esc(backupJobLabel(b.filename)),
     b.encrypted ? 'Encrypted' : '',
     offsiteOf(b.filename),
@@ -1614,8 +1664,82 @@ function syncBackupJobFilter() {
   if (bView.job && !opts.some(([v]) => v === bView.job)) bView.job = '';
   sel.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}"${v === bView.job ? ' selected' : ''}>${esc(l)}</option>`).join('');
 }
+/* Files from the download of several backups that somebody copied into the backup folder */
+function renderSets() {
+  $('setList').innerHTML = state.sets.map(f => {
+    const busy = Object.values(state.jobs).some(j => j.kind === 'unpack' && j.target === f.filename && jobActive(j));
+    const btn = state.readOnly ? '' : f.missing ? `<button class="btn sm" data-act="unpack" data-file="${esc(f.filename)}" ${busy ? 'disabled' : ''}>${busy ? 'Unpacking…' : 'Unpack'}</button>` : `<button class="btn sm" data-act="drop-set" data-file="${esc(f.filename)}">Delete file</button>`;
+    return `<div class="found">${icon('info', 'muted')}<div><span class="mono">${esc(f.filename)}</span> holds ${plural(f.archives.length, 'backup')}. ${f.missing ? 'Unpack it to restore them.' : 'All of them are in the list already.'}</div>${btn}</div>`;
+  }).join('');
+}
+async function unpackSet(file) {
+  try {
+    const res = await post('/api/backups/' + encodeURIComponent(file) + '/unpack');
+    if (!res.ok || !res.job_id) throw new Error(res.error || 'DDD did not accept it');
+    trackJob(res.job_id, file, 'unpack');
+    renderSets();
+  } catch (e) { toast('Could not start: ' + e.message, 'err'); }
+}
+async function dropSet(file) {
+  if (!await confirmBox('Delete this file?', file + '\nThe backups that were in it stay.', 'Delete file')) return;
+  try {
+    const res = await api('/api/backups/' + encodeURIComponent(file), { method: 'DELETE' });
+    if (!res.ok) throw new Error(res.error || 'The file was not found');
+    toast('Deleted ' + file, 'ok');
+  } catch (e) { toast('Could not delete: ' + e.message, 'err'); }
+  loadBackups();
+}
+/* ---------- download window ---------- */
+/* An incremental backup is of no use without its full one, so that always comes along. */
+let pack = null;
+function openPack(file) {
+  const b = state.backups.find(x => x.filename === file), list = b ? familyOf(b) : [];
+  if (list.length < 2) return;
+  pack = { file, list, root: list[0].filename, on: new Set([list[0].filename, file]), back: document.activeElement };
+  $('packTitle').textContent = 'Download ' + b.target_name;
+  $('packBody').innerHTML = `<div class="pack-list">${list.map((x, i) => `<label class="check${i ? '' : ' disabled'}"><input type="checkbox" data-pack="${esc(x.filename)}" ${i ? '' : 'disabled'} /><div><div class="num">${esc(fullTime(x.modified_epoch))}</div><small>${i ? 'Incremental' : 'Full · always included'}</small></div><span class="side num">${fmtBytes(x.size_bytes)}</span></label>`).join('')}</div><div class="pack-more"><span id="packSay"></span><button class="link" id="packAll" data-act="pack-all"></button></div>`;
+  $('packFoot').innerHTML = '<button class="btn" data-act="pack-close">Cancel</button><button class="btn primary num" id="packGo" data-act="pack-go"></button>';
+  $('packWin').hidden = false;
+  $('app').inert = true;
+  $('drawer').inert = true;
+  tickPack();
+  const mine = [...$('packBody').querySelectorAll('[data-pack]')].find(e => e.dataset.pack === file);
+  mine.closest('label').scrollIntoView({ block: 'nearest' });
+  $('packGo').focus({ preventScroll: true });
+}
+function tickPack() {
+  for (const e of $('packBody').querySelectorAll('[data-pack]')) e.checked = pack.on.has(e.dataset.pack);
+  const n = pack.on.size;
+  $('packSay').textContent = n === 1 ? 'The full backup is complete by itself.' : plural(n, 'backup') + ' in one file. Upload it to any DDD to restore.';
+  $('packAll').textContent = n === pack.list.length ? 'Select none' : 'Select all';
+  $('packGo').textContent = 'Download ' + fmtBytes(pack.list.reduce((sum, x) => sum + (pack.on.has(x.filename) ? x.size_bytes : 0), 0));
+}
+function closePack() {
+  const back = pack && pack.back;
+  pack = null;
+  $('packWin').hidden = true;
+  $('app').inert = !!drawer;
+  $('drawer').inert = false;
+  if (back && back.isConnected) back.focus({ preventScroll: true });
+}
+function packUrl() {
+  const small = pack.list.slice(1).map(x => x.filename).filter(f => pack.on.has(f));
+  const include = !small.length ? '' : small.length === pack.list.length - 1 ? 'all' : small.length === 1 ? 'needed' : small.slice(1).map(encodeURIComponent).join(',');
+  return '/api/backups/' + encodeURIComponent(small[0] || pack.root) + '/download' + (include ? '?include=' + include : '');
+}
+function startPack() {
+  const a = document.createElement('a');
+  a.href = packUrl();
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  closePack();
+}
+addEventListener('keydown', e => { if (e.key === 'Escape' && pack) { e.stopPropagation(); closePack(); } }, true);
 function renderBackups() {
   renderBucket();
+  renderSets();
   syncBackupJobFilter();
   $('backupSum').innerHTML = state.backups.length
     ? metaLine([boldNumber(plural(state.backups.length, 'backup')), boldNumber(fmtBytes(state.totalBytes)), 'newest ' + timeTag(state.backups[0].modified_epoch)])
@@ -1835,58 +1959,158 @@ async function deleteGroup(key) {
 }
 /* ---------- upload window ---------- */
 /* Whoever uploads a backup wants to do something with it: the window says how far it is, checks the file and asks what is next.
-   phase: sending, checking, ready, here (the name is taken), failed */
+   phase: sending, checking, ready, here (the name is taken), failed
+   One upload can bring several backups. `days` are those to choose from, and `name` is the chosen one. An incremental backup
+   without its full one is remembered as `want`: once that has arrived too, the window is about the incremental one again. */
 let up = null;
+/* A browser adds a number when it saves the same file twice, but the name says what belongs together. */
+const plainName = name => name.replace(/ ?\(\d+\)/, '');
 function uploadArchive(e) {
-  const file = e.target.files && e.target.files[0];
+  const files = [...(e.target.files || [])];
   e.target.value = '';
-  if (!file) return;
-  if (!/\.(tar\.gz(\.age)?|tar)$/.test(file.name)) { toast('Choose a backup of DDD: .tar.gz, .tar.gz.age or .tar', 'err'); return; }
-  const me = up = { name: file.name, size: file.size, phase: 'sending', sent: 0, at: Date.now(), hidden: false, item: null, scan: null, error: '', xhr: null };
-  me.item = state.backups.find(b => b.filename === file.name) || null;
-  if (me.item) { me.phase = 'here'; showUpload(); return; }
+  if (!files.length) return;
+  if (files.some(f => !/\.(tar\.gz(\.age)?|tar)$/.test(plainName(f.name)))) { toast('Choose backups of DDD: .tar.gz, .tar.gz.age or .tar', 'err'); return; }
+  /* The full ones first, so that none is ever here without what it needs */
+  files.sort((a, b) => a.name.includes('~') - b.name.includes('~'));
+  const me = up = { files, at: 0, n: 0, names: [], days: [], want: up && up.lost || '', lost: '', read: {}, name: '', size: 0, phase: 'sending', sent: 0, hidden: false, item: null, scan: null, error: '', xhr: null };
+  sendNext(me);
+}
+function sendNext(me) {
+  const file = me.files[me.n];
+  if (!file) { uploadArrived(me); return; }
+  Object.assign(me, { name: plainName(file.name), size: file.size, sent: 0, at: Date.now(), phase: 'sending' });
+  me.item = state.backups.find(b => b.filename === me.name) || null;
+  if (me.item) {
+    if (me.files.length === 1 && !me.want) { me.phase = 'here'; showUpload(); return; }
+    if (me.item.size_bytes !== file.size) { uploadFailed(me, 'Another file with the name ' + me.name + ' is already here. Delete it first'); return; }
+    me.names.push(me.name);
+    me.n++;
+    sendNext(me);
+    return;
+  }
   const xhr = me.xhr = new XMLHttpRequest();
-  xhr.open('POST', '/api/backups/upload?filename=' + encodeURIComponent(file.name), true);
+  xhr.open('POST', '/api/backups/upload?filename=' + encodeURIComponent(me.name), true);
   xhr.withCredentials = true;
   xhr.upload.onprogress = ev => { me.sent = ev.loaded; if (ev.lengthComputable) me.size = ev.total; if (up === me) tickUpload(); };
   xhr.onload = () => {
     let data = {};
     try { data = JSON.parse(xhr.responseText); } catch { /* handled below */ }
-    if (xhr.status === 200 && data.ok) uploadArrived(me, data.filename);
+    if (xhr.status === 200 && data.ok) {
+      me.names.push(...(data.parts ? data.parts.map(p => p.filename) : [data.filename]));
+      me.n++;
+      sendNext(me);
+    }
     else if (xhr.status === 401) { closeUpload(); showLogin(); }
     else uploadFailed(me, data.error || 'HTTP ' + xhr.status);
   };
   xhr.onerror = () => uploadFailed(me, 'The connection was lost');
   xhr.send(file);
-  showUpload();
+  if (!me.hidden) showUpload();
 }
 function uploadFailed(me, why) {
   me.phase = 'failed';
   me.error = why;
+  if (me.names.length) loadBackups();
   popUpload(me, 'Upload failed: ' + why, 'err');
 }
 /* Hidden while something else is open: then a short message has to do. */
 function popUpload(me, text, kind) {
   if (up !== me) return;
-  if (me.hidden && (drawer || !$('dialog').hidden)) { up = null; tickUpload(); toast(text, kind); } else showUpload();
+  if (me.hidden && (drawer || !$('dialog').hidden || pack)) { up = null; tickUpload(); toast(text, kind); } else showUpload();
 }
-async function uploadArrived(me, name) {
-  me.name = name;
+/* What came out of a file in the backup folder is offered in the same way. */
+function offerDays(names) {
+  if (up || pack || drawer || !$('dialog').hidden) { toast(plural(names.length, 'backup') + ' unpacked', 'ok'); loadBackups().then(() => checkOthers({ names })).then(() => sayDamaged(names)); return; }
+  uploadArrived(up = { files: [], names, days: [], want: '', lost: '', read: {}, name: '', size: 0, hidden: false });
+}
+async function uploadArrived(me) {
   await loadBackups();
+  const find = f => state.backups.find(b => b.filename === f), got = me.names.map(find).filter(Boolean), want = find(me.want);
+  const newest = list => list.slice().sort((a, b) => b.modified_epoch - a.modified_epoch)[0];
+  /* A single one that was uploaded for itself is meant, unless it is a full one that others were waiting for. */
+  const all = want ? [want, ...familyOf(want)] : got.length === 1 && got[0].base ? got : got.flatMap(b => [b, ...familyOf(b)]);
+  me.days = [...new Set(all)].sort((a, b) => b.modified_epoch - a.modified_epoch);
+  const first = want || (got.length === 1 ? me.days[0] : newest(got));
+  const chosen = checkDay(me, first ? first.filename : me.names[0]);
+  popUpload(me, 'Uploaded ' + (me.names.length === 1 ? me.names[0] : plural(me.names.length, 'backup')), 'ok');
+  await chosen;
+  /* The chosen one can be restored already. The others are checked meanwhile, also when the window is closed. */
+  if (me.scan && me.scan.locked) return;
+  me.set = { names: [...new Set([...me.days.map(b => b.filename), ...me.names])], done: new Set([me.name]), read: 0 };
+  await checkOthers(me.set, (name, res) => { if (res) me.read[name] = res; tickSet(me); });
+  if (up !== me || me.hidden) sayDamaged(me.set.names);
+}
+/* Read a whole backup and compare every checksum. Who asks for one that is being read waits for the same answer. */
+const reading = {};
+function readBackup(name) {
+  return reading[name] = reading[name] || (async () => {
+    try {
+      const res = await api('/api/backups/' + encodeURIComponent(name) + '/inspect');
+      /* Deleted meanwhile: then there is nothing to say about it. */
+      if (res.scan && !res.scan.locked && state.backups.some(b => b.filename === name)) {
+        if (!res.scan.golden_record_json && !res.scan.stack_manifest_json && !state.readOnly) state.notArchive[name] = true; else delete state.notArchive[name];
+        state.verified[name] = !!res.scan.ok;
+        renderBackups();
+      }
+      return res;
+    } finally { delete reading[name]; }
+  })();
+}
+/* One after the other, those that are not known to be intact. A restore goes first: both read a lot.
+   `done`: those there is nothing left to do for. `read`: how many were read for this. */
+const otherLeft = (set, n) => !set.done.has(n) && state.verified[n] !== true && !state.notArchive[n] && state.backups.some(b => b.filename === n);
+async function checkOthers(set, each = () => {}) {
+  set.done = set.done || new Set();
+  each();
+  for (const n of set.names) {
+    while (Object.values(state.jobs).some(j => isRestore(j) && jobActive(j))) await new Promise(r => setTimeout(r, 2000));
+    if (!otherLeft(set, n)) continue;
+    let res = null;
+    try { res = await readBackup(n); set.read = (set.read || 0) + 1; } catch { /* it stays as it was: not checked */ }
+    set.done.add(n);
+    each(n, res);
+  }
+  set.over = true;
+  each();
+}
+const damagedOf = names => state.backups.filter(b => names.includes(b.filename) && (state.notArchive[b.filename] || state.verified[b.filename] === false && !baseGone(b)));
+/* People know a backup by its day. Long lists end after two. */
+function daysOf(list) {
+  const several = new Set(list.map(b => b.kind + ':' + b.target_name)).size > 1, say = list.slice(0, 2).map(b => (several ? b.target_name + ', ' : '') + fullTime(b.modified_epoch));
+  return say.join(' and ') + (list.length > 2 ? ` and ${list.length - 2} more` : '');
+}
+function sayDamaged(names) {
+  const bad = damagedOf(names);
+  if (bad.length) toast(bad.length === 1 ? `The backup of ${bad[0].target_name} from ${fullTime(bad[0].modified_epoch)} is damaged` : `${bad.length} backups are damaged. The list shows which`, 'err');
+}
+/* How the check of what belongs to the backup `name` goes. Nothing to say when it is alone. */
+function setLine(set, name) {
+  if (!set || set.names.length < 2) return '';
+  const others = set.names.filter(n => n !== name), left = others.filter(n => otherLeft(set, n)).length, bad = damagedOf(others), fine = state.verified[name] === true;
+  if (left && !set.over) return `<div class="verify dim" role="status"><span>Checking ${left === 1 ? 'one other' : left + ' others'} that ${left === 1 ? 'belongs' : 'belong'} to it…${fine ? ' You can restore this one now.' : ''}</span></div><div class="track indet" style="margin-top:12px"><i></i></div>`;
+  if (bad.length) return `<div class="verify err">${icon('warn')}<span>${bad.length === 1 ? 'Another backup is' : bad.length + ' other backups are'} damaged: ${esc(daysOf(bad))}.${fine ? ' You can still restore this one.' : ''}</span></div>`;
+  const ok = set.names.filter(n => state.verified[n] === true).length, list = state.backups.filter(b => set.names.includes(b.filename)), full = list.filter(b => !b.base);
+  if (ok < set.names.length) return fine ? `<div class="verify dim"><span>${ok} of these ${set.names.length} backups are verified</span></div>` : '';
+  const small = list.length - 1, family = full.length === 1 && list.every(b => b === full[0] || b.base === full[0].filename);
+  const what = !set.read ? (others.length === 1 ? 'The other one that belongs to it' : `The ${others.length} others that belong to it`) + ' passed an earlier check'
+    : family ? `The full backup and its ${small === 1 ? 'incremental one' : small + ' incremental ones'} are verified` : `These ${list.length} backups are verified`;
+  return `<div class="verify ok">${icon('check')}<span>${what}</span></div>`;
+}
+/* Only this line, so that a list that is open stays open. */
+function tickSet(me) { if (up === me && $('upSet')) $('upSet').innerHTML = setLine(me.set, me.name); }
+async function checkDay(me, name) {
+  Object.assign(me, { name, scan: null, error: '', lost: '', phase: 'checking' });
   me.item = state.backups.find(b => b.filename === name) || { filename: name, target_name: name, kind: '', size_bytes: me.size, modified_epoch: 0, base: '' };
-  me.phase = 'checking';
-  popUpload(me, 'Uploaded ' + name, 'ok');
+  if (up === me && !me.hidden) renderUpload();
+  let scan = null, error = '';
   try {
-    const res = await api('/api/backups/' + encodeURIComponent(name) + '/inspect');
+    const res = me.read[name] || await readBackup(name);
     if (!res.scan) throw new Error(res.error || 'The archive could not be read');
-    me.scan = res.scan;
-    if (!res.scan.locked) {
-      if (!res.scan.golden_record_json && !res.scan.stack_manifest_json) state.notArchive[name] = true;
-      state.verified[name] = !!res.scan.ok;
-      renderBackups();
-    }
-  } catch (e) { me.error = e.message; }
-  me.phase = 'ready';
+    me.read[name] = res;
+    scan = res.scan;
+  } catch (e) { error = e.message; }
+  if (me.name !== name) return; // another one was chosen meanwhile
+  Object.assign(me, { scan, error, phase: 'ready' });
   if (up === me) renderUpload();
 }
 function showUpload() {
@@ -1932,7 +2156,7 @@ function renderUpload() {
   const say = (kind, ic, text) => `<div class="verify ${kind}">${ic ? icon(ic) : ''}<span>${text}</span></div>`;
   let title, body, foot;
   if (u.phase === 'sending') {
-    title = 'Uploading';
+    title = u.files.length > 1 ? `Uploading ${u.n + 1} of ${u.files.length}` : 'Uploading';
     body = file + `<div class="up-track" role="progressbar" aria-label="Upload" aria-valuemin="0" aria-valuemax="100"><i id="upBar"></i></div><div class="up-line"><span id="upSay"></span><strong class="num" id="upPct"></strong></div>`;
     foot = btn('up-stop', 'Cancel upload', 'quiet') + btn('up-close', 'Hide');
   } else if (u.phase === 'failed') {
@@ -1944,26 +2168,33 @@ function renderUpload() {
     body = file + about + say('dim', '', 'Nothing was uploaded. To replace it, delete it first.');
     foot = btn('up-close', 'Close') + btn('up-look', 'Look inside') + btn('up-restore', 'Restore', 'primary');
   } else {
-    const lost = baseGone(b), bad = u.phase === 'ready' && !(s && s.ok);
-    title = (b.target_name || u.name) + ' is uploaded';
+    const lost = baseGone(b), bad = u.phase === 'ready' && !(s && s.ok), several = u.days.length > 1;
+    u.lost = lost && bad ? b.filename : '';
+    title = several ? 'Which backup do you want to restore?' : (b.target_name || u.name) + ' is uploaded';
+    if (u.want === u.name && u.phase === 'ready' && !bad) title = (b.target_name || u.name) + ' can be restored now';
     if (u.phase === 'checking') body = say('dim', '', 'Checking the file…') + '<div class="track indet" style="margin-top:12px"><i></i></div>';
-    else if (!bad) body = say('ok', 'check', 'Checked: every file in it is intact');
+    else if (!bad) body = say('ok', 'check', b.base ? 'Checked: every file in it and in its full backup is intact' : 'Checked: every file in it is intact');
     else if (s && s.locked) body = say('warn', 'warn', esc(s.error));
-    else if (lost) body = say('warn', 'warn', `It only holds what changed. To restore it, upload its full backup too: <span class="mono">${esc(b.base)}</span>`);
+    else if (lost) body = say('warn', 'warn', `${u.want && u.names.length && !u.names.includes(u.want) ? `<span class="mono">${esc(u.names[0])}</span> is not the full backup it needs. ` : 'It only holds what changed. '}To restore it, upload its full backup too: <span class="mono">${esc(b.base)}</span>`);
     else {
       title = 'This file can’t be restored';
       body = say('err', 'warn', esc(state.notArchive[u.name] ? 'It is damaged, or not a backup of DDD.' : (s && s.error) || u.error || 'It is damaged.'));
     }
-    body = file + about + body;
+    const targets = new Set(u.days.map(x => x.kind + ':' + x.target_name)).size;
+    const day = x => (targets > 1 ? x.target_name + ', ' : '') + fullTime(x.modified_epoch) + (x.base ? ' · Incremental' : ' · Full') + (x === u.days[0] ? ' · Latest' : '');
+    const pick = several ? `<label class="up-pick"><span>The app comes back as it was at that time.</span><select id="upDay" class="input">${u.days.map(x => `<option value="${esc(x.filename)}"${x === b || x.filename === u.name ? ' selected' : ''}>${esc(day(x))}</option>`).join('')}</select></label>` : '';
+    body = pick + file + about + body + `<div id="upSet">${u.phase === 'ready' ? setLine(u.set, u.name) : ''}</div>`;
     foot = !bad ? btn('up-close', 'Just keep it', 'quiet') + btn('up-look', 'Look inside') + btn('up-restore', 'Restore', 'primary')
       : s && s.locked ? btn('up-close', 'Close')
       : lost ? btn('up-close', 'Later', 'quiet') + btn('up-more', 'Upload full backup', 'primary')
       : btn('up-close', 'Keep it', 'quiet') + btn('up-delete', 'Delete it');
   }
+  const keep = document.activeElement && document.activeElement.id === 'upDay';
   $('upTitle').textContent = title;
   $('upBody').innerHTML = body;
   $('upFoot').innerHTML = foot;
-  $('upFoot').lastElementChild.focus({ preventScroll: true });
+  if (!keep) $('upFoot').lastElementChild.focus({ preventScroll: true });
+  else if ($('upDay')) $('upDay').focus({ preventScroll: true });
   tickUpload();
 }
 /* Leaves the window for what was chosen in it. */
@@ -2374,15 +2605,17 @@ async function saveOwn(reset) {
 const isRestore = j => ['restore', 'stack_restore', 'files_restore'].includes(j.kind);
 const isDrill = j => j.kind === 'drill';
 const isFetch = j => j.kind === 'offsite_fetch';
+const isUnpack = j => j.kind === 'unpack';
 const jobActive = j => j.status === 'queued' || j.status === 'running';
 function jobStage(j) {
   if (j.kind === 'backup_job' && j.stage) return j.stage;
   if (!j.status || j.status === 'queued') return 'Waiting to start…';
   if (j.kind === 'stack_restore' && j.stage) return j.stage;
+  if (isUnpack(j)) return 'Unpacking…';
   return isRestore(j) ? 'Verifying and unpacking…' : 'Copying files and writing checksums…';
 }
-/* Only bringing a copy back counts bytes. Everything else shows that it works and for how long, never a made-up percentage. */
-const jobShare = j => isFetch(j) && j.status === 'running' && j.progress_pct > 0 ? j.progress_pct : 0;
+/* Only bringing a copy back and unpacking count bytes. Everything else shows that it works and for how long, never a made-up percentage. */
+const jobShare = j => (isFetch(j) || isUnpack(j)) && j.status === 'running' && j.progress_pct > 0 ? j.progress_pct : 0;
 const jobTrack = j => jobShare(j) ? `<div class="track"><i style="width:${jobShare(j)}%"></i></div>` : '<div class="track indet"><i></i></div>';
 const jobAmount = j => jobShare(j) ? `<span class="num muted">${jobShare(j)}%</span>` : j.since ? `<span class="num muted" data-since="${j.since}" aria-hidden="true"></span>` : '';
 function howLong(ms) {
@@ -2436,6 +2669,11 @@ function jobResult(j) {
   try { return JSON.parse(j.result_json); } catch { return { ok: j.status === 'done', error: j.error || '', logs: [] }; }
 }
 function settleToast(j, mine) {
+  if (isUnpack(j)) {
+    if (j.status === 'done') offerDays((jobResult(j).parts || []).map(p => p.filename));
+    else { toast(j.status === 'cancelled' ? 'Stopped. The file is as it was' : 'Unpacking failed: ' + (j.error || j.target), j.status === 'cancelled' ? '' : 'err'); loadBackups(); }
+    return;
+  }
   const visible = mine && drawer === 'backup';
   if (j.status === 'done') {
     if (mine) {
@@ -2457,7 +2695,7 @@ function settleToast(j, mine) {
 }
 async function cancelJob(id) {
   const j = state.jobs[id];
-  if (!j || !await (isFetch(j) ? confirmBox('Stop bringing it back?', 'The offsite copy stays.', 'Stop') : confirmBox('Cancel this backup?', 'What was copied so far is thrown away. Earlier backups stay.', 'Cancel backup'))) return;
+  if (!j || !await (isUnpack(j) ? confirmBox('Stop unpacking?', 'The file stays as it is.', 'Stop') : isFetch(j) ? confirmBox('Stop bringing it back?', 'The offsite copy stays.', 'Stop') : confirmBox('Cancel this backup?', 'What was copied so far is thrown away. Earlier backups stay.', 'Cancel backup'))) return;
   try {
     const res = await post('/api/jobs/' + encodeURIComponent(id) + '/cancel');
     if (!res.ok) throw new Error(res.error || 'DDD did not accept it');
@@ -2473,7 +2711,7 @@ function renderJobbar() {
   if (el.hidden) return;
   if (!restoring) {
     const j = active[0];
-    keepHtml(el, `<div><span class="trunc">${isDrill(j) ? 'Testing the restore of' : isRestore(j) ? 'Restoring' : isFetch(j) ? 'Bringing back' : 'Backing up'} <strong>${esc(j.target)}</strong>${(j.kind === 'backup_job' || j.kind === 'stack_restore' || isDrill(j)) && j.stage && j.status === 'running' ? ` <span class="muted">${esc(j.stage)}</span>` : ''}${active.length > 1 ? ` <span class="muted">and ${active.length - 1} more</span>` : ''}</span>${jobTrack(j)}${jobAmount(j)}${isRestore(j) || isDrill(j) ? '' : `<button class="btn quiet sm" data-act="cancel-job" data-id="${esc(j.id)}" ${j.cancelling ? 'disabled' : ''}>${j.cancelling ? 'Cancelling…' : 'Cancel'}</button>`}</div>`);
+    keepHtml(el, `<div><span class="trunc">${isDrill(j) ? 'Testing the restore of' : isRestore(j) ? 'Restoring' : isFetch(j) ? 'Bringing back' : isUnpack(j) ? 'Unpacking' : 'Backing up'} <strong>${esc(j.target)}</strong>${(j.kind === 'backup_job' || j.kind === 'stack_restore' || isDrill(j)) && j.stage && j.status === 'running' ? ` <span class="muted">${esc(j.stage)}</span>` : ''}${active.length > 1 ? ` <span class="muted">and ${active.length - 1} more</span>` : ''}</span>${jobTrack(j)}${jobAmount(j)}${isRestore(j) || isDrill(j) ? '' : `<button class="btn quiet sm" data-act="cancel-job" data-id="${esc(j.id)}" ${j.cancelling ? 'disabled' : ''}>${j.cancelling ? 'Cancelling…' : 'Cancel'}</button>`}</div>`);
   } else {
     const r = state.jobs[rs.jobId] || {};
     keepHtml(el, `<div><span class="trunc">Restoring <strong>${esc(rs.item.target_name)}</strong>${r.kind === 'stack_restore' && r.stage ? ` <span class="muted">${esc(r.stage)}</span>` : ''}${active.length ? ` <span class="muted">and ${active.length} more</span>` : ''}</span>${jobTrack(r)}${jobAmount(r)}<button class="btn quiet sm" data-act="show-restore">Show</button></div>`);
@@ -3128,11 +3366,9 @@ async function verifyInspect() {
   me.checking = true;
   renderInspect();
   try {
-    const res = await api('/api/backups/' + encodeURIComponent(me.file) + '/inspect');
+    const res = await readBackup(me.file);
     takeScan(me, res);
     me.full = true;
-    state.verified[me.file] = !!res.scan.ok;
-    renderBackups();
   } catch (e) {
     if (me.scan && me.scan.locked) me.error = e.message; else if (ins === me) toast('Could not verify: ' + e.message, 'err');
   }
@@ -3140,6 +3376,11 @@ async function verifyInspect() {
   if (ins !== me) return;
   renderInspect();
   if (!me.error && readable(me) && !me.nodes['']) loadFolder(me, '');
+  /* What belongs to it as well, unless that is known to be intact */
+  if (me.error) return;
+  me.set = { names: familyOf(me.item).map(b => b.filename), done: new Set([me.file]) };
+  await checkOthers(me.set, () => { if (ins === me && $('insSet')) $('insSet').innerHTML = setLine(me.set, me.file); });
+  if (ins !== me) sayDamaged(me.set.names);
 }
 function checkLine(me) {
   const s = me.scan, line = (cls, ic, text, button) => `<div class="verify ${cls}" style="margin-top:0">${ic ? icon(ic) : ''}<span style="min-width:0;overflow-wrap:anywhere">${text}</span>${button ? `<button class="btn quiet" id="insVerify" data-act="ins-verify" style="margin-left:auto">${button}</button>` : ''}</div>`;
@@ -3156,11 +3397,11 @@ function renderInspect() {
   /* Files are chosen: the buttons are about them and nothing else. The options come after that, in a view of their own. */
   if (n && ins.asking) $('dFoot').innerHTML = `<button class="btn quiet left" style="margin-left:-13px" data-act="ins-back" ${busy ? 'disabled' : ''}>Back to files</button><button class="btn primary" id="insGo" data-act="ins-put" ${busy ? 'disabled' : ''}>${busy ? 'Restoring…' : 'Restore ' + plural(n, 'item')}</button>`;
   else if (n) $('dFoot').innerHTML = `<span class="left">${plural(n, 'item')} chosen</span><button class="btn quiet" data-act="ins-none">Clear</button><button class="btn primary" id="insAsk" data-act="ins-ask">Restore ${plural(n, 'item')}…</button>`;
-  else $('dFoot').innerHTML = `<button class="btn quiet left" style="color:var(--dim);margin-left:-13px" data-act="delete" data-file="${esc(ins.file)}">${icon('trash')}Delete</button><a class="btn quiet" href="/api/backups/${enc}/download">${icon('down')}Download</a><button class="btn primary" data-act="restore" data-file="${esc(ins.file)}">${fullLabel}</button>`;
+  else $('dFoot').innerHTML = `<button class="btn quiet left" style="color:var(--dim);margin-left:-13px" data-act="delete" data-file="${esc(ins.file)}">${icon('trash')}Delete</button>${downloadBtn(ins.item, 'btn quiet', 'Download', { aria: 'Download' })}<button class="btn primary" data-act="restore" data-file="${esc(ins.file)}">${fullLabel}</button>`;
   if (ins.error) { $('dBody').innerHTML = callout('err', esc(ins.error)); return; }
   if (!s) { $('dBody').innerHTML = '<div class="verify dim" style="margin-top:0" role="status">Opening the backup…</div><div class="track indet" style="margin-top:12px"><i></i></div>'; return; }
   if (n && ins.asking) { setHtml($('dBody'), putBackView()); return; }
-  const status = checkLine(ins);
+  const status = checkLine(ins) + `<div id="insSet">${ins.checking ? '' : setLine(ins.set, ins.file)}</div>`;
   let pretty = s.golden_record_json || s.stack_manifest_json || '';
   try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch { /* show as stored */ }
   const recName = s.golden_record_json || !s.stack_manifest_json ? 'Golden Record' : 'Stack manifest';
@@ -3682,7 +3923,7 @@ function logTable(key, rows, head, line, none) {
   return `<div class="scroll-x"><table><thead><tr>${head}</tr></thead><tbody>${shown.map(line).join('')}</tbody></table></div>` +
     (rows.length > 6 ? `<div class="sec-foot"><button class="btn quiet sm" style="margin-left:-11px" data-act="show-all" data-key="${key}">${state.showAll[key] ? 'Show fewer' : 'Show all ' + rows.length}</button></div>` : '');
 }
-const JOBS = { offsite: 'Offsite copy', offsite_fetch: 'Bring back', backup: 'Backup', stack_backup: 'Stack backup', backup_job: 'Backup job', restore: 'Restore', drill: 'Restore test', stack_restore: 'Stack restore', files_restore: 'Files put back', remove_clone: 'Remove clone', verify: 'Verify', upload: 'Upload', delete: 'Delete', cancel: 'Cancelled backup', notify: 'Message', login_failed: 'Failed sign-in', login_locked: 'Sign-in locked', csrf_blocked: 'Blocked request' };
+const JOBS = { offsite: 'Offsite copy', offsite_fetch: 'Bring back', unpack: 'Unpack', backup: 'Backup', stack_backup: 'Stack backup', backup_job: 'Backup job', restore: 'Restore', drill: 'Restore test', stack_restore: 'Stack restore', files_restore: 'Files put back', remove_clone: 'Remove clone', verify: 'Verify', upload: 'Upload', delete: 'Delete', cancel: 'Cancelled backup', notify: 'Message', login_failed: 'Failed sign-in', login_locked: 'Sign-in locked', csrf_blocked: 'Blocked request' };
 function renderHistory() {
   $('history').innerHTML = logTable('history', state.history.slice().reverse().slice(0, 50),
     '<th>Job</th><th>Target</th><th class="r hide-sm">Size</th><th class="r hide-sm">Time</th><th class="r">When</th>',
@@ -3726,11 +3967,18 @@ const ACTIONS = {
   'view-backups': () => { closeDrawer(); switchView('backups'); },
   upload: () => { if (up && up.phase === 'sending') showUpload(); else $('uploadInput').click(); },
   'up-close': () => closeUpload(),
-  'up-stop': () => { up.xhr.abort(); up.phase = 'failed'; closeUpload(); },
+  'up-stop': () => { up.xhr.abort(); up.phase = 'failed'; if (up.names.length) loadBackups(); closeUpload(); },
   'up-look': () => leaveUpload(openInspect),
   'up-restore': () => leaveUpload(openRestore),
   'up-delete': () => leaveUpload(deleteArchive),
-  'up-more': () => { closeUpload(); $('uploadInput').click(); },
+  /* The window stays: whoever changes their mind in the file dialog is still where they were. */
+  'up-more': () => $('uploadInput').click(),
+  pack: d => openPack(d.file),
+  'pack-all': () => { pack.on = new Set(pack.on.size === pack.list.length ? [pack.root] : pack.list.map(x => x.filename)); tickPack(); },
+  'pack-close': () => closePack(),
+  'pack-go': () => startPack(),
+  unpack: d => unpackSet(d.file),
+  'drop-set': d => dropSet(d.file),
   'cfg-save': saveConfig,
   'cfg-load': () => $('cfgInput').click(),
   'cfg-away': () => { const s = $('cfgPick'); loadConfig({ offsite: s.value }, 'the copy from ' + s.selectedOptions[0].textContent); },
@@ -3816,7 +4064,9 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('change', e => {
   const t = e.target;
-  if (t.dataset.chk && bk) onBackupCheck(t);
+  if (t.dataset.pack && pack) { if (t.checked) pack.on.add(t.dataset.pack); else pack.on.delete(t.dataset.pack); tickPack(); }
+  else if (t.id === 'upDay' && up) checkDay(up, t.value);
+  else if (t.dataset.chk && bk) onBackupCheck(t);
   else if (t.id === 'bkQuiesce' && bk) { bk.quiesce = t.value; renderBackup(); }
   else if (t.id === 'bkImg' && bk) { bk.image = t.value; renderBackup(); }
   else if (t.name === 'rmode' && rs) { rs.mode = t.value; renderRestore(); refreshPlan(); }

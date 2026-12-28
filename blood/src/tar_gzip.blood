@@ -658,7 +658,7 @@ pub fn scan_failure(error: str) -> TarScanResult {
     TarScanResult { ok: false, error: error.clone(), checksum_mismatches: [], missing_checksums: [], entries: [] }
 }
 
-fn parse_octal_field(raw: [u8]) -> u64 {
+pub fn parse_octal_field(raw: [u8]) -> u64 {
     let val: u64 = 0u64
     let i: u64 = 0u64
     while i < raw.len() {
@@ -678,7 +678,7 @@ fn parse_octal_field(raw: [u8]) -> u64 {
     val
 }
 
-fn extract_cstr_field(raw: [u8]) -> str {
+pub fn extract_cstr_field(raw: [u8]) -> str {
     let end: u64 = 0u64
     while end < raw.len() && raw[end] != 0u8 {
         end = end + 1u64
@@ -686,7 +686,7 @@ fn extract_cstr_field(raw: [u8]) -> str {
     try { std.text.from_utf8_slice(raw[0..end])? } catch { _ => "" }
 }
 
-fn is_all_zero_512(blk: [u8]) -> bool {
+pub fn is_all_zero_512(blk: [u8]) -> bool {
     let i: u64 = 0u64
     while i < blk.len() {
         if blk[i] != 0u8 {
@@ -697,7 +697,7 @@ fn is_all_zero_512(blk: [u8]) -> bool {
     true
 }
 
-struct PaxOverrides {
+pub struct PaxOverrides {
     path: str,
     linkpath: str,
     has_size: bool,
@@ -708,7 +708,7 @@ struct PaxOverrides {
     gid: u32,
 }
 
-fn empty_pax() -> PaxOverrides {
+pub fn empty_pax() -> PaxOverrides {
     PaxOverrides {
         path: "",
         linkpath: "",
@@ -721,7 +721,7 @@ fn empty_pax() -> PaxOverrides {
     }
 }
 
-fn parse_pax_records(data: [u8], mut pax: PaxOverrides) {
+pub fn parse_pax_records(data: [u8], mut pax: PaxOverrides) {
     let pos: u64 = 0u64
     while pos < data.len() {
         // Format: "<len> <key>=<val>\n"
@@ -1284,7 +1284,7 @@ fn open_output(mut m: TarStreamMachine, root: str, rel: str) needs { std.sys.Fs 
     }
 }
 
-fn header_checksum_ok(hdr: [u8]) -> bool {
+pub fn header_checksum_ok(hdr: [u8]) -> bool {
     let sum: u64 = 256u64 // the checksum field itself counts as eight spaces
     let i: u64 = 0u64
     while i < 512u64 {

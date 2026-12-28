@@ -4142,9 +4142,19 @@ test "every_archive_is_read_again_in_its_turn" {
     assert due_check(all, at, ["a", "b"].to_vec(), 30u64, now) == "c"
     at.insert("c", "${now - 5u64 * day}")
     assert due_check(all, at, ["a", "b"].to_vec(), 30u64, now) == "c"
+    // Deleted and brought back: it was read a day ago, but that was not this file.
+    at.insert("c", "${now - day}")
+    assert due_check(all, at, ["a", "b"].to_vec(), 30u64, now) == "c"
+    assert due_check(all, at, known, 30u64, now) == ""
+    // One that is still being copied has to wait, and one that is known does not.
+    let since = Map.new<str, u64>()
+    for (n, t) in [("a", now), ("b", now - 30u64), ("c", now - 29u64)] { since.insert(n.clone(), t) }
+    assert ddd.care.settled(all, [], Map.new<str, u64>(), now).is_empty()
+    let calm = ddd.care.settled(all, ["a"].to_vec(), since, now)
+    assert calm.len() == 2u64 && calm[0u64].filename == "a" && calm[1u64].filename == "b"
     // The clock of the computer it came from is ahead.
     let ahead = kept_file("d", now + 9u64 * day)
-    assert ddd.care.last_read(ahead, "${now}", false, now) == now
+    assert ddd.care.last_read(ahead, "${now}", true, now) == now
     // One that could not be read is not tried again at once, although nothing was noted.
     let tried = Map.new<str, u64>()
     tried.insert("c", now)
@@ -5694,5 +5704,190 @@ test "a_stack_restore_knows_what_to_do_when_a_service_fails" {
         // Notes of older versions know neither files nor groups.
         let old = std.json.decode<ddd.restore.HalfDone>("{\"target\":\"a\",\"archive\":\"b\",\"live\":true,\"binds\":[],\"folders\":[],\"created\":[]}")?
         assert old.group.is_empty() && old.files.is_empty()
+    }
+}
+
+fn names_of(items: Vec<ddd.orchestrator.BackupArchiveItem>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for it in items { out.push(it.filename.clone()) }
+    out
+}
+
+fn chosen_for(items: Vec<ddd.orchestrator.BackupArchiveItem>, name: str, include: str) -> Vec<str> {
+    match ddd.sets.choose(items, name, [include.clone()].to_vec()) { .Ok(v) => names_of(v), .Err(_) => [] }
+}
+
+fn parts_in(r: Result<Vec<ddd.sets.Part>, str>) -> Vec<ddd.sets.Part> {
+    match r { .Ok(v) => v.clone(), .Err(_) => [] }
+}
+
+/// Take a file apart that arrives in pieces of `step` bytes.
+fn split_into(dir: str, data: [u8], step: u64) -> Result<Vec<ddd.sets.Part>, str> needs { std.sys.Fs } {
+    let s = ddd.sets.Split.into(dir)
+    let at: u64 = 0u64
+    while at < data.len() {
+        let end = if at + step > data.len() { data.len() } else { at + step }
+        if !s.feed(data[at..end]) { break }
+        at = end
+    }
+    s.finish()
+}
+
+test "backups_that_belong_together_travel_in_one_file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_sets")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for d in ["from", "to", "bad"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        let from = "${root}/from"
+        // Sizes around the 512 bytes of a tar block
+        for (n, text) in [("web_1700000000.tar.gz", "full"), ("web_1700100000~1700000000.tar.gz", "x"), ("web_1700200000~1700000000.tar.gz", "yy"), ("web_1700300000.tar.gz", "later"), ("stack_web_1700000000.tar", "s"), ("web_1700400000~1600000000.tar.gz", "lost")] {
+            let body = std.bytes.Bytes.new()
+            while body.len() + text.len() <= (if text == "full" { 1024u64 } else { 700u64 }) { body.push_str(text) }
+            std.sys.Fs.write("${from}/${n}", body.view_of().to_vec())?
+        }
+        let items = ddd.orchestrator.list_backup_archives(from)
+        let (full, mon, tue) = ("web_1700000000.tar.gz", "web_1700100000~1700000000.tar.gz", "web_1700200000~1700000000.tar.gz")
+        let three = [full.clone(), mon.clone(), tue.clone()].to_vec()
+
+        // What goes along
+        assert chosen_for(items, tue, "needed") == [full.clone(), tue.clone()].to_vec()
+        assert chosen_for(items, full, "needed") == [full.clone()].to_vec()
+        for n in [full.clone(), mon.clone()] { assert chosen_for(items, n, "all") == three }
+        assert chosen_for(items, tue, mon) == three
+        for (n, other) in [(full.clone(), "web_1700300000.tar.gz"), (full.clone(), "../secret.tar.gz"), ("nope_1.tar.gz", "all"), ("web_1700400000~1600000000.tar.gz", "needed")] { assert ddd.sets.choose(items, n, [other.clone()].to_vec()) is .Err(_) }
+
+        // Out and in again
+        let chosen = match ddd.sets.choose(items, tue, ["all"].to_vec()) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let utc = ddd.zones.Zone.utc()
+        let p = match ddd.sets.Pack.open(from, chosen, utc) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let out = std.bytes.Bytes.new()
+        assert p.send({ (piece: [u8]) -> bool => { out.push_bytes(piece); true } })
+        p.close()
+        assert p.name == "backups_web_2023-11-17.tar" && out.len() == p.size
+        assert ddd.sets.is_set(out.view_of()) && !ddd.sets.is_set(out.view_of()[0u64..511u64])
+        let to = "${root}/to"
+        for step in [1u64, 511u64, 65536u64] {
+            let parts = parts_in(split_into(to, out.view_of(), step))
+            assert parts.len() == 3u64 && parts[0u64].filename == full && !parts[0u64].here && parts[2u64].filename == tue
+            for n in three { assert std.sys.Fs.read_text("${to}/${n}")? == std.sys.Fs.read_text("${from}/${n}")? }
+            assert std.sys.Fs.list(to)?.len() == 3u64
+            std.sys.Fs.remove("${to}/${full}")?
+            std.sys.Fs.remove("${to}/${mon}")?
+            // One that is here already stays, and is no reason to refuse the others.
+            assert parts_in(split_into(to, out.view_of(), step))[2u64].here
+            for n in three { std.sys.Fs.remove("${to}/${n}")? }
+        }
+
+        // All or nothing
+        let bad = "${root}/bad"
+        for cut in [600u64, 3000u64, out.len() - 1024u64] { assert split_into(bad, out.view_of()[0u64..cut], 700u64) is .Err(_) && std.sys.Fs.list(bad)?.is_empty() }
+        std.sys.write_text("${bad}/${mon}", "something else")?
+        assert split_into(bad, out.view_of(), 700u64) is .Err(_)
+        assert std.sys.Fs.list(bad)?.len() == 1u64 && std.sys.Fs.read_text("${bad}/${mon}")? == "something else"
+        std.sys.Fs.remove("${bad}/${mon}")?
+        // Names that lead elsewhere, and a file that the list at the beginning does not name
+        for (listed, named) in [("../web_1.tar.gz", "../web_1.tar.gz"), ("web_1.tar.gz", "web_2.tar.gz"), ("web_1.tar.gz", "../web_1.tar.gz"), (".ddd/settings.json", ".ddd/settings.json"), ("evil.tar", "evil.tar")] {
+            let b = std.bytes.Bytes.new()
+            let note = "{\"ddd_set\":1,\"archives\":[{\"filename\":\"${listed}\",\"size_bytes\":4}]}"
+            for (n, text) in [("ddd_set.json", note), (named.clone(), "evil")] {
+                b.push_bytes(ddd.tar_gzip.build_entry_header(n, 420u32, 0u32, 0u32, text.len(), 0u64, 48u8, "").view_of())
+                b.push_str(text)
+                while b.len() % 512u64 != 0u64 { b.push_byte(0u8) }
+            }
+            for _ in 0u64..1024u64 { b.push_byte(0u8) }
+            assert split_into(bad, b.view_of(), 512u64) is .Err(_)
+            assert std.sys.Fs.list(bad)?.is_empty()
+        }
+
+        // Sizes that no file has, in one that somebody copied here
+        for sizes in [["18446744073709551615", "1"], ["18446744073709551615", "18446744073709551615"], ["1", "18446744073709551000"]] {
+            let b = std.bytes.Bytes.new()
+            let note = "{\"ddd_set\":1,\"archives\":[{\"filename\":\"web_1.tar.gz\",\"size_bytes\":${sizes[0u64]}},{\"filename\":\"web_2~1.tar.gz\",\"size_bytes\":${sizes[1u64]}}]}"
+            b.push_bytes(ddd.tar_gzip.build_entry_header("ddd_set.json", 420u32, 0u32, 0u32, note.len(), 0u64, 48u8, "").view_of())
+            b.push_str(note)
+            while b.len() < 8192u64 { b.push_byte(0u8) }
+            std.sys.Fs.write("${bad}/odd.tar", b.view_of().to_vec())?
+            assert ddd.sets.find(bad, []).is_empty()
+            assert ddd.sets.unpack(bad, "odd.tar", { (_: u64, _: u64) -> bool => true }) is .Err(_)
+            assert split_into(bad, b.view_of(), 512u64) is .Err(_)
+            assert std.sys.Fs.list(bad)?.len() == 1u64
+            std.sys.Fs.remove("${bad}/odd.tar")?
+        }
+
+        // Encrypted ones travel the same way.
+        for n in ["web_1700000000.tar.gz.age", "web_1700100000~1700000000.tar.gz.age"] { std.sys.write_text("${from}/locked_${n}", "secret ${n}")? }
+        let locked = match ddd.sets.choose(ddd.orchestrator.list_backup_archives(from), "locked_web_1700100000~1700000000.tar.gz.age", ["needed"].to_vec()) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let lp = match ddd.sets.Pack.open(from, locked, utc) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let sealed = std.bytes.Bytes.new()
+        assert lp.send({ (piece: [u8]) -> bool => { sealed.push_bytes(piece); true } })
+        lp.close()
+        assert sealed.len() == lp.size && parts_in(split_into(bad, sealed.view_of(), 700u64)).len() == 2u64
+        for l in locked {
+            assert std.sys.Fs.read_text("${bad}/${l.filename}")? == std.sys.Fs.read_text("${from}/${l.filename}")?
+            std.sys.Fs.remove("${bad}/${l.filename}")?
+        }
+
+        // More than 8 GiB does not fit into an ordinary header.
+        let big = std.bytes.Bytes.new()
+        let note = "{\"ddd_set\":1,\"archives\":[{\"filename\":\"web_1.tar.gz\",\"size_bytes\":9663676416}]}"
+        big.push_bytes(ddd.tar_gzip.build_entry_header("ddd_set.json", 420u32, 0u32, 0u32, note.len(), 0u64, 48u8, "").view_of())
+        big.push_str(note)
+        while big.len() % 512u64 != 0u64 { big.push_byte(0u8) }
+        big.push_bytes(ddd.tar_gzip.build_entry_header("web_1.tar.gz", 420u32, 0u32, 0u32, 9663676416u64, 0u64, 48u8, "").view_of())
+        let s = ddd.sets.Split.into(bad)
+        assert s.feed(big.view_of()) && s.left == 9663676416u64 && s.parts.len() == 1u64
+        s.give_up()
+        assert std.sys.Fs.list(bad)?.is_empty()
+
+        // One that somebody copied into the backup folder
+        let set = "${bad}/${p.name}"
+        for cut in [2000u64, out.len() - 2048u64] {
+            std.sys.Fs.write(set, out.view_of()[0u64..cut].to_vec())?
+            assert ddd.sets.find(bad, []).is_empty()
+        }
+        std.sys.Fs.write(set, out.view_of().to_vec())?
+        let found = ddd.sets.find(bad, ddd.orchestrator.list_backup_archives(bad))
+        assert found.len() == 1u64 && found[0u64].missing == 3u64 && found[0u64].archives.len() == 3u64
+        assert ddd.sets.unpack(bad, p.name, { (_: u64, _: u64) -> bool => false }) is .Err("stopped")
+        assert std.sys.Fs.list(bad)?.len() == 1u64
+        assert parts_in(ddd.sets.unpack(bad, p.name, { (_: u64, _: u64) -> bool => true })).len() == 3u64
+        assert names_of(ddd.orchestrator.list_backup_archives(bad)) == [tue.clone(), mon.clone(), full.clone()].to_vec() && std.sys.Fs.list(bad)?.len() == 3u64
+        assert ddd.sets.unpack(bad, full, { (_: u64, _: u64) -> bool => true }) is .Err(_)
+    }
+}
+
+test "the_readme_explains_incremental_backups_only" {
+    provide { std.sys.Host, std.os.Libc } {
+        let utc = ddd.zones.Zone.utc()
+        let plain = [test_archive("web_1700000000.tar.gz", 5u64), test_archive("db_1700000000.tar.gz", 5u64)].to_vec()
+        assert ddd.sets.readme(plain, utc).is_empty()
+        let some = plain.clone()
+        some.push(test_archive("web_1700100000~1700000000.tar.gz", 1u64))
+        some.push(test_archive("web_1700100001~1600000000.tar.gz", 1u64))
+        let text = ddd.sets.readme(some, utc)
+        assert text.contains("needs web_1700000000.tar.gz\n") && text.contains("needs web_1600000000.tar.gz (which is not here)") && !text.contains("db_")
+
+        let dir = std.r#test.TempDir.with_prefix("ddd_readme")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let path = "${root}/${ddd.sets.README}"
+        assert !std.sys.Fs.exists(path)? && ddd.sets.keep_readme(root, plain, utc, .None) is .Some("") && !std.sys.Fs.exists(path)?
+        let said = ddd.sets.keep_readme(root, some, utc, .Some(""))
+        assert std.sys.Fs.read_text(path)? == text
+        // Deleted by the user: it stays away until there is something new to say.
+        std.sys.Fs.remove(path)?
+        said = ddd.sets.keep_readme(root, some, utc, said)
+        assert !std.sys.Fs.exists(path)?
+        // After a restart, and when the last incremental backup is gone
+        said = ddd.sets.keep_readme(root, some, utc, .None)
+        assert std.sys.Fs.exists(path)?
+        said = ddd.sets.keep_readme(root, plain, utc, said)
+        assert !std.sys.Fs.exists(path)?
+        // Somebody else's
+        std.sys.write_text(path, "mine")?
+        said = ddd.sets.keep_readme(root, some, utc, said)
+        said = ddd.sets.keep_readme(root, plain, utc, said)
+        assert std.sys.Fs.read_text(path)? == "mine"
     }
 }
