@@ -483,8 +483,23 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
   .bar-right { gap: 6px; }
   #signOut { padding: 0 6px; margin-right: -6px; }
 }
+#signOut .ic { display: none; }
 /* A phone has room for the mark only. */
 @media (max-width: 480px) { .brand .logo, html[data-blood="1"] .brand .logo.logo { width: 17px; height: 18px; overflow: hidden; } }
+@media (max-width: 480px) {
+  .bar-in { gap: 12px; padding-left: 12px; padding-right: 12px; }
+  .tabs { gap: 11px; }
+  .bar-right { gap: 4px; }
+  #conn, .bar-right [data-act="refresh"] { display: none; }
+  #signOut { width: 26px; padding: 0; margin: 0; justify-content: center; }
+  #signOut span { display: none; }
+  #signOut .ic { display: block; }
+}
+@media (max-width: 350px) {
+  .bar-in { gap: 9px; }
+  .tabs { gap: 9px; }
+  .tab { font-size: 13px; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
   .login .logo-block { transform: none; }
@@ -722,6 +737,7 @@ fn ui_body_html() -> str {
   </symbol>
   <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.3"/><path d="m13.2 13.2-3-3"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.7L13.4 6"/><path d="M13.4 2.8V6h-3.2"/></symbol>
+  <symbol id="i-out" viewBox="0 0 16 16"><path d="M6.5 2.5h-3v11h3M10 5l3 3-3 3M13 8H6.5"/></symbol>
   <symbol id="i-x" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
   <symbol id="i-check" viewBox="0 0 16 16"><path d="m3.2 8.6 3 3 6.6-7.2"/></symbol>
   <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.4 14.2 13H1.8zM8 6.6v3M8 11.4v.1"/></symbol>
@@ -765,7 +781,7 @@ fn ui_body_html() -> str {
         <span class="num" id="memory" title="Memory used by DDD"></span>
         <button class="blood-btn" id="bloodToggle" data-act="blood-toggle" aria-pressed="false" title="Toggle Blood mode"><span class="blood-dot" aria-hidden="true"></span><span>Blood</span></button>
         <button class="icon-btn" data-act="refresh" title="Refresh" aria-label="Refresh"><svg class="ic"><use href="#i-refresh"/></svg></button>
-        <button class="btn quiet sm" id="signOut" data-act="logout" hidden>Sign out</button>
+        <button class="btn quiet sm" id="signOut" data-act="logout" title="Sign out" aria-label="Sign out" hidden><svg class="ic"><use href="#i-out"/></svg><span>Sign out</span></button>
       </div>
     </div>
   </header>

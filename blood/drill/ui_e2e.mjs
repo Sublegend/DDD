@@ -789,6 +789,14 @@ async function main() {
     await browser.click('[data-act="up-close"]');
     await browser.evalJs(`(async () => { for (const f of ['junk_1700000100.tar.gz', 'app-one_1700000100.tar.gz.age']) await api('/api/backups/' + f, { method: 'DELETE' }); await loadBackups(); })()`);
 
+    const wide = [];
+    for (const w of [390, 375, 360, 320]) {
+      await browser.setViewport(w, 720, true);
+      wide.push(await browser.evalJs(`(() => { const r = document.getElementById('signOut').getBoundingClientRect(), t = [...document.querySelectorAll('.tab')].pop().getBoundingClientRect(), b = document.getElementById('bloodToggle').getBoundingClientRect(); return { w: ${w}, right: Math.round(r.right), over: document.querySelector('.bar').scrollWidth - innerWidth, gap: Math.round(b.left - t.right) }; })()`));
+    }
+    check('on a phone everything in the header is in reach', wide.every(x => x.right <= x.w && x.over <= 0 && x.gap >= 4), JSON.stringify(wide));
+    await browser.setViewport(1280, 800, false);
+
     const link = await browser.evalJs(`(() => { const a = document.querySelector('.brand a'); return { to: a.href, text: a.textContent, expected: 'v' + (state.health.version || ''), tab: a.target, rel: a.rel, asked: performance.getEntriesByType('resource').map(r => r.name).filter(n => !n.startsWith(location.origin) && /^http/.test(n)) }; })()`);
     check('the version leads to the releases, and the page itself asks no other server', link.to === 'https://github.com/Sublegend/DDD/releases' && link.expected.length > 1 && link.text === link.expected && link.tab === '_blank' && /noreferrer/.test(link.rel) && !link.asked.length, JSON.stringify(link));
 
