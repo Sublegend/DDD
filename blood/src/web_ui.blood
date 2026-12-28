@@ -20,7 +20,7 @@ fn ui_head_and_css() -> str {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="dark" />
 <title>DDD</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231B1E24'/%3E%3Cpath d='M11 8h5a8 8 0 0 1 0 16h-5z' fill='none' stroke='%23ECEDEF' stroke-width='3'/%3E%3C/svg%3E" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-12 -12 96 96'%3E%3Crect x='-12' y='-12' width='96' height='96' rx='20' fill='%231B1E24'/%3E%3Crect x='2' y='4' width='44' height='17' rx='4' fill='%23ECEDEF'/%3E%3Crect x='51' y='4' width='19' height='17' rx='4' fill='%235FB98A'/%3E%3Crect x='2' y='27' width='68' height='18' rx='4' fill='%239AA1AE'/%3E%3Crect x='2' y='51' width='68' height='17' rx='4' fill='%23565C66'/%3E%3C/svg%3E" />
 <style>
 :root {
   --bg: #0e0f12;
@@ -39,6 +39,10 @@ fn ui_head_and_css() -> str {
   --warn: #d3a550;
   --err: #e27d78;
   --r: 7px;
+  --logo: #ecedef;
+  --logo-mid: #9aa1ae;
+  --logo-low: #565c66;
+  --logo-block: #5fb98a;
   --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Menlo, Consolas, monospace;
 }
@@ -68,8 +72,9 @@ svg { display: block; flex: none; }
 /* Header */
 .bar { border-bottom: 1px solid var(--line); }
 .bar-in { max-width: 1080px; height: 54px; margin: 0 auto; padding: 0 28px; display: flex; align-items: stretch; gap: 32px; }
-.brand { display: flex; align-items: baseline; gap: 8px; align-self: center; font-weight: 650; font-size: 15px; }
-.brand span, .brand a { font-size: 12px; font-weight: 400; color: var(--muted); }
+.brand { display: flex; align-items: center; gap: 10px; align-self: center; font-weight: 650; font-size: 15px; }
+.brand .logo { width: 68px; height: 18px; }
+.brand a { font-size: 12px; font-weight: 400; color: var(--muted); }
 .brand a { text-decoration: none; }
 .brand a:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 .tabs { display: flex; gap: 22px; }
@@ -410,8 +415,21 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
 .toast .ic { margin-top: 1.5px; }
 .login { position: fixed; inset: 0; z-index: 100; background: var(--bg); display: grid; place-items: center; padding: 20px; }
 .login form { width: 320px; max-width: 100%; }
-.login h1 { margin-bottom: 2px; }
-.login p { color: var(--dim); margin-bottom: 24px; }
+/* The green block is the backup. It waits above its slot, and signing in drops it into place. */
+.login h1 { margin-bottom: 22px; }
+.login .logo { width: 188px; height: 50px; margin: 0 auto; overflow: visible; }
+.login p { color: var(--dim); margin-bottom: 24px; text-align: center; }
+.logo-slot { fill: none; stroke: var(--logo-low); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.login .logo-block { transform: translateY(-29px); }
+.login.in { pointer-events: none; animation: login-out 0.16s ease-in 0.48s both; }
+.login.in .logo-block { animation: block-in 0.4s both; }
+@keyframes block-in {
+  0% { transform: translateY(-29px); animation-timing-function: cubic-bezier(0.55, 0, 0.9, 0.5); }
+  50% { transform: translateY(0); animation-timing-function: ease-out; }
+  70% { transform: translateY(-4px); animation-timing-function: ease-in; }
+  100% { transform: translateY(0); }
+}
+@keyframes login-out { to { opacity: 0; } }
 .login .btn { width: 100%; height: 36px; margin-top: 14px; }
 .login .input { height: 38px; background: var(--surface); }
 
@@ -419,7 +437,7 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
   .bar-in, .notice > div, .jobbar > div { padding-left: 16px; padding-right: 16px; }
   .bar-in { gap: 18px; }
   .tabs { gap: 16px; }
-  .brand span, .brand a, #memory, #connText { display: none; }
+  .brand a, #memory, #connText { display: none; }
   main { padding: 24px 16px 60px; }
   .page-head { flex-direction: column; align-items: stretch; }
   .tools { flex-wrap: wrap; }
@@ -465,19 +483,21 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
   .bar-right { gap: 6px; }
   #signOut { padding: 0 6px; margin-right: -6px; }
 }
+/* A phone has room for the mark only. */
+@media (max-width: 480px) { .brand .logo, html[data-blood="1"] .brand .logo.logo { width: 17px; height: 18px; overflow: hidden; } }
 @media (prefers-reduced-motion: reduce) {
   *, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+  .login .logo-block { transform: none; }
   .track.indet i { width: 100%; opacity: 0.5; animation: none; }
   .up-track i::after { animation: none !important; opacity: 0; }
   /* Short is not enough for one that repeats: it would flash. */
-  html[data-blood="1"] .brand-mark { animation: none !important; }
+  html[data-blood="1"] .brand .logo-block { animation: none !important; }
 }
 
 /* ---------- Blood mode toggle (subtle in Calm, brutalist in Blood) ---------- */
 .blood-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 26px; padding: 0 9px; border: 1px solid var(--line-strong); border-radius: 999px; font: 600 11px/1 var(--mono); letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); background: var(--surface); transition: border-color 0.14s, color 0.14s, background 0.14s; }
 .blood-btn:hover { border-color: #dc1f3a; color: var(--text); }
 .blood-dot { width: 7px; height: 7px; border-radius: 50%; background: #dc1f3a; flex: none; }
-.brand-mark { display: none; }
 .blood-grain { display: none; position: fixed; inset: 0; pointer-events: none; z-index: 2; mix-blend-mode: overlay; opacity: 0.65; background-image: repeating-radial-gradient(circle at 23% 41%, rgba(255,255,255,0.065) 0 1px, transparent 1px 4px), repeating-linear-gradient(90deg, rgba(220,31,58,0.03) 0 1px, transparent 1px 5px); }
 .blood-bumper { position: fixed; inset: 0; z-index: 95; background: rgba(9, 9, 9, 0.86); color: #efede7; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; pointer-events: none; opacity: 0; transition: opacity 0.16s ease; }
 .blood-bumper.show { opacity: 1; }
@@ -549,17 +569,25 @@ html[data-blood="1"] {
   --warn: #e9ff4f;
   --err: #ff4258;
   --r: 2px;
+  --logo: #efede7;
+  --logo-mid: #a3324a;
+  --logo-low: #571424;
+  --logo-block: #dc1f3a;
   --sans: ui-monospace, SFMono-Regular, "Cascadia Mono", Menlo, Consolas, monospace;
 }
 html[data-blood="1"] .blood-grain { display: block; }
 html[data-blood="1"] #page { scrollbar-color: #dc1f3a transparent; }
 html[data-blood="1"] .brand { font-family: Impact, "Arial Narrow", "Franklin Gothic Heavy", sans-serif; font-size: 19px; letter-spacing: 0.05em; text-transform: uppercase; align-items: center; }
-html[data-blood="1"] .brand-mark { display: inline-grid; place-items: center; width: 22px; height: 22px; background: #dc1f3a; color: #090909; font: 900 12px/1 var(--mono); border-radius: 1px; filter: url(#bs-ink-stamp); animation: blood-flip 3.8s steps(1) infinite; }
+html[data-blood="1"] .brand .logo { width: 76px; height: 20px; overflow: visible; }
+html[data-blood="1"] .brand .logo-block { transform-box: fill-box; transform-origin: center; animation: blood-flip 3.8s steps(1) infinite; }
+html[data-blood="1"] .login h1 { display: block; }
+html[data-blood="1"] .login .logo { filter: url(#bs-ink-stamp); }
+html[data-blood="1"] .login h1::after { display: none; }
 @keyframes blood-flip {
-  0%, 84%, 100% { transform: scale(1) rotate(0deg); background: #dc1f3a; color: #090909; }
-  87% { transform: scaleX(-1) rotate(-5deg); background: #e9ff4f; color: #090909; }
-  91% { transform: scaleY(-1) rotate(4deg); background: #efede7; color: #090909; }
-  95% { transform: scale(1.12) rotate(-3deg); background: #dc1f3a; color: #e9ff4f; }
+  0%, 84%, 100% { transform: none; fill: #dc1f3a; }
+  87% { transform: scaleX(-1) rotate(-12deg); fill: #e9ff4f; }
+  91% { transform: scaleY(-1) rotate(9deg); fill: #efede7; }
+  95% { transform: scale(1.18) rotate(-6deg); fill: #ff4258; }
 }
 html[data-blood="1"] .brand a { color: #dc1f3a; font-family: var(--mono); font-weight: 700; }
 html[data-blood="1"] .tab { text-transform: uppercase; letter-spacing: 0.08em; font-size: 12px; }
@@ -688,6 +716,10 @@ fn ui_body_html() -> str {
   </div>
 </div>
 <svg hidden>
+  <symbol id="logo-rest" viewBox="0 0 272 72" overflow="visible">
+    <rect x="0" y="2" width="44" height="17" rx="4" fill="var(--logo)"/><rect x="0" y="25" width="68" height="18" rx="4" fill="var(--logo-mid)"/><rect x="0" y="49" width="68" height="17" rx="4" fill="var(--logo-low)"/>
+    <g fill="var(--logo)" fill-rule="evenodd"><path transform="translate(90 0)" d="M0 0h22c20 0 32 13 32 36S42 72 22 72H0V0zm16 15v42h6c10 0 16-7 16-21s-6-21-16-21h-6z"/><path transform="translate(154 0)" d="M0 0h22c20 0 32 13 32 36S42 72 22 72H0V0zm16 15v42h6c10 0 16-7 16-21s-6-21-16-21h-6z"/><path transform="translate(218 0)" d="M0 0h22c20 0 32 13 32 36S42 72 22 72H0V0zm16 15v42h6c10 0 16-7 16-21s-6-21-16-21h-6z"/></g>
+  </symbol>
   <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.3"/><path d="m13.2 13.2-3-3"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.7L13.4 6"/><path d="M13.4 2.8V6h-3.2"/></symbol>
   <symbol id="i-x" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
@@ -707,7 +739,7 @@ fn ui_body_html() -> str {
 
 <div id="login" class="login" hidden>
   <form id="loginForm">
-    <h1>DDD</h1>
+    <h1><svg class="logo" viewBox="0 0 272 72" role="img" aria-label="DDD"><use href="#logo-rest" width="272" height="72"/><rect class="logo-slot" x="49.75" y="2.75" width="17.5" height="15.5" rx="3.5"/><rect class="logo-block" x="49" y="2" width="19" height="17" rx="4" fill="var(--logo-block)"/></svg></h1>
     <p id="loginText">Sign in to manage Docker backups.</p>
     <div class="field" id="loginField">
       <label for="loginPassword">Password</label>
@@ -721,7 +753,7 @@ fn ui_body_html() -> str {
 <div id="app">
   <header class="bar">
     <div class="bar-in">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">D</span>DDD <a href="https://github.com/Sublegend/DDD/releases" target="_blank" rel="noopener noreferrer" title="See all versions on GitHub">__DDD_VERSION__</a></div>
+      <div class="brand"><svg class="logo" viewBox="0 0 272 72" preserveAspectRatio="xMinYMid slice" role="img" aria-label="DDD"><use href="#logo-rest" width="272" height="72"/><rect class="logo-block" x="49" y="2" width="19" height="17" rx="4" fill="var(--logo-block)"/></svg><a href="https://github.com/Sublegend/DDD/releases" target="_blank" rel="noopener noreferrer" title="See all versions on GitHub">__DDD_VERSION__</a></div>
       <nav class="tabs" role="tablist" aria-label="Views">
         <button class="tab" role="tab" data-act="tab" data-view="docker" aria-selected="true">Docker</button>
         <button class="tab" role="tab" data-act="tab" data-view="backups" aria-selected="false">Backups</button>
@@ -1156,10 +1188,15 @@ function download(name, content) {
 }
 
 /* ---------- auth ---------- */
+let loginGone = 0, landed = 0; // the timer that takes the login away, and when its logo is complete
 function showLogin(tokenOnly) {
   $('loginField').hidden = $('loginGo').hidden = !!tokenOnly;
   $('loginText').textContent = tokenOnly ? 'This DDD only takes access tokens, for programs. Set DDD_PASSWORD to sign in here.' : 'Sign in to manage Docker backups.';
-  if (!$('login').hidden) return;
+  const leaving = $('login').classList.contains('in');
+  clearTimeout(loginGone);
+  $('login').classList.remove('in');
+  $('login').inert = false;
+  if (!$('login').hidden && !leaving) return;
   $('login').hidden = false;
   $('app').inert = true;
   $('drawer').inert = true;
@@ -1168,7 +1205,10 @@ function showLogin(tokenOnly) {
   $('loginPassword').focus();
 }
 function hideLogin() {
-  $('login').hidden = true;
+  clearTimeout(loginGone);
+  const gone = () => { $('login').hidden = true; $('login').inert = false; $('login').classList.remove('in'); };
+  const left = $('login').classList.contains('in') ? landed - performance.now() : 0;
+  if (left > 0) loginGone = setTimeout(gone, left); else gone();
   $('app').inert = !!drawer;
   $('drawer').inert = false;
 }
@@ -1195,6 +1235,11 @@ async function submitLogin(e) {
   } catch { res = { error: 'Could not reach DDD' }; }
   if (res.ok) {
     $('loginPassword').value = '';
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      landed = performance.now() + 640;
+      $('login').classList.add('in');
+      $('login').inert = true;
+    }
     initApp();
   } else {
     $('loginErr').textContent = res.error || 'Invalid password';
