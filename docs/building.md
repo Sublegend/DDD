@@ -12,7 +12,7 @@ DDD compiles to a single static musl binary (`/ddd`) packaged directly `FROM scr
 - **`/ddd serve`** — HTTP/1.1 + SSE server, embedded dark-mode Web UI (`web_ui.blood`), REST API, Prometheus `/metrics`, MCP JSON-RPC 2.0 server, cron/interval scheduler, retention pruner, regular check/drill runner, and offsite replicator.
 - **`/ddd worker backup|restore|files|verify`** — Ephemeral sister container spawned from DDD's own image so workers never require a second image pull or drift in version.
 - **`/ddd mcp`** — Stdio MCP server (communicating schedule edits to the running server via `/backups/.ddd/asks/`).
-- **`/ddd backup|stack|list|verify|restore|config|health|version|keygen`** — Standalone CLI commands.
+- **`/ddd backup|stack|list|verify|restore|containers|settings|schedule|config|health|llms|version|keygen`** — Standalone CLI commands.
 
 ### Source Modules (`blood/src/`)
 

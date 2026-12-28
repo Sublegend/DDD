@@ -6,9 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Dry run: build the selected branch as this version, test it, publish nothing"
+        description: "Dry run: build the selected branch as this version (such as v1.2.3), test it, publish nothing"
         required: true
-        default: "v0.1.0"
 
 permissions:
   contents: read

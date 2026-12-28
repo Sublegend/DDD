@@ -8,7 +8,7 @@
 ## Guides
 
 1. **[Why DDD & How It Compares](why-ddd.md)** — What sets DDD apart from volume/filesystem backup tools, the 2 a.m. failure modes it guards against, and honest trade-offs.
-2. **[Getting Started & Configuration](getting-started.md)** — Running DDD with `docker run` or `docker compose`, securing access, Web UI overview, network-drive mount guard, and every environment variable.
+2. **[Getting Started & Configuration](getting-started.md)** — Running DDD with `docker run` or `docker compose`, updating, securing access, Web UI overview, network-drive mount guard, and every environment variable.
 3. **[Backups, Databases & Hooks](backups.md)** — Zero-config discovery, Golden Record, database strategies (PostgreSQL, MySQL, MariaDB, MongoDB, SQLite, Redis, etc.), incremental backups, saving unpullable images, exclusions, crash-safe hooks, scheduled jobs, retention, and retries.
 4. **[Guided Restore & Moving Hosts](restore.md)** — 4-step Restore Wizard, Compose + Data vs Direct/Sandbox restore, atomic stack rollback, browsing & restoring single files, database/image version matching, CIFS/NFS network drives, moving an app (`--app-folder`), and moving DDD itself (`config export`/`import`).
 5. **[Encryption & Offsite Copies](encryption-and-offsite.md)** — `age` X25519 keys & passphrases, key rotation, decrypting without DDD, append-only S3 (Object Lock & least-privilege IAM), WebDAV folders, and bare-metal recovery.

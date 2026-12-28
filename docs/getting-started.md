@@ -55,6 +55,24 @@ On boot, `/ddd serve` inspects its own container (found via `/proc/self/mountinf
 
 ---
 
+## Updating DDD
+
+DDD never looks for updates by itself. New versions and their notes are on the [releases page](https://github.com/Sublegend/DDD/releases); `docker exec ddd /ddd version` shows yours.
+
+Update while no backup or restore is running. With Compose:
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+With `docker run`: `docker pull ghcr.io/sublegend/ddd:v0.1`, then `docker rm -f ddd`, and start it again with the same command as before.
+
+- Backups, jobs, and settings live in the `/backups` volume or folder and stay. Do not remove it (`docker compose down -v` would).
+- `v0.1` follows every `0.1.x` release. To stay on one version, use its full tag, such as `v0.1.1`.
+
+---
+
 ## Security Defaults
 
 - **Docker socket = root on the host.** By default, bind port `8080` to `127.0.0.1`.

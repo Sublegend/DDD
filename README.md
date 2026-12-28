@@ -64,6 +64,8 @@ docker exec ddd /ddd settings set stack:media --skip-media        # leave media 
 docker exec ddd /ddd schedule add --name Nightly --cron "0 3 * * *" --all --keep 7
 ```
 
+New versions: [release notes](https://github.com/Sublegend/DDD/releases) and [how to update](docs/getting-started.md#updating-ddd).
+
 > [!IMPORTANT]
 > Port `8080` binds to `127.0.0.1` by default because DDD mounts `/var/run/docker.sock`. Set `DDD_PASSWORD` (and/or `DDD_API_TOKEN`) **before** exposing DDD to your network.
 
@@ -210,8 +212,8 @@ Full `/ddd` CLI with `--json` — discover, configure and schedule with `ddd con
 
 | Footprint (`ddd:v0.1`, Blood `0.0.25`) | Measured |
 |---|---:|
-| `FROM scratch` Docker image rootfs (`amd64` / `arm64`, with Mozilla CA bundle) | **6.18 MiB** / **5.35 MiB** *(~3.0 MiB compressed)* |
-| Static musl binary (`/ddd`, `amd64` / `arm64`) | **6.00 MiB** / **5.17 MiB** |
+| `FROM scratch` Docker image rootfs (`amd64` / `arm64`, with Mozilla CA bundle) | **6.40 MiB** / **5.53 MiB** *(~3.0 MiB compressed)* |
+| Static musl binary (`/ddd`, `amd64` / `arm64`) | **6.22 MiB** / **5.35 MiB** |
 | Idle server RSS (Web UI + SSE + MCP + scheduler) | **5.36 MiB** |
 | 100,000 small files — full / incremental (no changes) | **2.5 s** (13 MiB RAM) / **1.8 s** (29 MiB RAM) |
 | Multi-container stack backup / full in-place DR restore | **~1.0 s** / **~7.1 s** |
@@ -226,7 +228,7 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 
 | Metric | DDD `v0.1` (`.age` + verify) | `offen` v2 (plain `.tar.gz`) | `restic` (enc) | `kopia` (enc + zstd) |
 |---|---:|---:|---:|---:|
-| Uncompressed Docker image | **6.18 MiB** | 56.6 MiB | 51.2 MiB | 209.1 MiB |
+| Uncompressed Docker image | **6.40 MiB** | 56.6 MiB | 51.2 MiB | 209.1 MiB |
 | Idle daemon RSS | **4.80 MiB** *(Web UI)* | 25.3 MiB *(cron only)* | *(CLI)* | 39.4 MiB *(Web UI)* |
 | **512 MiB mixed blobs**¹ — Backup | 7.51 s (68.2 MiB/s) | **5.16 s** (99.2 MiB/s) | 7.95 s (64.4 MiB/s) | 6.99 s (73.2 MiB/s) |
 | **512 MiB mixed blobs** — Backup peak RAM | **17.0 MiB** | 41.8 MiB | 174.4 MiB | 185.7 MiB |
@@ -247,7 +249,7 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 | Guide | Topics |
 |---|---|
 | [Why DDD & How It Compares](docs/why-ddd.md) | Application-level DR model, 2 a.m. failure-mode guards, comparison & honest trade-offs |
-| [Getting Started & Configuration](docs/getting-started.md) | Deployment, Web UI views, mount-marker guard, Windows + NAS, environment variables |
+| [Getting Started & Configuration](docs/getting-started.md) | Deployment, updating, Web UI views, mount-marker guard, Windows + NAS, environment variables |
 | [Backups, Databases & Hooks](docs/backups.md) | Settings vs jobs vs one-off backups, DB strategies, incremental backups, saved images, exclusions, hooks, jobs & retention |
 | [Guided Restore & Moving Hosts](docs/restore.md) | Restore Wizard, Mode A/B, stack rollback, single-file restore, CIFS/NFS, `--app-folder` |
 | [Encryption & Offsite Copies](docs/encryption-and-offsite.md) | `age` keys & rotation, standalone decryption, S3 Object Lock, WebDAV |

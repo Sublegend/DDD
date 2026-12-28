@@ -26,6 +26,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 - **Shared SQLite files:** Only the container being backed up is paused; if another container writes to the same SQLite file concurrently, that copy may still be inconsistent.
 - **Database version check:** Requires images whose tags or metadata expose a version (as official images do).
 - **Single-file database restore:** Individual files of PostgreSQL, MySQL, MariaDB, or MongoDB cannot be put back into a live database directory (they can still be extracted to another folder).
+- **Two databases in one volume:** If two database services of a stack keep their data in the same volume or folder and both are rebuilt from dumps, DDD refuses the restore. Use `db_source: "files"` (`--db files`) instead.
 - **Saved images:** Saving an image increases each archive by the image's size (shared once inside a stack bundle). Private registries require `-v ~/.docker/config.json:/root/.docker/config.json:ro` after `docker login`; OS keychain `credsStore` entries are not readable from `config.json`.
 
 ## Backups, Retention & Time Zones
