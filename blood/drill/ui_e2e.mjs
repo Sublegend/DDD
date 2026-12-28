@@ -842,8 +842,17 @@ async function main() {
     const three = await upState();
     check('the file is taken apart, and the newest backup in it is suggested', three.days.join() === [tue, mon, kin.full].join() && three.chosen === tue && /Which backup/.test(three.title) && /full backup is intact/.test(three.text), JSON.stringify(three));
     const whole = () => browser.evalJs(`({ said: document.getElementById('upSet').innerText, ok: ${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f]) })`);
-    const checked = await waitFor('all of them are checked', async () => { const w = await whole(); return /All 3/.test(w.said) && w; }, 20000);
+    const checked = await waitFor('all of them are checked', async () => { const w = await whole(); return /full backup and its 2 incremental ones are verified/.test(w.said) && w; }, 20000);
     check('all backups in the file are checked, not only the chosen one', checked.ok.every(v => v === true), JSON.stringify(checked));
+    const says = await browser.evalJs(`(() => {
+      const f = ${JSON.stringify([kin.full, mon, tue])}, keep = { ...state.verified }, set = more => ({ names: f, done: new Set([f[2]]), ...more }), line = s => { const d = document.createElement('div'); d.innerHTML = setLine(s, f[2]); return d.innerText.trim(); };
+      const seen = { earlier: line(set({ over: true })) };
+      state.verified[f[1]] = false; seen.bad = line(set({ over: true })); seen.day = fullTime(state.backups.find(b => b.filename === f[1]).modified_epoch);
+      delete state.verified[f[0]]; delete state.verified[f[1]]; seen.busy = line(set());
+      state.verified = keep; seen.gone = damagedOf(['gone_1.tar.gz']).length;
+      return seen;
+    })()`);
+    check('how the others are is said in plain words, with the day', says.busy === 'Checking 2 others that belong to it… You can restore this one now.' && says.bad === `Another backup is damaged: ${says.day}. You can still restore this one.` && says.earlier === 'The 2 others that belong to it passed an earlier check' && says.gone === 0, JSON.stringify(says));
     await browser.evalJs(`(() => { const d = document.getElementById('upDay'); d.value = ${JSON.stringify(mon)}; d.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     await upReady();
     await browser.click('[data-act="up-restore"]');
@@ -883,7 +892,7 @@ async function main() {
     await waitFor('the file is unpacked', () => browser.evalJs(`!!up && up.phase === 'ready' && !state.sets.length`), 20000);
     const unpacked = await upState();
     check('it can be unpacked there, and is gone then', unpacked.days.length === 3 && unpacked.chosen === tue, JSON.stringify(unpacked));
-    await waitFor('the unpacked ones are checked', async () => /All 3/.test((await whole()).said), 20000);
+    await waitFor('the unpacked ones are checked', async () => /full backup and its 2 incremental ones are verified/.test((await whole()).said), 20000);
     await browser.evalJs(`closeUpload()`);
     // Deleted and brought back, a file is another one: what was known about the old one does not count.
     const list = '/var/lib/docker/volumes/ddd_backups/_data';
@@ -892,7 +901,7 @@ async function main() {
     const stale = await browser.evalJs(`${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f] ?? null)`);
     await browser.evalJs(`openInspect(${JSON.stringify(mon)})`);
     await browser.click('#insVerify');
-    const set = await waitFor('the set is verified', () => browser.evalJs(`/All 3/.test(document.getElementById('insSet')?.innerText || '') && ${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f])`), 20000);
+    const set = await waitFor('the set is verified', () => browser.evalJs(`/full backup and its 2 incremental ones are verified/.test(document.getElementById('insSet')?.innerText || '') && ${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f])`), 20000);
     check('Verify covers everything that belongs together', stale.every(v => v === null) && set.every(v => v === true), JSON.stringify({ stale, set }));
     await browser.evalJs(`closeDrawer()`);
     // Nobody asks this time, and the time of the last check is a minute old.
