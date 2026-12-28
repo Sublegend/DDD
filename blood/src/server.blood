@@ -566,7 +566,9 @@ fn handle_archive_upload(
     }
 
     let final_path = "${ctx.backup_dir}/${safe_name}"
-    let taken = try { std.sys.Fs.exists(final_path)? } catch { _ => true }
+    // A file with several backups is never saved under its own name, so that one may be taken.
+    let maybe_set = ddd.posix.archive_ending(safe_name) == ".tar" && !safe_name.starts_with("stack_")
+    let taken = !maybe_set && try { std.sys.Fs.exists(final_path)? } catch { _ => true }
     if taken {
         send_json(fd, 409u64, "Conflict", "{\"ok\":false,\"error\":\"An archive with this name is already here. Delete it first, or rename the file.\"}")
         return false
