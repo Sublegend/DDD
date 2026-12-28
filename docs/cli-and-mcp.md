@@ -18,6 +18,7 @@ docker exec ddd /ddd restore <archive> --mode direct --if-one-fails keep  # stac
 docker exec ddd /ddd restore <archive> --file <path>       # restore a single file or folder
 docker exec ddd /ddd restore <archive> --app-folder /srv/app              # relocate app folder
 docker exec ddd /ddd containers                            # stacks and containers, with mounts and settings
+docker exec ddd /ddd containers --sizes                    # the same, with how much each mount holds
 docker exec ddd /ddd settings set stack:media --skip-media # leave media mounts out of every backup
 docker exec ddd /ddd schedule list                         # scheduled jobs and how they went
 docker exec ddd /ddd config export > ddd-config.json       # export jobs & settings
@@ -34,8 +35,8 @@ docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen          # generate an age enc
 The recommended first-day path for local scripts and AI agents. `docker exec` needs no password or token.
 
 ```bash
-# 1. Discover: mounts marked [media] look like media or downloads
-docker exec ddd /ddd containers
+# 1. Discover: [media] marks mounts that look like media or downloads, --sizes shows other large ones
+docker exec ddd /ddd containers --sizes
 
 # 2. Set the defaults that every backup of a stack or container follows
 docker exec ddd /ddd settings set stack:media --skip-media --leave-out cache/
@@ -51,7 +52,7 @@ docker exec ddd /ddd schedule run <id>
 
 | Command | What it does |
 |---|---|
-| `ddd containers` | Lists stacks and containers with state, detected database, mounts, and saved settings |
+| `ddd containers [<target>] [--sizes]` | Lists stacks and containers, or only `stack:<name>` / `container:<name>`, with state, detected database, mounts, and saved settings. `--sizes` measures each volume and folder (read-only); `>=` means counting stopped at a limit. With `--json`: `mount_sizes` and `mount_size_errors` |
 | `ddd settings [get] [<target>]` | Shows all saved settings, or those of `stack:<name>` / `container:<name>` |
 | `ddd settings set <target> ...` | Changes only what it names: `--skip-media`, `--keep-media`, `--exclude`, `--include`, `--leave-out`, `--clear-leave-out`, `--quiesce`, `--image` |
 | `ddd settings reset <target>` | Forgets the settings of a target |

@@ -17,7 +17,7 @@ Three layers decide what is backed up. Put each choice in the first one that fit
 | Layer | What it decides | Where |
 |---|---|---|
 | **1. Backup settings** (per stack or container) | The global defaults every backup follows: mounts and patterns to leave out, quiesce mode, image saving, hooks | The gear icon (**Backup settings**), `ddd settings set`, or `POST /api/container-settings` |
-| **2. Scheduled jobs** | Inherit those defaults and define *what* to back up, *when*, and *how many* backups to keep. Exclusions set on a job apply to that job only, on top of the defaults | **Jobs**, or `POST /api/schedules` |
+| **2. Scheduled jobs** | Inherit those defaults and define *what* to back up, *when*, and *how many* backups to keep. Exclusions set on a job apply to that job only, on top of the defaults | **Jobs**, `ddd schedule add`, or `POST /api/schedules` |
 | **3. One-off backups** | Inherit the defaults too, with optional overrides for a single run | **Backup Now**, `ddd backup` / `ddd stack`, or `POST /api/backup/*` |
 
 Leave media, downloads, and caches out in **Backup settings** rather than in a job, so manual backups skip them too.

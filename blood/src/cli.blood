@@ -72,7 +72,7 @@ fn knows(cmd: str, flag: str) -> bool {
         else if cmd == "verify" { "--json --all" }
         else if cmd == "restore" { "--json --mode --name --service --db --image --folders --replace-folders --if-one-fails --app-folder --app-from --bind --no-start --file --to --overwrite" }
         else if cmd == "config" { "--json --secrets --dry-run --from-offsite" }
-        else if cmd == "containers" { "--json" }
+        else if cmd == "containers" { "--json --sizes" }
         else if cmd == "settings" { "--json ${SETTINGS_SET}" }
         else if cmd == "schedule" { "--json --no-wait ${SCHEDULE_SET}" }
         else { "" }
@@ -132,7 +132,7 @@ pub fn parse(args: Vec<str>) -> Args {
         }
         a.given.push(flag.clone())
         let is_switch = ["--help", "-h", "--json", "--all", "--no-secrets", "--changes", "--no-start", "--replace-folders", "--overwrite", "--secrets", "--dry-run", "--from-offsite",
-            "--skip-media", "--keep-media", "--clear-leave-out", "--no-wait", "--full", "--offsite", "--no-offsite", "--enabled", "--disabled"].to_vec().contains(flag)
+            "--skip-media", "--keep-media", "--clear-leave-out", "--no-wait", "--full", "--offsite", "--no-offsite", "--enabled", "--disabled", "--sizes"].to_vec().contains(flag)
         if is_switch && has_value { a.error = "${flag} takes no value"; return a }
         if !is_switch && !has_value {
             if i >= args.len() { a.error = "${flag} needs a value"; return a }
@@ -231,7 +231,10 @@ pub fn parse(args: Vec<str>) -> Args {
             else if a.from_offsite == (n == 2u64) || n > 2u64 { a.error = "Name one file, - for the standard input, or use --from-offsite" }
         } else { a.error = "Say export or import" }
     }
-    if a.error.is_empty() && a.cmd == "containers" && n > 0u64 { a.error = "ddd containers does not know what to do with '${a.pos[0u64]}'" }
+    if a.error.is_empty() && a.cmd == "containers" && n > 0u64 {
+        if n > 1u64 { a.error = "Name at most one target, stack:<name> or container:<name>" }
+        else if !is_target(a.pos[0u64]) { a.error = "'${a.pos[0u64]}' ${TARGET_HELP}" }
+    }
     if a.error.is_empty() && a.cmd == "settings" { a.error = settings_mistake(mut a) }
     if a.error.is_empty() && a.cmd == "schedule" { a.error = schedule_mistake(a) }
     if a.cmd == "restore" {
@@ -393,7 +396,7 @@ pub fn help_text(cmd: str) -> str {
         return "ddd llms\n\nPrint the guide for AI agents and scripts: how to set DDD up, the REST API and the MCP tools. The same text as GET /llms.txt.\nIt needs no Docker, no backup folder and no login.${shared}"
     }
     if cmd == "containers" {
-        return "ddd containers [--json]\n\nThe stacks and containers that Docker has now, with their state, database, mounts and saved backup settings.\n[media] marks a mount that looks like media or downloads, [left out] one that the settings leave out.\nCommands around a backup are shown as ********.${shared}"
+        return "ddd containers [<target>] [--sizes] [--json]\n\nThe stacks and containers that Docker has now, with their state, database, mounts and saved backup settings.\n<target> is stack:<name> or container:<name>, to see only that one.\n\n  --sizes  measure how much each volume and folder holds. Takes a few seconds for each stack or container; a\n           helper container only reads. >= means there is more: counting stopped at a limit\n\n[media] marks a mount that looks like media or downloads, [left out] one that the settings leave out.\nCommands around a backup are shown as ********.${shared}"
     }
     if cmd == "settings" {
         return "ddd settings [get] [<target>] [--json]\nddd settings set <target> [options] [--json]\nddd settings reset <target> [--json]\n\nHow a stack or container is backed up. Every backup of it follows these settings: jobs, and those started by hand.\n<target> is stack:<name> or container:<name>. `set` changes only what it names; `reset` forgets everything.\n\n  --skip-media           leave out the mounts that look like media or downloads, as `ddd containers` marks them\n  --keep-media           the media is wanted in the backup; the web page stops asking\n  --exclude <mount>      leave out a mount: /path, or container:/path in a stack (can be repeated)\n  --include <mount>      no longer leave it out (can be repeated)\n  --leave-out <pattern>  leave out files and folders in the mounts, as in a .gitignore: cache/, *.log (can be repeated)\n  --clear-leave-out      forget all patterns, before those of this command are added\n  --quiesce <how>        auto, live, pause or stop; default for no wish\n  --image <when>         save the image itself: auto, always or never; default for no wish\n\nExamples:\n  ddd settings set stack:media --skip-media --leave-out cache/\n  ddd settings set container:web --exclude /cache --quiesce stop\n\nCommands around a backup are shown as ********. They are set in the web page or with POST /api/container-settings.${shared}"
@@ -407,7 +410,7 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "restore" {
         return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
     }
-    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers                   what Docker has now, with mounts and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
+    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
 }
 
 /// Does the server on this computer answer? That is all it says: a backup that failed is no reason for Docker or its
@@ -656,7 +659,75 @@ pub fn settings_line(s: ddd.state.ContainerSettings) -> str {
     if out.is_empty() { "nothing set" } else { printable(std.text.join(out, "; ")) }
 }
 
-fn show_container(c: ddd.orchestrator.DiscoveredContainer, all: Vec<ddd.state.ContainerSettings>, indent: str) needs { std.sys.Stdio } {
+/// Only the stack or container that was asked for. None when it is not there. A container of a stack stays in its stack.
+pub fn only_target(snap: ddd.orchestrator.DiscoverySnapshot, target: str) -> Option<ddd.orchestrator.DiscoverySnapshot> {
+    let there = containers_of(snap, target)
+    if there.is_empty() { return .None }
+    let (kind, name) = ddd.state.split_target(target)
+    let out = snap.clone()
+    out.stacks = []
+    out.standalone = []
+    out.total_containers = there.len()
+    for st in snap.stacks {
+        if kind == "stack" { if st.name == name { out.stacks.push(st.clone()) } }
+        else { for c in st.containers { if c.name == name { out.stacks.push(ddd.orchestrator.DiscoveredStack { name: st.name.clone(), containers: [c.clone()].to_vec() }) } } }
+    }
+    if kind == "container" { for c in snap.standalone { if c.name == name { out.standalone.push(c.clone()) } } }
+    .Some(out)
+}
+
+/// The settings that these stacks and containers follow.
+fn settings_for(all: Vec<ddd.state.ContainerSettings>, snap: ddd.orchestrator.DiscoverySnapshot) -> Vec<ddd.state.ContainerSettings> {
+    let names = Vec.new<str>()
+    for st in snap.stacks { names.push("stack:${st.name}"); for c in st.containers { names.push("container:${c.name}") } }
+    for c in snap.standalone { names.push("container:${c.name}") }
+    let out = Vec.new<ddd.state.ContainerSettings>()
+    for s in all { if names.contains(s.target) { out.push(s.clone()) } }
+    out
+}
+
+/// Whether `measure_mount_sizes` looks at this mount.
+fn is_measured(c: ddd.orchestrator.DiscoveredContainer, m: ddd.golden_record.MountInfo) -> bool {
+    if ddd.orchestrator.is_docker_socket(m) || m.source.is_empty() || m.destination.is_empty() { return false }
+    (m.mount_type == "volume" || m.mount_type == "bind") && !(c.is_self && m.destination == "/backups")
+}
+
+fn wants_size(c: ddd.orchestrator.DiscoveredContainer) -> bool {
+    if c.is_self { return false }
+    for m in c.mount_details { if is_measured(c, m) { return true } }
+    false
+}
+
+/// What to measure when no target was named: each stack and standalone container with something to measure, but not DDD alone.
+pub fn size_targets(snap: ddd.orchestrator.DiscoverySnapshot) -> Vec<str> {
+    let out = Vec.new<str>()
+    for st in snap.stacks { if (st.containers.any { (c: ddd.orchestrator.DiscoveredContainer) -> bool => wants_size(c) }) { out.push("stack:${st.name}") } }
+    for c in snap.standalone { if wants_size(c) { out.push("container:${c.name}") } }
+    out
+}
+
+@derive(std.Json)
+pub struct SizeFailure {
+    target: str,
+    error: str,
+}
+
+/// The mounts whose size is missing although it was asked for, as "container:/path".
+pub fn unmeasured(snap: ddd.orchestrator.DiscoverySnapshot, target: str, sizes: Vec<ddd.orchestrator.MountSizeItem>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for c in containers_of(snap, target) {
+        for m in c.mount_details { if is_measured(c, m) && size_note(sizes, c.name, m.destination).is_empty() { out.push("${c.name}:${m.destination}") } }
+    }
+    out
+}
+
+/// "12.4 MiB", or ">= 12.4 MiB" when counting stopped at a limit. Empty when the mount was not measured.
+pub fn size_note(sizes: Vec<ddd.orchestrator.MountSizeItem>, container: str, destination: str) -> str {
+    for s in sizes { if s.key == "${container}:${destination}" { return "${if s.capped { ">= " } else { "" }}${size_text(s.bytes)}" } }
+    ""
+}
+
+fn show_container(c: ddd.orchestrator.DiscoveredContainer, all: Vec<ddd.state.ContainerSettings>, indent: str, sizes: Vec<ddd.orchestrator.MountSizeItem>) needs { std.sys.Stdio } {
     let is_set = false
     for s in all { if s.target == "container:${c.name}" { is_set = true } }
     say("${indent}container:${c.name}  ${c.state}  ${printable(c.image)}${if c.db_type.is_empty() { "" } else { "  [${c.db_type}]" }}${if c.is_self { "  [this DDD]" } else { "" }}")
@@ -664,24 +735,48 @@ fn show_container(c: ddd.orchestrator.DiscoveredContainer, all: Vec<ddd.state.Co
     let off = ddd.state.settings_of(all, "container:${c.name}").exclude
     if !c.stack_name.is_empty() { for x in ddd.state.settings_of(all, "stack:${c.stack_name}").exclude { off.push(x.clone()) } }
     for m in c.mount_details {
-        say("${indent}  ${m.mount_type}  ${printable(m.source)} -> ${printable(m.destination)}${if m.read_only { "  [read-only]" } else { "" }}${if m.looks_like_media { "  [media]" } else { "" }}${if ddd.orchestrator.is_excluded(off, c.name, m.destination) { "  [left out]" } else { "" }}")
+        let size = size_note(sizes, c.name, m.destination)
+        say("${indent}  ${m.mount_type}  ${printable(m.source)} -> ${printable(m.destination)}${if size.is_empty() { "" } else { "  ${size}" }}${if m.read_only { "  [read-only]" } else { "" }}${if m.looks_like_media { "  [media]" } else { "" }}${if ddd.orchestrator.is_excluded(off, c.name, m.destination) { "  [left out]" } else { "" }}")
     }
 }
 
 fn containers(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
     let .Some(snap) = look_at_docker(ctx) else { return refuse(a, NO_DOCKER) }
     let all = ddd.state.containers_without_secrets(ddd.state.load_container_settings(ctx.backup_dir))
+    let target = if a.pos.is_empty() { "" } else { a.pos[0u64].clone() }
+    if !target.is_empty() {
+        let .Some(one) = only_target(snap, target) else { return refuse(a, "There is no ${target} right now") }
+        all = settings_for(all, one)
+        snap = one
+    }
+    let with_sizes = a.has("--sizes")
+    let sizes = Vec.new<ddd.orchestrator.MountSizeItem>()
+    let failures = Vec.new<SizeFailure>()
+    if with_sizes {
+        // So that a DDD that starts now leaves the helper container alone.
+        let work = ddd.restore.begin_work(ctx.backup_dir)
+        defer ddd.restore.end_turn(work)
+        for t in (if target.is_empty() { size_targets(snap) } else { [target.clone()].to_vec() }) {
+            let r = ddd.orchestrator.measure_mount_sizes(ctx.sock_path, ctx.self_cfg, t)
+            for s in r.sizes { sizes.push(s.clone()) }
+            if !r.ok { failures.push(SizeFailure { target: t.clone(), error: r.error.clone() }); continue }
+            let missing = unmeasured(snap, t, r.sizes)
+            if !missing.is_empty() { failures.push(SizeFailure { target: t.clone(), error: "No size for ${std.text.join(missing, ", ")}" }) }
+        }
+    }
     if a.json {
-        say("{\"ok\":true,\"total_containers\":${snap.total_containers},\"stacks\":${std.json.encode(snap.stacks)},\"standalone\":${std.json.encode(snap.standalone)},\"container_settings\":${std.json.encode(all)}}")
+        let measured = if with_sizes { ",\"mount_sizes\":${std.json.encode(sizes)},\"mount_size_errors\":${std.json.encode(failures)}" } else { "" }
+        say("{\"ok\":true,\"total_containers\":${snap.total_containers},\"stacks\":${std.json.encode(snap.stacks)},\"standalone\":${std.json.encode(snap.standalone)},\"container_settings\":${std.json.encode(all)}${measured}}")
         return 0u8
     }
     if snap.stacks.is_empty() && snap.standalone.is_empty() { say("Docker has no containers") }
     for st in snap.stacks {
         say("stack:${printable(st.name)}")
         for s in all { if s.target == "stack:${st.name}" { say("  settings: ${settings_line(s)}") } }
-        for c in st.containers { show_container(c, all, "  ") }
+        for c in st.containers { show_container(c, all, "  ", sizes) }
     }
-    for c in snap.standalone { show_container(c, all, "") }
+    for c in snap.standalone { show_container(c, all, "", sizes) }
+    for f in failures { say("Note: ${printable(f.target)} was not fully measured: ${printable(f.error)}") }
     0u8
 }
 
