@@ -258,12 +258,24 @@ async function main() {
     // 1. Auth flow: login screen visible, wrong password rejected, valid password signs in
     await waitFor('login screen', () => browser.evalJs(`!document.getElementById('login').hidden`));
     check('login screen shown when DDD_PASSWORD is set', true);
+    const blockUp = `(() => { const at = s => document.querySelector('#login ' + s).getBoundingClientRect(); return Math.round(at('.logo-slot').bottom - at('.logo-block').bottom); })()`;
+    check('the block of the logo waits above its slot', await browser.evalJs(blockUp) > 10 && await browser.evalJs(`document.querySelector('#login h1 svg').getAttribute('aria-label')`) === 'DDD');
     await browser.evalJs(`document.getElementById('loginPassword').value = 'wrong-pw'; document.getElementById('loginForm').requestSubmit();`);
     const badMsg = await waitFor('login error', () => browser.evalJs(`!document.getElementById('loginErr').hidden && document.getElementById('loginErr').textContent`));
     check('wrong password shows inline error', /invalid/i.test(badMsg), badMsg);
     await browser.evalJs(`document.getElementById('loginPassword').value = ${JSON.stringify(PASSWORD)}; document.getElementById('loginForm').requestSubmit();`);
     await waitFor('app signed in', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .row').length >= 3`));
     signedIn = true;
+    const landing = await browser.evalJs(`(async () => {
+      const seen = [], login = document.getElementById('login'), up = () => ${blockUp};
+      const enter = () => { login.hidden = false; login.classList.add('in'); landed = performance.now() + 640; hideLogin(); };
+      enter(); await new Promise(r => setTimeout(r, 430)); seen.push(up());
+      showLogin(); await new Promise(r => setTimeout(r, 700)); const back = !login.hidden && !login.inert && up() > 10 && document.getElementById('app').inert;
+      enter(); await new Promise(r => setTimeout(r, 750));
+      return { seen, back, gone: login.hidden && !login.classList.contains('in') && !document.getElementById('app').inert };
+    })()`);
+    check('signing in drops the block into place, and then the login is gone', Math.abs(landing.seen[0]) <= 1 && landing.gone, JSON.stringify(landing));
+    check('a session that ends meanwhile gets a login that stays', landing.back, JSON.stringify(landing));
     const authUi = await browser.evalJs(`({ unlockedHidden: document.getElementById('unlocked').hidden, signOutVisible: !document.getElementById('signOut').hidden })`);
     check('signed in hides unlocked warning and shows Sign out', authUi.unlockedHidden && authUi.signOutVisible, JSON.stringify(authUi));
 
@@ -682,7 +694,8 @@ async function main() {
     check('Blood mode: ok, warning and error have colours of their own', new Set(plain).size === 3 && plain[0] !== '#dc1f3a', JSON.stringify(plain));
     check('Blood mode: they can be seen on the row below the mouse', hovered[3] === 'rgb(233, 255, 79)' && new Set(hovered.slice(0, 3)).size === 3 && !hovered.includes('#e9ff4f'), JSON.stringify(hovered));
     await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-    check('Blood mode: nothing flashes when less motion is asked for', await browser.evalJs(`getComputedStyle(document.querySelector('.brand-mark')).animationName`) === 'none');
+    check('Blood mode: the logo is red', await browser.evalJs(`getComputedStyle(document.querySelector('.brand .logo-block')).fill`) === 'rgb(220, 31, 58)');
+    check('Blood mode: nothing flashes when less motion is asked for', await browser.evalJs(`getComputedStyle(document.querySelector('.brand .logo-block')).animationName`) === 'none');
     await browser.send('Emulation.setEmulatedMedia', { features: [] });
     // It is still on after a reload, and the lists are filled as always
     await browser.send('Page.reload');
