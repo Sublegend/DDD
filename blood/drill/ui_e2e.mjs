@@ -687,6 +687,9 @@ async function main() {
 
     // Colours that say something stay apart, also on the row below the mouse
     const tones = `(() => { const s = getComputedStyle(document.querySelector('#dockerList .row')); return ['--ok', '--warn', '--err'].map(v => s.getPropertyValue(v).trim()).concat(s.backgroundColor); })()`;
+    // The bar of a running job moves the rows away from the mouse when it comes or goes.
+    await waitFor('no job runs', () => browser.evalJs(`!Object.values(state.jobs).some(jobActive)`), 30000);
+    await sleep(400);
     await browser.hover('#dockerList .row .name');
     await sleep(400);
     const hovered = await browser.evalJs(tones);
