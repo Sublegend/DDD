@@ -49,6 +49,8 @@ pub struct StackPreflightResponse {
     stack_name: str = "",
     archive_filename: str = "",
     all_verified: bool = false,
+    checked_epoch: u64 = 0u64, // when every checksum was compared last
+    checked_now: bool = false, // that was just now
     can_direct_restore: bool = false,
     suggested_network: str = "",
     services: Vec<StackServicePreflight>,
@@ -912,15 +914,14 @@ fn fetch_bases(backup_dir: str, stage: str, scans: Vec<ddd.tar_gzip.TarScanResul
         let base = s.base_archive
         if base.is_empty() || done.contains(base) { continue }
         done.push(base.clone())
-        if !ddd.posix.is_archive_name(base) { return "The archive names a full backup that cannot exist" }
-        let here = try { std.sys.Fs.exists("${backup_dir}/${base}")? } catch { std.sys.IoError { .. } => false }
-        if !here { return "This backup holds only what changed since the full backup '${base}', which is not here. Put that file into the backup folder too" }
+        let gone = base_missing(backup_dir, base)
+        if !gone.is_empty() { return gone }
         let names = Vec.new<str>()
         for t in scans {
             if t.base_archive != base || t.base_member.is_empty() { continue }
             for n in [t.base_member.clone(), t.base_image.clone()] {
                 if n.is_empty() || names.contains(n) { continue }
-                if !ddd.posix.is_archive_name("${n}.tar.gz") { return "The archive names a full backup that cannot exist" }
+                if !ddd.posix.is_archive_name("${n}.tar.gz") { return NO_SUCH_BASE }
                 names.push(n.clone())
             }
         }
@@ -940,45 +941,135 @@ struct BaseCheck {
     locked: bool,
 }
 
-/// Check that the full backup is the right one and holds everything this archive takes from it.
-fn check_base(backup_dir: str, stage: str, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>) -> BaseCheck needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+/// Full backups that archives build on, read where they are. The headers of a stack bundle are only read once.
+struct Bases {
+    backup_dir: str,
+    open: Vec<ddd.tar_gzip.Bundle>,
+}
+
+/// Where the full backup is that this archive builds on.
+fn Bases.find(mut b: Bases, scan: ddd.tar_gzip.TarScanResult) -> Result<ddd.tar_gzip.Place, str> needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let why = base_missing(b.backup_dir, scan.base_archive)
+    if !why.is_empty() { return .Err(why) }
+    let path = "${b.backup_dir}/${scan.base_archive}"
+    if scan.base_member.is_empty() { return .Ok(ddd.tar_gzip.whole(path)) }
+    if !ddd.posix.is_archive_name("${scan.base_member}.tar.gz") { return .Err(NO_SUCH_BASE) }
+    let known = false
+    for o in b.open { if o.path == path { known = true } }
+    if !known { b.open.push(ddd.tar_gzip.Bundle.open(path)) }
+    for o in b.open {
+        if o.path != path { continue }
+        if !o.scan.ok { return .Err("The full backup '${scan.base_archive}' cannot be used: ${o.scan.error}") }
+        if o.of(scan.base_member) is .Some(p) { return .Ok(p) }
+    }
+    .Err("The full backup '${scan.base_archive}', which this one builds on, does not hold '${scan.base_member}'")
+}
+
+fn Bases.check(mut b: Bases, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>) -> BaseCheck needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if scan.base_archive.is_empty() { return BaseCheck { error: "", locked: false } }
-    let path = base_file(backup_dir, stage, scan.base_archive, scan.base_member, "-")
-    let r = ddd.tar_gzip.read_base(path, scan.base_sha256, listed, [], false)
+    match b.find(scan) { .Ok(at) => check_base(at, scan, listed), .Err(why) => BaseCheck { error: why, locked: false } }
+}
+
+/// Does DDD have the key for it? Nothing else is looked at.
+fn Bases.opens(mut b: Bases, scan: ddd.tar_gzip.TarScanResult) -> BaseCheck needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    if scan.base_archive.is_empty() { return BaseCheck { error: "", locked: false } }
+    let at = match b.find(scan) { .Ok(p) => p, .Err(why) => return BaseCheck { error: why, locked: false } }
+    let r = ddd.tar_gzip.read_record(at)
+    if r.golden_record_json.is_empty() || r.locked { BaseCheck { error: "The full backup '${scan.base_archive}', which this one builds on, cannot be used: ${r.error}", locked: r.locked } } else { BaseCheck { error: "", locked: false } }
+}
+
+const NO_SUCH_BASE: str = "The archive names a full backup that cannot exist"
+
+fn base_missing(backup_dir: str, base: str) -> str needs { std.sys.Fs } {
+    if !ddd.posix.is_archive_name(base) { return NO_SUCH_BASE }
+    let here = try { std.sys.Fs.exists("${backup_dir}/${base}")? } catch { std.sys.IoError { .. } => false }
+    if here { "" } else { "This backup holds only what changed since the full backup '${base}', which is not here. Put that file into the backup folder too" }
+}
+
+/// Check that the full backup is the right one and holds everything this archive takes from it.
+fn check_base(at: ddd.tar_gzip.Place, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>) -> BaseCheck needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    if scan.base_archive.is_empty() { return BaseCheck { error: "", locked: false } }
+    let r = ddd.tar_gzip.read_base(at, scan.base_sha256, listed, [], false)
     if r.ok { return BaseCheck { error: "", locked: false } }
     // Damage can be seen without the key.
-    let locked = r.locked && ddd.crypt.sha256_as_stored(path) == scan.base_sha256
+    let locked = r.locked && ddd.crypt.sha256_as_stored(at.path, at.from, at.len) == scan.base_sha256
     let why = if r.locked && !locked { "it is not the file this backup was built on" } else { r.error.clone() }
     BaseCheck { error: "The full backup '${scan.base_archive}', which this one builds on, cannot be used: ${why}", locked: locked }
 }
 
 /// Read and check the archive of one container, together with the full backup it builds on. What had to be unpacked for
-/// that stays in `stage`.
+/// that stays in `stage`, where the workers of a restore find it.
 pub fn scan_backup(backup_dir: str, archive_filename: str, stage: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let (scan, listed) = ddd.tar_gzip.scan_with_base_files("${backup_dir}/${archive_filename}", collect_entries)
     if !scan.ok || scan.base_archive.is_empty() { return scan }
     let err = fetch_bases(backup_dir, stage, [scan.clone()].to_vec())
-    let base = if err.is_empty() { check_base(backup_dir, stage, scan, listed) } else { BaseCheck { error: err, locked: false } }
-    if !base.error.is_empty() {
-        scan.ok = false
-        scan.error = base.error.clone()
-        scan.locked = base.locked
-    }
-    scan
+    with_base(scan, if err.is_empty() { check_base(ddd.tar_gzip.whole(base_file(backup_dir, stage, scan.base_archive, scan.base_member, "-")), scan, listed) } else { BaseCheck { error: err, locked: false } })
 }
 
-/// The same for looking at an archive only.
-pub fn look_at_backup(backup_dir: str, archive_filename: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn with_base(scan: ddd.tar_gzip.TarScanResult, base: BaseCheck) -> ddd.tar_gzip.TarScanResult {
+    let r = scan.clone()
+    if base.error.is_empty() { return r }
+    r.ok = false
+    r.error = base.error.clone()
+    r.locked = base.locked
+    r
+}
+
+/// The same for looking at an archive only. Nothing is unpacked.
+pub fn look_at_backup(backup_dir: str, archive_filename: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let work = begin_work(backup_dir)
     defer end_turn(work)
-    let stage = "${backup_dir}/.stack_pf_base_${std.perf.now_ns()}"
-    let scan = scan_backup(backup_dir, archive_filename, stage, collect_entries)
-    let _ = try { std.sys.Fs.remove_tree(stage)? } catch { std.sys.IoError { .. } => () }
-    scan
+    let side = ddd.tar_gzip.Side.new()
+    let (scan, listed) = ddd.browse.check(backup_dir, archive_filename, "", ddd.tar_gzip.whole("${backup_dir}/${archive_filename}"), collect_entries, mut side)
+    if !scan.ok || scan.base_archive.is_empty() { return scan }
+    let bases = Bases { backup_dir: backup_dir.clone(), open: [] }
+    with_base(scan, bases.check(scan, listed))
+}
+
+/// What the last check of an archive said, as long as it is still the same file, and when that was.
+pub struct LastCheck {
+    result: Option<bool>,
+    at: u64, // 0 when it is not known
+}
+
+pub fn last_check(backup_dir: str, archive_filename: str) -> LastCheck needs { std.sys.Fs } {
+    let noted = try { ddd.state.load_checks(backup_dir).get_str(archive_filename)?.clone() } catch { _ => "" }
+    let result = ddd.state.check_result(noted, ddd.state.check_stamp(backup_dir, archive_filename))
+    if result is .None { return LastCheck { result: .None, at: 0u64 } }
+    let at = try { std.num.parse_u64(ddd.state.load_read_at(backup_dir).get_str(archive_filename)?)? } catch { _ => 0u64 }
+    LastCheck { result: result, at: at }
+}
+
+/// What there is to show about an archive before anybody checks it. Only its beginning is read, and what is known about
+/// its files from before. `ok` says that it can be opened, not that it is intact.
+pub fn glance(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let path = "${backup_dir}/${archive_filename}"
+    if archive_filename.ends_with(".tar") { return ddd.tar_gzip.Bundle.open(path).scan }
+    if ddd.browse.has_list(backup_dir, archive_filename, "") { return ddd.browse.known(backup_dir, archive_filename, "", ddd.tar_gzip.whole(path)) }
+    let r = ddd.tar_gzip.read_record(ddd.tar_gzip.whole(path))
+    r.ok = !r.golden_record_json.is_empty() && !r.locked
+    if r.ok { r.error = "" }
+    r
+}
+
+/// What a restore of one container has to know before anything is asked. An archive that passed its last check is not read
+/// again for that: the restore itself checks everything. Any other one is checked now. Returns when it was checked last,
+/// and whether that is now.
+pub fn preview_backup(backup_dir: str, archive_filename: str) -> (ddd.tar_gzip.TarScanResult, u64, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let last = last_check(backup_dir, archive_filename)
+    if (last.result ?? false) && last.at > 0u64 {
+        let scan = ddd.browse.known(backup_dir, archive_filename, "", ddd.tar_gzip.whole("${backup_dir}/${archive_filename}"))
+        if scan.ok {
+            let bases = Bases { backup_dir: backup_dir.clone(), open: [] }
+            scan = with_base(scan, bases.opens(scan))
+        }
+        if scan.ok { return (scan, last.at, false) }
+    }
+    (look_at_backup(backup_dir, archive_filename, false), ddd.posix.now_epoch_secs(), true)
 }
 
 /// The same for an archive of any kind, without the list of its files.
-pub fn check_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn check_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if archive_filename.ends_with(".tar") { inspect_archive(backup_dir, archive_filename) } else { look_at_backup(backup_dir, archive_filename, false) }
 }
 
@@ -2676,6 +2767,8 @@ struct StackMemberMeta {
     image: str, // fingerprint of the image its archive carries
 }
 
+const NO_SERVICES: str = "stack_manifest.json lists no services"
+
 fn parse_stack_manifest(manifest_json: str) -> (str, Vec<StackMemberMeta>) {
     let members = Vec.new<StackMemberMeta>()
     let val = try { std.json.Value.parse(manifest_json)? } catch { _ => return ("", move members) }
@@ -2716,61 +2809,100 @@ pub fn stack_services(manifest_json: str) -> Vec<str> {
     out
 }
 
+/// One service of a stack bundle, checked.
+struct Checked {
+    scan: ddd.tar_gzip.TarScanResult,
+    error: str, // also when only the full backup that it builds on is bad
+    locked: bool,
+}
+
+/// Check every service archive of a stack bundle where it is, against the manifest and file by file. The bundle is read
+/// once from start to end, and nothing is written but the lists of its files. Returns them in the order of the manifest,
+/// and the SHA-256 of the whole bundle, empty when it could not be read to its end.
+fn check_members(backup_dir: str, bundle: ddd.tar_gzip.Bundle, archive_filename: str, members: Vec<StackMemberMeta>) -> (Vec<Checked>, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    // In the order they have in the file
+    let order = Vec.new<(u64, u64)>()
+    for i in 0u64..members.len() { order.push((match bundle.file(members[i].inner_file) { .Some(p) => p.from, .None => 18446744073709551615u64 }, i)) }
+    order.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+
+    let side = ddd.tar_gzip.Side.new()
+    side.in_bundle = true
+    let hashed: u64 = 0u64
+    let whole = true
+    let got = Vec.new<Option<Checked>>()
+    for _ in 0u64..members.len() { got.push(.None) }
+    let bases = Bases { backup_dir: backup_dir.clone(), open: [] }
+    for (_, i) in order {
+        let mem = members[i]
+        let .Some(at) = bundle.file(mem.inner_file) else {
+            let scan = ddd.tar_gzip.scan_failure("'${mem.inner_file}' is not in the bundle")
+            got[i] = .Some(Checked { error: scan.error.clone(), scan: scan, locked: false })
+            continue
+        }
+        // Two services with the same archive
+        let again = at.from < hashed
+        side.in_bundle = !again
+        if !again { whole = ddd.crypt.hash_part(bundle.path, hashed, .Some(at.from - hashed), mut side.outer) && whole }
+        let (scan, listed) = ddd.browse.check(backup_dir, archive_filename, mem.name, at, false, mut side)
+        if !again {
+            // What is left of an archive that is damaged or has no key
+            let end = at.from + (at.len ?? 0u64)
+            let from = at.from + side.read
+            whole = ddd.crypt.hash_part(bundle.path, from, .Some(end - from), mut side.outer) && whole
+            hashed = end
+        }
+        let c = Checked { error: scan.error.clone(), locked: scan.locked, scan: scan.clone() }
+        if scan.ok {
+            c.error = if !mem.sha256.is_empty() && mem.sha256 != scan.archive_sha256 { "archive does not match its SHA-256 in the stack manifest" } else {
+                let base = bases.check(scan, listed)
+                c.locked = base.locked
+                base.error.clone()
+            }
+        }
+        got[i] = .Some(move c)
+    }
+    whole = ddd.crypt.hash_part(bundle.path, hashed, .None, mut side.outer) && whole
+    let out = Vec.new<Checked>()
+    for g in got { if g is .Some(c) { out.push(c.clone()) } }
+    (out, if whole { ddd.posix.hex_encode_32(side.outer.finish()) } else { "" })
+}
+
 /// Scan an archive for the inspector. A stack bundle carries no checksums of its own, so every service archive
 /// inside it is hashed against the manifest and verified file by file; the counts cover all of them.
-pub fn inspect_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let path = "${backup_dir}/${archive_filename}"
+pub fn inspect_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if !archive_filename.ends_with(".tar") { return look_at_backup(backup_dir, archive_filename, true) }
     let work = begin_work(backup_dir)
     defer end_turn(work)
-    let stage = "${backup_dir}/.stack_pf_inspect_${std.perf.now_ns()}"
-    let inner_dir = "${stage}/inner"
-    let _ = try { std.sys.Fs.make_dir_all(inner_dir)? } catch { _ => () }
-    let scan = ddd.tar_gzip.unpack_stack_bundle(path, inner_dir, true)
-    if scan.ok && !scan.stack_manifest_json.is_empty() {
-        let (_, members) = parse_stack_manifest(scan.stack_manifest_json)
-        if members.is_empty() {
+    let path = "${backup_dir}/${archive_filename}"
+    let bundle = ddd.tar_gzip.Bundle.open(path)
+    let scan = bundle.scan.clone()
+    if !scan.ok || scan.stack_manifest_json.is_empty() {
+        scan.archive_sha256 = ddd.crypt.sha256_as_stored(path)
+        return scan
+    }
+    let (_, members) = parse_stack_manifest(scan.stack_manifest_json)
+    if members.is_empty() {
+        scan.ok = false
+        scan.error = NO_SERVICES
+    }
+    let (all, sha) = check_members(backup_dir, bundle, archive_filename, members)
+    scan.archive_sha256 = sha
+    for i in 0u64..members.len() {
+        let part = all[i].scan
+        for e in mut scan.entries { if e.path == "containers/${members[i].inner_file}" { e.sha256 = part.archive_sha256.clone() } }
+        if !part.base_archive.is_empty() { scan.base_archive = part.base_archive.clone() }
+        scan.base_files = scan.base_files + part.base_files
+        scan.base_bytes = scan.base_bytes + part.base_bytes
+        scan.files_verified = scan.files_verified + part.files_verified
+        scan.checksums_expected = scan.checksums_expected + part.checksums_expected
+        if all[i].error.is_empty() { continue }
+        // Damage to one service says more than that another cannot be opened.
+        if scan.ok || (scan.locked && !all[i].locked) {
             scan.ok = false
-            scan.error = "stack_manifest.json lists no services"
-        }
-        let read = Vec.new<ddd.tar_gzip.TarScanResult>()
-        let lists = Vec.new<Vec<ddd.tar_gzip.ListedFile>>()
-        for mem in members {
-            let (part, listed) = ddd.tar_gzip.scan_with_base_files("${inner_dir}/${mem.inner_file}", false)
-            read.push(move part)
-            lists.push(move listed)
-        }
-        let base_err = fetch_bases(backup_dir, "${stage}/base", read)
-        for i in 0u64..members.len() {
-            let mem = members[i]
-            let part = read[i]
-            if !part.base_archive.is_empty() { scan.base_archive = part.base_archive.clone() }
-            scan.base_files = scan.base_files + part.base_files
-            scan.base_bytes = scan.base_bytes + part.base_bytes
-            scan.files_verified = scan.files_verified + part.files_verified
-            scan.checksums_expected = scan.checksums_expected + part.checksums_expected
-            let locked = part.locked
-            let why = if !part.ok {
-                part.error.clone()
-            } else if !mem.sha256.is_empty() && mem.sha256 != part.archive_sha256 {
-                "archive does not match its SHA-256 in the stack manifest"
-            } else if !base_err.is_empty() {
-                if part.base_archive.is_empty() { "" } else { base_err.clone() }
-            } else {
-                let base = check_base(backup_dir, "${stage}/base", part, lists[i])
-                locked = base.locked
-                base.error.clone()
-            }
-            if why.is_empty() { continue }
-            // Damage to one service says more than that another cannot be opened.
-            if scan.ok || (scan.locked && !locked) {
-                scan.ok = false
-                scan.error = "${mem.name}: ${why}"
-                scan.locked = locked
-            }
+            scan.error = "${members[i].name}: ${all[i].error}"
+            scan.locked = all[i].locked
         }
     }
-    let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
     scan
 }
 
@@ -2792,17 +2924,11 @@ pub fn preflight_stack_archive(
     if !ddd.posix.is_archive_name(archive_filename) {
         return StackPreflightResponse { ok: false, error: "Invalid stack archive filename", services: [] }
     }
-    let stack_path = "${self_cfg.backup_dir}/${archive_filename}"
-    let epoch = ddd.posix.now_epoch_secs()
     let work = begin_work(self_cfg.backup_dir)
     defer end_turn(work)
-    let stage = "${self_cfg.backup_dir}/.stack_pf_${epoch}_${std.perf.now_ns() % 100000u64}"
-    let inner_dir = "${stage}/inner"
-    let _ = try { std.sys.Fs.make_dir_all(inner_dir)? } catch { _ => () }
-
-    let outer = ddd.tar_gzip.unpack_stack_bundle(stack_path, inner_dir, false)
+    let bundle = ddd.tar_gzip.Bundle.open("${self_cfg.backup_dir}/${archive_filename}")
+    let outer = bundle.scan.clone()
     if !outer.ok || outer.stack_manifest_json.is_empty() {
-        let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
         return StackPreflightResponse {
             ok: false,
             error: if !outer.error.is_empty() { outer.error } else { "Not a valid stack archive (missing stack_manifest.json)" },
@@ -2812,6 +2938,9 @@ pub fn preflight_stack_archive(
     }
 
     let (stack_name, members) = parse_stack_manifest(outer.stack_manifest_json)
+    if members.is_empty() {
+        return StackPreflightResponse { ok: false, error: NO_SERVICES, archive_filename: archive_filename.clone(), services: [] }
+    }
     let raw_services = Vec.new<StackServicePreflight>()
     let order_inputs = Vec.new<ddd.golden_record.StackOrderItem>()
     let gr_map = Map.new<str, str>()
@@ -2820,31 +2949,38 @@ pub fn preflight_stack_archive(
     let all_ver = true
     let all_direct = true
 
-    let read = Vec.new<ddd.tar_gzip.TarScanResult>()
-    let lists = Vec.new<Vec<ddd.tar_gzip.ListedFile>>()
-    for mem in members {
-        let (part, listed) = ddd.tar_gzip.scan_with_base_files("${inner_dir}/${mem.inner_file}", false)
-        read.push(move part)
-        lists.push(move listed)
+    // A bundle that passed its last check is not read again: the restore itself checks everything before it changes
+    // anything. Any other one is checked now, which also tells which service is damaged.
+    let last = last_check(self_cfg.backup_dir, archive_filename)
+    let read = Vec.new<Checked>()
+    let light = (last.result ?? false) && last.at > 0u64
+    if light {
+        let bases = Bases { backup_dir: self_cfg.backup_dir.clone(), open: [] }
+        for mem in members {
+            let scan = match bundle.file(mem.inner_file) { .Some(at) => ddd.browse.known(self_cfg.backup_dir, archive_filename, mem.name, at), .None => ddd.tar_gzip.scan_failure("missing") }
+            if !scan.ok || !bases.opens(scan).error.is_empty() { light = false; break }
+            read.push(Checked { scan: scan, error: "", locked: false })
+        }
+    }
+    let checked_at = last.at
+    if !light {
+        read = check_members(self_cfg.backup_dir, bundle, archive_filename, members).0
+        checked_at = ddd.posix.now_epoch_secs()
     }
     for p in read {
-        if !p.locked { continue }
-        let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
-        return StackPreflightResponse { ok: false, error: p.error.clone(), archive_filename: archive_filename.clone(), services: [] }
+        if p.scan.locked { return StackPreflightResponse { ok: false, error: p.error.clone(), archive_filename: archive_filename.clone(), services: [] } }
     }
-    let base_err = fetch_bases(self_cfg.backup_dir, "${stage}/base", read)
     let shut = "" // nothing is wrong with this service, but DDD has no key for its full backup
     let hurt = false
     for i in 0u64..members.len() {
         let mem = members[i]
-        let scan = read[i].clone()
-        let base = if base_err.is_empty() { check_base(self_cfg.backup_dir, "${stage}/base", scan, lists[i]) } else { BaseCheck { error: if scan.base_archive.is_empty() { "" } else { base_err.clone() }, locked: false } }
-        if scan.ok && !base.error.is_empty() {
+        let scan = read[i].scan.clone()
+        if scan.ok && !read[i].error.is_empty() {
             scan.ok = false
-            scan.error = base.error.clone()
-            if base.locked { shut = "${mem.name}: ${base.error}" }
+            scan.error = read[i].error.clone()
+            if read[i].locked { shut = "${mem.name}: ${scan.error}" }
         }
-        if !scan.ok && !base.locked { hurt = true }
+        if !scan.ok && !read[i].locked { hurt = true }
         parts.push(guide_part(mem.name, scan))
         let pf = run_live_preflight(sock_path, self_cfg, scan.golden_record_json, "")
         let img = ""
@@ -2917,7 +3053,6 @@ pub fn preflight_stack_archive(
     }
 
     if !shut.is_empty() && !hurt {
-        let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
         return StackPreflightResponse { ok: false, error: shut, archive_filename: archive_filename.clone(), services: [] }
     }
 
@@ -2937,13 +3072,14 @@ pub fn preflight_stack_archive(
 
     let suggested_net = "${stack_name}-restored"
     let (comp, envf) = ddd.golden_record.generate_stack_compose_and_env(stack_name, ordered_grs, "-restored", suggested_net, [])
-    let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
 
     StackPreflightResponse {
         ok: true,
         stack_name: stack_name,
         archive_filename: archive_filename.clone(),
         all_verified: all_ver,
+        checked_epoch: checked_at,
+        checked_now: !light,
         can_direct_restore: all_direct,
         suggested_network: suggested_net,
         services: move sorted_services,
@@ -3360,7 +3496,7 @@ fn restore_stack_steps(
     let base_err = fetch_bases(self_cfg.backup_dir, bases, scans)
     if !base_err.is_empty() { return stack_failure(req, stack_name, base_err) }
     for i in 0u64..scans.len() {
-        let err = check_base(self_cfg.backup_dir, bases, scans[i], lists[i]).error
+        let err = check_base(ddd.tar_gzip.whole(base_file(self_cfg.backup_dir, bases, scans[i].base_archive, scans[i].base_member, "-")), scans[i], lists[i]).error
         if !err.is_empty() { return stack_failure(req, stack_name, "${members[i].name}: ${err}") }
     }
     if members.is_empty() { return stack_failure(req, stack_name, "No services selected to restore") }

@@ -1016,13 +1016,8 @@ fn state_tell(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>
 
 /// Read one archive again. Only a new finding is worth a message; a good archive leaves nothing but the time. Returns
 /// whether it could be read.
-fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem, was_bad: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, it: ddd.orchestrator.BackupArchiveItem, was_bad: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let started = ddd.posix.now_epoch_secs()
-    let no_room = ddd.care.room_error(ctx.backup_dir, items, it)
-    if !no_room.is_empty() {
-        state_record_audit(st_shared, ctx.backup_dir, "verify", "ddd", it.filename, false, no_room, started)
-        return false
-    }
     let stamp = ddd.state.check_stamp(ctx.backup_dir, it.filename)
     let scan = ddd.restore.check_archive(ctx.backup_dir, it.filename)
     // Deleted while it was being read, or the whole folder is gone: that says nothing about the archive.
@@ -1130,7 +1125,7 @@ fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<
             if ddd.care.next_check(ddd.care.not_tried(items, tried, ddd.posix.now_epoch_secs()), ddd.state.load_read_at(ctx.backup_dir), known, settings.verify_every_days, ddd.posix.now_epoch_secs()) is .Some(it) {
                 let was_bad = !ddd.care.damaged(ctx.backup_dir, [it.filename.clone()].to_vec(), checks).is_empty()
                 tried.insert(it.filename.clone(), ddd.posix.now_epoch_secs())
-                more = read_again(ctx, st_shared, items, it, was_bad)
+                more = read_again(ctx, st_shared, it, was_bad)
                 continue
             }
         }
@@ -2405,6 +2400,15 @@ fn handle_connection(
                 send_json(fd, 400u64, "Bad Request", "{\"ok\":false,\"error\":\"Invalid filename\"}")
                 return .None
             }
+            // Only what there is to see, for whoever does not want to wait until all of it was read
+            if query_param(req.query, "check") == "false" {
+                let scan = ddd.restore.glance(ctx.backup_dir, fname)
+                if role == ddd.auth.AuthRole.ReadOnly { scan = ddd.restore.without_secrets(scan) }
+                let last = ddd.restore.last_check(ctx.backup_dir, fname)
+                let said = match last.result { .Some(ok) => if ok { "true" } else { "false" }, .None => "null" }
+                send_json(fd, 200u64, "OK", "{\"ok\":true,\"last_check\":{\"ok\":${said},\"epoch\":${last.at}},\"scan\":${std.json.encode(scan)}}")
+                return .None
+            }
             let stamp = ddd.state.check_stamp(ctx.backup_dir, fname)
             let scan = ddd.restore.inspect_archive(ctx.backup_dir, fname)
             if !scan.locked { state_record_check(st_shared, ctx.backup_dir, fname, stamp, scan.ok) }
@@ -2590,7 +2594,7 @@ fn handle_connection(
         let fname = get_jstr(val, "archive_filename")
         let stamp = if ddd.posix.is_archive_name(fname) { ddd.state.check_stamp(ctx.backup_dir, fname) } else { "" }
         let pf = ddd.restore.preflight_stack_archive(ctx.sock_path, ctx.self_cfg, fname)
-        if pf.ok { state_record_check(st_shared, ctx.backup_dir, fname, stamp, pf.all_verified) }
+        if pf.ok && pf.checked_now { state_record_check(st_shared, ctx.backup_dir, fname, stamp, pf.all_verified) }
         if role == ddd.auth.AuthRole.ReadOnly {
             pf.compose_yml = ""
             pf.env_file = ""
@@ -2640,12 +2644,12 @@ fn handle_connection(
             return .None
         }
         let stamp = ddd.state.check_stamp(ctx.backup_dir, fname)
-        let scan = ddd.restore.look_at_backup(ctx.backup_dir, fname, false)
+        let (scan, checked_at, checked_now) = ddd.restore.preview_backup(ctx.backup_dir, fname)
         if scan.locked {
             send_json(fd, 409u64, "Conflict", "{\"ok\":false,\"error\":${jstr(scan.error)}}")
             return .None
         }
-        state_record_check(st_shared, ctx.backup_dir, fname, stamp, scan.ok)
+        if checked_now { state_record_check(st_shared, ctx.backup_dir, fname, stamp, scan.ok) }
         let pf = ddd.restore.run_live_preflight(ctx.sock_path, ctx.self_cfg, scan.golden_record_json, target_override)
         let (comp, envf) = ddd.golden_record.generate_compose_and_env(scan.golden_record_json, target_override, "")
         let guide = ddd.folders.build_guide(ctx.sock_path, ctx.self_cfg, [ddd.restore.guide_part(pf.original_name, scan)].to_vec())
@@ -2657,7 +2661,7 @@ fn handle_connection(
         let b = std.bytes.Bytes.with_capacity(4096u64)
         b.push_str("{\"ok\":true,\"verify\":")
         b.push_str(std.json.encode(scan))
-        b.push_str(",\"preflight\":")
+        b.push_str(",\"checked_epoch\":${checked_at},\"checked_now\":${checked_now},\"preflight\":")
         b.push_str(std.json.encode(pf))
         b.push_str(",\"guide\":")
         b.push_str(std.json.encode(guide))

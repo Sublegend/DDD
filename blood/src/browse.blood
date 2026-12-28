@@ -3,8 +3,9 @@ namespace ddd.browse;
 // Looking into an archive folder by folder, and getting single files or folders out of it. Reading a whole archive takes
 // time, so the list of what it holds is kept in `.ddd/browse/` for as long as the archive stays the same.
 
-/// How many lists are kept. The oldest go first.
-const KEPT_LISTS: u64 = 12u64
+/// How many lists are kept, and how large they may be together. Those nobody looked at for longest go first.
+const KEPT_LISTS: u64 = 400u64
+const KEPT_BYTES: u64 = 268435456u64
 const LIST_REST_SECS: i64 = 600i64
 
 /// How much of one folder, or of what a search finds, is shown at once.
@@ -27,13 +28,28 @@ pub struct Root {
 /// First line of a list.
 @derive(std.Json)
 struct Head {
+    v: u64 = 0u64,
     stamp: str,
     container: str = "",
     base_archive: str = "",
     base_member: str = "",
     base_sha256: str = "",
     roots: Vec<Root> = [],
+    // What else reading the archive told, so that showing it needs no second time. Never the Golden Record: that can hold
+    // passwords, which an encrypted archive keeps to itself.
+    manifest_json: str = "",
+    dir_mounts: Vec<str> = [],
+    file_mounts: Vec<str> = [],
+    db_dumps: Vec<str> = [],
+    has_image: bool = false,
+    archive_sha256: str = "",
+    entries: u64 = 0u64,
+    files_verified: u64 = 0u64,
+    checksums_expected: u64 = 0u64,
 }
+
+/// Lists with another number are made again.
+const HEAD_VERSION: u64 = 2u64
 
 @derive(std.Json)
 pub struct Item {
@@ -104,18 +120,28 @@ fn roots_of(golden_record_json: str, scan: ddd.tar_gzip.TarScanResult) -> Vec<Ro
     out
 }
 
-/// Where the archive of a service is: the file itself, or unpacked from its stack bundle into `stage`.
-fn member_file(backup_dir: str, archive: str, service: str, stage: str) -> (str, str) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let whole = "${backup_dir}/${archive}"
-    if service.is_empty() { return (whole, "") }
+/// Where the archive of a service is: the file itself, or a part of its stack bundle.
+pub fn place_of(backup_dir: str, archive: str, service: str) -> Result<ddd.tar_gzip.Place, str> needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let file = "${backup_dir}/${archive}"
+    if service.is_empty() { return .Ok(ddd.tar_gzip.whole(file)) }
     // Names go into paths, and those of a manifest are not to be trusted.
+    if !ddd.posix.is_archive_name(archive) || !ddd.posix.is_archive_name("${service}.tar.gz") { return .Err("Invalid name") }
+    let b = ddd.tar_gzip.Bundle.open(file)
+    if !b.scan.ok { return .Err(b.scan.error) }
+    match b.of(service) { .Some(p) => .Ok(p), .None => .Err("'${service}' is not in this backup") }
+}
+
+/// The same as a file of its own, for a worker: unpacked from its stack bundle into `stage`.
+fn member_file(backup_dir: str, archive: str, service: str, stage: str) -> (str, str) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let file = "${backup_dir}/${archive}"
+    if service.is_empty() { return (file, "") }
     if !ddd.posix.is_archive_name(archive) || !ddd.posix.is_archive_name("${service}.tar.gz") { return ("", "Invalid name") }
     let dir = "${stage}/${archive}"
     let out = "${dir}/${service}.tar.gz"
     if try { std.sys.Fs.exists(out)? } catch { _ => false } { return (out, "") }
     let ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
     if !ready { return ("", "The backup folder is not writable") }
-    let r = ddd.tar_gzip.unpack_stack_members(whole, dir, [service.clone()].to_vec())
+    let r = ddd.tar_gzip.unpack_stack_members(file, dir, [service.clone()].to_vec())
     if !r.ok { return ("", r.error) }
     if try { std.sys.Fs.exists(out)? } catch { _ => false } { (out, "") } else { ("", "'${service}' is not in this backup") }
 }
@@ -126,21 +152,36 @@ fn drop_stage(stage: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.remove
 
 /// Delete the lists of archives that are gone or have changed, and the oldest ones.
 fn tidy(backup_dir: str, dir: str) needs { std.sys.Clock, std.sys.Fs } {
-    let found = Vec.new<(i64, str)>()
+    let found = Vec.new<(i64, str, u64)>()
     let names = try { std.sys.Fs.list(dir)? } catch { _ => return }
     for e in names {
         if !e.name.ends_with(".list") { continue }
-        let at = try { std.sys.Fs.stat("${dir}/${e.name}")?.modified.ns } catch { _ => continue }
+        let st = try { std.sys.Fs.stat("${dir}/${e.name}")? } catch { _ => continue }
+        let at = st.modified.ns
         let archive = std.text.replace(std.text.replace(try { e.name.split_once("+")?.before } catch { _ => "" }, "%2B", "+"), "%25", "%")
         let there = try { std.sys.Fs.exists("${backup_dir}/${archive}")? } catch { _ => true }
-        found.push((if there { at } else { 0i64 }, e.name.clone()))
+        found.push((if there { at } else { 0i64 }, e.name.clone(), st.len))
     }
-    found.sort_by { (a: (i64, str), b: (i64, str)) -> std.Ordering => b.0.cmp(a.0) }
+    found.sort_by { (a: (i64, str, u64), b: (i64, str, u64)) -> std.Ordering => b.0.cmp(a.0) }
+    let bytes: u64 = 0u64
     for i in 0u64..found.len() {
+        bytes = bytes + found[i].2
         // Someone may be reading one that was asked for a moment ago.
         let fresh = found[i].0 / 1000000000i64 + LIST_REST_SECS > ddd.posix.now_epoch_secs().to_i64()
-        if (i >= KEPT_LISTS && !(fresh && i < KEPT_LISTS * 4u64)) || found[i].0 == 0i64 { let _ = try { std.sys.Fs.remove("${dir}/${found[i].1}")? } catch { _ => () } }
+        if ((i >= KEPT_LISTS || bytes > KEPT_BYTES) && !(fresh && i < KEPT_LISTS * 2u64)) || found[i].0 == 0i64 { let _ = try { std.sys.Fs.remove("${dir}/${found[i].1}")? } catch { _ => () } }
     }
+}
+
+fn head_of(scan: ddd.tar_gzip.TarScanResult, service: str, stamp: str) -> Head {
+    let head = Head {
+        v: HEAD_VERSION, stamp: stamp.clone(), container: service.clone(),
+        base_archive: scan.base_archive.clone(), base_member: scan.base_member.clone(), base_sha256: scan.base_sha256.clone(),
+        roots: roots_of(scan.golden_record_json, scan), manifest_json: scan.manifest_json.clone(),
+        dir_mounts: scan.dir_mounts.clone(), file_mounts: scan.file_mounts.clone(), db_dumps: scan.db_dumps.clone(), has_image: scan.has_image,
+        archive_sha256: scan.archive_sha256.clone(), entries: scan.entries_count, files_verified: scan.files_verified, checksums_expected: scan.checksums_expected,
+    }
+    if head.container.is_empty() { head.container = try { ddd.orchestrator.get_jstr(std.json.Value.parse(scan.golden_record_json)?.get_view("identity") ?? std.json.Value.Null, "name") } catch { _ => "" } }
+    head
 }
 
 /// Read an archive, check it, and write down what it holds. Returns an error text.
@@ -151,17 +192,20 @@ fn make_list(backup_dir: str, archive: str, service: str, stamp: str, list: str)
     defer drop_stage(stage)
     let made = try { std.sys.Fs.make_dir_all(stage)?; true } catch { _ => false }
     if !made { return "The backup folder is not writable" }
-    let (file, err) = member_file(backup_dir, archive, service, stage)
-    if !err.is_empty() { return err }
+    let at = match place_of(backup_dir, archive, service) { .Ok(p) => p, .Err(why) => return why }
     let body = "${stage}/body"
-    let (scan, listed) = ddd.tar_gzip.list_archive(file, body)
+    let (scan, listed) = ddd.tar_gzip.list_archive(at, body)
     if !scan.ok { return scan.error }
-    let head = Head { stamp: stamp.clone(), container: service.clone(), base_archive: scan.base_archive.clone(), base_member: scan.base_member.clone(), base_sha256: scan.base_sha256.clone(), roots: roots_of(scan.golden_record_json, scan) }
-    if head.container.is_empty() { head.container = try { ddd.orchestrator.get_jstr(std.json.Value.parse(scan.golden_record_json)?.get_view("identity") ?? std.json.Value.Null, "name") } catch { _ => "" } }
+    finish_list(backup_dir, head_of(scan, service, stamp), listed, body, list, true)
+}
 
+/// The list as it is kept, out of the lines in `body`. When the archive builds on a full backup whose list is missing,
+/// that one is only read for it with `may_read`.
+fn finish_list(backup_dir: str, head: Head, listed: Vec<ddd.tar_gzip.ListedFile>, body: str, list: str, may_read: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // Sizes and times of unchanged files are only in the full backup.
     if !listed.is_empty() {
         if !ddd.posix.is_archive_name(head.base_archive) { return "The archive names a full backup that cannot exist" }
+        if !may_read && !has_list(backup_dir, head.base_archive, head.base_member) { return "The full backup has no list" }
         let (base_list, _, base_err) = open_list(backup_dir, head.base_archive, head.base_member)
         if !base_err.is_empty() { return "The full backup '${head.base_archive}', which this one builds on, cannot be used: ${base_err}" }
         let want = std.SecureMap.with_key<str, str>(try { std.crypto.SipKey.random()? } catch { _ => return "No random numbers available" })
@@ -191,7 +235,7 @@ fn make_list(backup_dir: str, archive: str, service: str, stamp: str, list: str)
 
     // The head comes first, but is only known now.
     let ok = try {
-        let fd = std.sys.Fs.open("${stage}/list", std.sys.OpenHow.Truncate)?
+        let fd = std.sys.Fs.open("${body}.list", std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(head)}\n").view_of())?
         let from = std.sys.Fs.open(body, std.sys.OpenHow.Read)?
@@ -202,7 +246,7 @@ fn make_list(backup_dir: str, archive: str, service: str, stamp: str, list: str)
             if std.sys.Fs.read_some_max(from, mut buf, 262144u64)? == 0u64 { break }
             std.sys.Fs.write_all(fd, buf.view_of())?
         }
-        std.sys.Fs.rename("${stage}/list", list)?
+        std.sys.Fs.rename("${body}.list", list)?
         true
     } catch { _ => false }
     if ok { "" } else { "The list of files could not be written. Is the disk full?" }
@@ -211,17 +255,121 @@ fn make_list(backup_dir: str, archive: str, service: str, stamp: str, list: str)
 /// The first "+" ends the name of the archive.
 pub fn list_path(dir: str, archive: str, service: str) -> str { "${dir}/${std.text.replace(std.text.replace(archive, "%", "%25"), "+", "%2B")}+${service}.list" }
 
+fn lists_dir(backup_dir: str) -> str needs { std.sys.Fs } { "${ddd.state.ensure_meta_dir(backup_dir)}/browse" }
+
+/// Both become part of a path, and the name of a service comes from the manifest of an archive.
+fn may_have_list(archive: str, service: str) -> bool { ddd.posix.is_archive_name(archive) && (service.is_empty() || ddd.posix.is_archive_name("${service}.tar.gz")) }
+
+/// Is there a list of the archive as it is now?
+pub fn has_list(backup_dir: str, archive: str, service: str) -> bool needs { std.sys.Fs } {
+    if !may_have_list(archive, service) { return false }
+    let stamp = ddd.state.check_stamp(backup_dir, archive)
+    if stamp.is_empty() { return false }
+    match read_head(list_path(lists_dir(backup_dir), archive, service)) { .Some(h) => h.v == HEAD_VERSION && h.stamp == stamp, .None => false }
+}
+
+/// Check an archive, and keep the list of its files when there is none yet: it costs no more reading. `at`: where the
+/// archive is. An encrypted one only gets a list, which is not encrypted, once somebody looks into it.
+pub fn check(backup_dir: str, archive: str, service: str, at: ddd.tar_gzip.Place, collect_entries: bool, mut side: ddd.tar_gzip.Side) -> (ddd.tar_gzip.TarScanResult, Vec<ddd.tar_gzip.ListedFile>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let stamp = ddd.state.check_stamp(backup_dir, archive)
+    let stage = new_stage(backup_dir)
+    defer drop_stage(stage)
+    let wanted = may_have_list(archive, service) && !ddd.posix.is_sealed_name(archive) && !has_list(backup_dir, archive, service) && try { std.sys.Fs.make_dir_all(stage)?; true } catch { _ => false }
+    let body = if wanted { "${stage}/body" } else { "" }
+    let (scan, listed) = ddd.tar_gzip.check_archive_at(at, body, collect_entries, mut side)
+    if wanted && scan.ok && !side.list_lost && stamp == ddd.state.check_stamp(backup_dir, archive) {
+        let dir = lists_dir(backup_dir)
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        // Without a list it is made when somebody looks.
+        let _ = finish_list(backup_dir, head_of(scan, service, stamp), listed, body, list_path(dir, archive, service), false)
+    }
+    (scan, listed)
+}
+
+/// Keep the list of a new archive, whose lines were written while it was checked. Its name is not known before all of a
+/// stack is done, so the list waits in `dir` for [adopt_lists].
+pub fn keep_for_later(backup_dir: str, dir: str, name: str, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>, body: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let _ = finish_list(backup_dir, head_of(scan, name, ""), listed, body, "${dir}/${name}.list", false)
+    let _ = try { std.sys.Fs.remove(body)? } catch { _ => () }
+}
+
+/// Take over what [keep_for_later] left for an archive that is now in its place. `services`: the containers in a stack
+/// bundle, or none.
+pub fn adopt_lists(backup_dir: str, from_dir: str, archive: str, services: Vec<str>) needs { std.sys.Clock, std.sys.Fs } {
+    let stamp = ddd.state.check_stamp(backup_dir, archive)
+    if stamp.is_empty() { return }
+    let dir = lists_dir(backup_dir)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    for e in try { std.sys.Fs.list(from_dir)? } catch { _ => return } {
+        if !e.name.ends_with(".list") { continue }
+        let v: view str = e.name[0u64..(e.name.len() - 5u64)]
+        let name = v.to_owned()
+        if !services.is_empty() && !services.contains(name) { continue }
+        let from = "${from_dir}/${e.name}"
+        let .Some(head) = read_head(from) else { continue }
+        head.stamp = stamp.clone()
+        let _ = try {
+            let text = std.sys.Fs.open(from, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move text)
+            let fd = std.sys.Fs.open("${from}.new", std.sys.OpenHow.Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(head)}\n").view_of())?
+            let buf = std.bytes.Bytes.with_capacity(262144u64)
+            let in_head = true
+            while true {
+                buf.clear()
+                let n = std.sys.Fs.read_some_max(text, mut buf, 262144u64)?
+                if n == 0u64 { break }
+                let at: u64 = 0u64
+                if in_head {
+                    // The first line is the old head.
+                    while at < n && buf.view_of()[at] != 10u8 { at = at + 1u64 }
+                    if at < n { in_head = false; at = at + 1u64 }
+                }
+                std.sys.Fs.write_all(fd, buf.view_of()[at..n])?
+            }
+            std.sys.Fs.rename("${from}.new", list_path(dir, archive, if services.is_empty() { "" } else { name }))?
+        } catch { std.sys.IoError { .. } => () }
+    }
+    tidy(backup_dir, dir)
+}
+
+/// What is known about an archive that was checked before, without reading it again: only its Golden Record is read. The
+/// list of its files is made when there is none.
+pub fn known(backup_dir: str, archive: str, service: str, at: ddd.tar_gzip.Place) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let r = ddd.tar_gzip.read_record(at)
+    r.ok = false
+    if r.golden_record_json.is_empty() || r.locked { return r }
+    let (_, head, err) = open_list(backup_dir, archive, service)
+    if !err.is_empty() { return ddd.tar_gzip.scan_failure(err) }
+    let more = ddd.tar_gzip.with_manifest(r, head.manifest_json)
+    more.ok = true
+    more.error = ""
+    more.missing_checksums = []
+    more.checksum_mismatches = []
+    more.warnings = []
+    more.archive_sha256 = head.archive_sha256.clone()
+    more.entries_count = head.entries
+    more.files_verified = head.files_verified
+    more.checksums_expected = head.checksums_expected
+    more.dir_mounts = head.dir_mounts.clone()
+    more.file_mounts = head.file_mounts.clone()
+    more.db_dumps = head.db_dumps.clone()
+    more.has_image = head.has_image
+    more
+}
+
 /// The list of an archive, made now unless there is one. Returns its path, its head and an error text.
 fn open_list(backup_dir: str, archive: str, service: str) -> (str, Head, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let none = Head { stamp: "" }
-    if !ddd.posix.is_archive_name(archive) || (!service.is_empty() && !ddd.posix.is_archive_name("${service}.tar.gz")) { return ("", none, "Invalid filename") }
+    if !may_have_list(archive, service) { return ("", none, "Invalid filename") }
     let stamp = ddd.state.check_stamp(backup_dir, archive)
     if stamp.is_empty() { return ("", none, "Archive not found") }
-    let dir = "${ddd.state.ensure_meta_dir(backup_dir)}/browse"
+    let dir = lists_dir(backup_dir)
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
     let list = list_path(dir, archive, service)
     if read_head(list) is .Some(h) {
-        if h.stamp == stamp {
+        if h.v == HEAD_VERSION && h.stamp == stamp {
             ddd.posix.set_mtime(list, ddd.posix.now_epoch_secs())
             return (list, h, "")
         }
@@ -400,14 +548,12 @@ fn unpack_picked(backup_dir: str, archive: str, service: str, head: Head, stage:
     let made = try { std.sys.Fs.make_dir_all(stage)?; true } catch { _ => false }
     if !made { return "The backup folder is not writable" }
     if !here.is_empty() {
-        let (file, err) = member_file(backup_dir, archive, service, stage)
-        if !err.is_empty() { return err }
+        let file = match place_of(backup_dir, archive, service) { .Ok(p) => p, .Err(why) => return why }
         let e = ddd.tar_gzip.take_files(file, here, targets.clone())
         if !e.is_empty() { return e }
     }
     if !there.is_empty() {
-        let (file, err) = member_file(backup_dir, head.base_archive, head.base_member, stage)
-        if !err.is_empty() { return err }
+        let file = match place_of(backup_dir, head.base_archive, head.base_member) { .Ok(p) => p, .Err(why) => return why }
         let e = ddd.tar_gzip.take_files(file, there, targets.clone())
         if !e.is_empty() { return e }
     }
@@ -780,7 +926,7 @@ fn files_steps(job: FilesJob, roots: Vec<OpenRoot>, mut r: FilesResult) needs { 
     }
     if !read || !links_ok { r.error = "The files could not be unpacked"; return }
     if !base.is_empty() {
-        let e = ddd.tar_gzip.take_files(job.base_path, base, targets.clone())
+        let e = ddd.tar_gzip.take_files(ddd.tar_gzip.whole(job.base_path), base, targets.clone())
         if !e.is_empty() { r.error = "The full backup could not be used: ${e}"; return }
     }
     // This reads and checks all of the archive.

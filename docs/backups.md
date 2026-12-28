@@ -50,7 +50,7 @@ Each backup runs inside an ephemeral sister container (`/ddd worker backup`) spa
 - Streams volumes, bind mounts, database dumps, Golden Record, and Compose/`.env` files in a single pass into constant-RAM RFC 1952 `.tar.gz` (or `.tar.gz.age` when encrypted).
 - Computes inline per-file SHA-256 checksums (`checksums.sha256`) and writes atomically (`.tmp` → final name).
 - Compresses on up to four threads (configurable with `DDD_THREADS`).
-- **Read-back verification:** Every new archive is read back and every checksum compared before the backup counts as good.
+- **Read-back verification:** Every new archive is read back and every checksum compared before the backup counts as good. The list of its files is saved on the way (not for encrypted backups), so browsing a new backup starts at once.
 - **Stack bundles:** Services in a Compose stack back up concurrently (1 in Gentle, 2 in Auto, 3 in Fast, or `DDD_STACK_WORKERS`) and are bundled into `stack_<name>_<time>.tar` (or `.age.tar`). Shared volumes/bind mounts are included inside each referencing container's archive so any subset of services can be restored independently; on full-stack restore, each shared volume is unpacked only once.
 
 ---

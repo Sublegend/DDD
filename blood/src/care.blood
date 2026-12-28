@@ -42,13 +42,13 @@ pub fn not_tried(items: Vec<ddd.orchestrator.BackupArchiveItem>, tried: Map<str,
     out
 }
 
-/// A stack archive is unpacked next to itself to look inside. Without room for that nothing can be said about it.
-pub fn room_error(backup_dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem) -> str needs { ddd.posix.PosixPerm } {
+/// A stack archive is unpacked next to itself to restore it. Without room for that nothing can be said about it.
+fn room_error(backup_dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem) -> str needs { ddd.posix.PosixPerm } {
     if it.kind != "stack" { return "" }
     let need = it.size_bytes
     for b in items { if b.filename == it.base { need = need + b.size_bytes } }
     match ddd.posix.free_bytes(backup_dir) {
-        .Some(free) => if free < need + 67108864u64 { "There is not enough free space in the backup folder to check '${it.filename}'" } else { "" },
+        .Some(free) => if free < need + 67108864u64 { "There is not enough free space in the backup folder to test '${it.filename}'" } else { "" },
         .None => "",
     }
 }
@@ -198,7 +198,7 @@ pub fn how_it_went(parts: Vec<(str, str)>) -> str {
 /// send the same mails or fetch the same jobs as the first. Only one drill may run at a time.
 pub fn run_drill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, it: ddd.orchestrator.BackupArchiveItem, internet: bool, on_step: (u64, str) -> ()) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     let no_room = room_error(self_cfg.backup_dir, ddd.orchestrator.list_backup_archives(self_cfg.backup_dir), it)
-    if !no_room.is_empty() { return (false, std.text.replace(no_room, "to check", "to test")) }
+    if !no_room.is_empty() { return (false, no_room) }
     let stuck = clear_drill(sock_path, self_cfg.self_container_id)
     if !stuck.is_empty() { return (false, "What an earlier restore test made cannot be removed: ${std.text.join(stuck, ", ")}") }
     let before = image_ids(sock_path)

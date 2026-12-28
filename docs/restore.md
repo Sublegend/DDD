@@ -9,9 +9,9 @@ Most Docker backup tools hand you a tarball and leave reconstruction to you. DDD
 Every restore follows the same safe sequence (available in both the Web UI and `/ddd restore`):
 
 1. **Select Archive** from `/backups` (or fetch one from offsite storage first).
-2. **Verify SHA-256 & Inspect** — Checks archive integrity, Golden Record, file ownership/modes, and checksums before touching live Docker state.
+2. **Inspect** — Shows the Golden Record, files, and when every checksum was last compared. An archive that was never checked, has changed, or failed its last check is verified now.
 3. **Pre-Flight Conflict Checks** — Compares the archive against the live Docker host: name collisions, running-container protection, host port collisions, missing networks, OS/architecture mismatch, non-root `UID:GID` notices, missing private images, and whether this is the same Docker host or a new one.
-4. **Execute Restore** in Mode A or Mode B.
+4. **Execute Restore** in Mode A or Mode B. Every checksum of what is restored is compared first, before any live data changes.
 
 ---
 

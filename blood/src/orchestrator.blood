@@ -908,15 +908,22 @@ fn backup_failed(name: str, scope: str, warnings: Vec<str>, t0: u64, msg: str) -
     }
 }
 
-/// Read a finished archive back and compare it with what the worker says it wrote. Returns an error text.
+/// Read a finished archive back and compare it with what the worker says it wrote. Returns an error text. The list of its
+/// files, for whoever looks into it later, is written to `list_dir` on the way.
 fn verify_new_archive(
     path: str,
     wo: ddd.worker.BackupWorkerOutput,
     expected_roots: Vec<str>,
     dump_file: str,
     with_image: bool,
-) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let scan = ddd.tar_gzip.scan_or_extract_archive(path, [], false, false)
+    backup_dir: str,
+    list_dir: str,
+    name: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let listing = !ddd.posix.is_sealed_name(path) && try { std.sys.Fs.make_dir_all(list_dir)?; true } catch { _ => false }
+    let body = if listing { "${list_dir}/${name}.body" } else { "" }
+    let side = ddd.tar_gzip.Side.new()
+    let (scan, listed) = ddd.tar_gzip.check_archive_at(ddd.tar_gzip.whole(path), body, false, mut side)
     if !scan.ok { return scan.error }
     if scan.archive_sha256 != wo.archive_sha256 { return "the file on disk differs from what was written" }
     if scan.files_verified + wo.base_files != wo.checksums_count || scan.base_files != wo.base_files { return "${wo.checksums_count - wo.base_files} files were written, ${scan.files_verified} read back" }
@@ -925,6 +932,7 @@ fn verify_new_archive(
     }
     if !dump_file.is_empty() && !scan.db_dumps.contains("db_dumps/${dump_file}") { return "the database dump is not in the archive" }
     if with_image && !scan.has_image { return "the image is not in the archive" }
+    if listing && !side.list_lost { ddd.browse.keep_for_later(backup_dir, list_dir, name, scan, listed, body) }
     ""
 }
 
@@ -995,9 +1003,10 @@ pub fn backup_container_with_options(
     defer ddd.restore.end_turn(work)
     // A member of a stack leaves its index with the others.
     let index_dir = if asked.claim_dir.is_empty() { "${self_cfg.backup_dir}/.staging_index_${std.perf.now_ns()}" } else { "${asked.claim_dir}/index" }
+    let list_dir = if asked.claim_dir.is_empty() { "${self_cfg.backup_dir}/.staging_lists_${std.perf.now_ns()}" } else { "${asked.claim_dir}/lists" }
     let owed = ddd.hooks.Owed {}
     let after_error = ""
-    let r = make_backup(sock_path, self_cfg, output_dir, container_ref, asked, index_dir, mut owed, mut after_error)
+    let r = make_backup(sock_path, self_cfg, output_dir, container_ref, asked, index_dir, list_dir, mut owed, mut after_error)
     // Whatever made the backup end early, the container gets its second command.
     if !owed.container_id.is_empty() { after_error = ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed) }
     if !after_error.is_empty() {
@@ -1007,6 +1016,8 @@ pub fn backup_container_with_options(
     if !asked.claim_dir.is_empty() { return r }
     if !r.archive_name.is_empty() && r.base.is_empty() && is_there("${index_dir}/${r.container_name}.json") { ddd.changes.adopt_index(self_cfg.backup_dir, index_dir, r.archive_name) }
     let _ = try { std.sys.Fs.remove_tree(index_dir)? } catch { std.sys.IoError { .. } => () }
+    if !r.archive_name.is_empty() { ddd.browse.adopt_lists(self_cfg.backup_dir, list_dir, r.archive_name, []) }
+    let _ = try { std.sys.Fs.remove_tree(list_dir)? } catch { std.sys.IoError { .. } => () }
     if !r.base.is_empty() && !is_there("${self_cfg.backup_dir}/${r.base}") {
         let _ = try { std.sys.Fs.remove(r.archive_path)? } catch { std.sys.IoError { .. } => () }
         return backup_failed(r.container_name, r.backup_scope, r.warnings, std.perf.now_ns() - r.total_wall_ms * 1000000u64, BASE_GONE)
@@ -1023,6 +1034,7 @@ fn make_backup(
     container_ref: str,
     asked: BackupOptions,
     index_dir: str,
+    list_dir: str,
     mut owed: ddd.hooks.Owed,
     mut after_error: str,
 ) -> ContainerBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
@@ -1412,7 +1424,7 @@ fn make_backup(
         return backup_failed(ext.name, eff_scope, warnings, t_total_0, if wo.error.is_empty() { "The backup worker failed (exit ${exit_code}): ${w_err}" } else { wo.error.clone() })
     }
 
-    let verify_err = verify_new_archive(archive_path, wo, expected_roots, dump.file, !image.dir.is_empty())
+    let verify_err = verify_new_archive(archive_path, wo, expected_roots, dump.file, !image.dir.is_empty(), self_cfg.backup_dir, list_dir, ext.name)
     if !verify_err.is_empty() {
         let _ = try { std.sys.Fs.remove(archive_path)? } catch { _ => () }
         return backup_failed(ext.name, eff_scope, warnings, t_total_0, "The new archive failed verification and was deleted: ${verify_err}")
@@ -1693,6 +1705,11 @@ pub fn backup_stack_with_service_options(
     }
 
     if stack_size > 0u64 && !small && is_there("${per_dir}/index") { ddd.changes.adopt_index(output_dir, "${per_dir}/index", stack_archive_name) }
+    if stack_size > 0u64 {
+        let made = Vec.new<str>()
+        for r in results { made.push(r.container_name.clone()) }
+        ddd.browse.adopt_lists(output_dir, "${per_dir}/lists", stack_archive_name, made)
+    }
     let _ = try { std.sys.Fs.remove_tree(per_dir)? } catch { _ => () }
     if stack_size > 0u64 && small && !is_there("${output_dir}/${base.archive}") {
         let _ = try { std.sys.Fs.remove(stack_archive_path)? } catch { std.sys.IoError { .. } => () }

@@ -937,6 +937,11 @@ struct TarStreamMachine {
     // Links are created last, so no archived file can ever be written through one.
     links: Vec<PendingLink>,
     list_fd: i32, // every entry is written there as a line, -1 for no list
+    list_soft: bool, // an archive is not bad because its list cannot be written
+    list_lost: bool,
+    find_members: bool, // the archives in a stack bundle are not read, only where they are
+    members: Vec<Member>,
+    pos: u64,         // how much of the tar has gone by
     list_buf: std.bytes.Bytes,
     stop_at: str,     // nothing after this file is read
     stop_early: bool, // nothing after the last wanted file is read
@@ -1008,6 +1013,11 @@ fn TarStreamMachine.new(move targets: Vec<ExtractTarget>, collect_entries: bool,
         dir_mtimes: Vec.new<u64>(),
         links: Vec.new<PendingLink>(),
         list_fd: -1i32,
+        list_soft: false,
+        list_lost: false,
+        find_members: false,
+        members: Vec.new<Member>(),
+        pos: 0u64,
         list_buf: std.bytes.Bytes.new(),
         stop_at: "",
         stop_early: false,
@@ -1032,7 +1042,13 @@ fn flush_list(mut m: TarStreamMachine) needs { std.sys.Fs } {
     let wrote = try { std.sys.Fs.write_all(fd, m.list_buf.view_of())?; true } catch { _ => false }
     let _ = std.os.into_raw(move fd)
     m.list_buf.clear()
-    if !wrote { set_error(mut m, "The list of files could not be written. Is the disk full?") }
+    if wrote { return }
+    if m.list_soft {
+        m.list_fd = -1i32
+        m.list_lost = true
+    } else {
+        set_error(mut m, "The list of files could not be written. Is the disk full?")
+    }
 }
 
 fn list_entry(mut m: TarStreamMachine, kind: str, detail: str) needs { std.sys.Fs } {
@@ -1457,6 +1473,11 @@ fn process_header(mut m: TarStreamMachine) needs { std.sys.Fs, ddd.posix.PosixPe
             m.in_checksums = true
             m.line_buf.clear()
         }
+        // Here, so that only what passed every check above counts.
+        if m.find_members && cleaned.starts_with("containers/") && m.error.is_empty() {
+            let v: view str = cleaned[11u64..cleaned.len()]
+            m.members.push(Member { name: v.to_owned(), from: m.pos, len: size })
+        }
         let is_meta = cleaned == "golden_record.json"
             || cleaned == "backup_manifest.json"
             || cleaned == "stack_manifest.json"
@@ -1500,6 +1521,7 @@ fn feed_tar_bytes(mut m: TarStreamMachine, data: [u8]) needs { std.sys.Fs, ddd.p
             let take = if rem < need { rem } else { need }
             m.hdr_buf.push_bytes(data[off..(off + take)])
             off = off + take
+            m.pos = m.pos + take
             if m.hdr_buf.len() == 512u64 {
                 process_header(mut m)
                 m.hdr_buf.clear()
@@ -1528,6 +1550,7 @@ fn feed_tar_bytes(mut m: TarStreamMachine, data: [u8]) needs { std.sys.Fs, ddd.p
                 }
             }
             off = off + take
+            m.pos = m.pos + take
             m.cur_rem = m.cur_rem - take
             if m.cur_rem == 0u64 {
                 finish_current_entry(mut m)
@@ -1541,12 +1564,24 @@ fn feed_tar_bytes(mut m: TarStreamMachine, data: [u8]) needs { std.sys.Fs, ddd.p
             let rem = n - off
             let take = if rem < m.cur_pad { rem } else { m.cur_pad }
             off = off + take
+            m.pos = m.pos + take
             m.cur_pad = m.cur_pad - take
             if m.cur_pad == 0u64 {
                 m.state = 0u8
             }
         }
     }
+}
+
+/// How much of the current entry nobody needs to see, out of the `left` bytes of the file. The rest of the tar goes on as
+/// if it had been read. A size can be made up, so it is never added to anything.
+fn pass_over(mut m: TarStreamMachine, left: u64) -> u64 {
+    if !m.find_members || m.state != 1u8 || m.capture_mem || !m.cur_path.starts_with("containers/") { return 0u64 }
+    // The last byte is still read, so the entry ends in the usual way and a file that is cut off is noticed.
+    let n = if m.cur_rem - 1u64 < left { m.cur_rem - 1u64 } else { left }
+    m.cur_rem = m.cur_rem - n
+    m.pos = m.pos + n
+    n
 }
 
 fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -1716,6 +1751,21 @@ fn base_of_manifest(manifest_json: str) -> BaseRef {
     b
 }
 
+/// Add what the backup_manifest.json of an archive says.
+pub fn with_manifest(scan: TarScanResult, manifest_json: str) -> TarScanResult {
+    let b = base_of_manifest(manifest_json)
+    let r = scan.clone()
+    r.manifest_json = manifest_json.clone()
+    r.base_archive = b.archive.clone()
+    r.base_member = b.member.clone()
+    r.base_sha256 = b.sha256.clone()
+    r.base_image = b.image.clone()
+    r.base_files = b.files
+    r.base_bytes = b.bytes
+    r.database_by_dump = b.database_by_dump
+    r
+}
+
 /// Stream-scan, verify, and optionally extract a `.tar.gz` or `.tar` archive in constant RAM.
 pub fn scan_or_extract_archive(
     archive_path: str,
@@ -1723,40 +1773,40 @@ pub fn scan_or_extract_archive(
     collect_entries: bool,
     apply_perms: bool,
 ) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    read_archive(archive_path, move targets, [], ReadHow { collect_entries: collect_entries, apply_perms: apply_perms }).0
+    read_archive(whole(archive_path), move targets, [], ReadHow { collect_entries: collect_entries, apply_perms: apply_perms }).0
 }
 
 /// The same without unpacking anything, plus the files the archive takes from the full backup it builds on.
 pub fn scan_with_base_files(archive_path: str, collect_entries: bool) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    read_archive(archive_path, [], [], ReadHow { collect_entries: collect_entries })
+    read_archive(whole(archive_path), [], [], ReadHow { collect_entries: collect_entries })
 }
 
 /// The same, and every entry goes into the file `list_path` as a line for [parse_entry].
-pub fn list_archive(archive_path: str, list_path: str) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn list_archive(at: Place, list_path: str) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let raw = try { std.os.into_raw(std.sys.Fs.open(list_path, std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return (scan_failure("The backup folder is not writable"), []) }
-    let r = read_archive(archive_path, [], [], ReadHow { list_fd: raw })
+    let r = read_archive(at, [], [], ReadHow { list_fd: raw })
     std.sys.Fs.close_quiet(std.os.from_raw(raw))
     r
 }
 
 /// Unpack single files, each of which has to have the given SHA-256. Reading ends with the last one, so what follows it
 /// is not checked. Returns an error text.
-pub fn take_files(archive_path: str, wanted: Vec<ListedFile>, move targets: Vec<ExtractTarget>) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn take_files(at: Place, wanted: Vec<ListedFile>, move targets: Vec<ExtractTarget>) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if wanted.is_empty() { return "" }
-    let (r, _) = read_archive(archive_path, move targets, wanted, ReadHow { only_wanted: true, stop_early: true })
+    let (r, _) = read_archive(at, move targets, wanted, ReadHow { only_wanted: true, stop_early: true })
     // Without the end of the archive, only its own errors count.
     if r.extracted_files == wanted.len() && r.taken { "" } else { r.error }
 }
 
 /// What a stack bundle says about itself, which is its first file. Empty when it is none.
 pub fn read_stack_manifest(archive_path: str) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    read_archive(archive_path, [], [], ReadHow { stop_at: "stack_manifest.json" }).0.stack_manifest_json
+    read_archive(whole(archive_path), [], [], ReadHow { stop_at: "stack_manifest.json" }).0.stack_manifest_json
 }
 
 /// Read the full backup that a later one builds on: it has to be exactly that file, and hold every wanted file. Only
 /// those are unpacked.
-pub fn read_base(archive_path: str, sha256: str, wanted: Vec<ListedFile>, move targets: Vec<ExtractTarget>, apply_perms: bool) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let (r, _) = read_archive(archive_path, move targets, wanted, ReadHow { apply_perms: apply_perms, only_wanted: true })
+pub fn read_base(at: Place, sha256: str, wanted: Vec<ListedFile>, move targets: Vec<ExtractTarget>, apply_perms: bool) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let (r, _) = read_archive(at, move targets, wanted, ReadHow { apply_perms: apply_perms, only_wanted: true })
     if r.ok && r.archive_sha256 != sha256 {
         r.ok = false
         r.error = "it is not the file this backup was built on"
@@ -1776,7 +1826,7 @@ pub fn no_room(free: Option<u64>, need: u64) -> str {
 pub fn unpack_stack_bundle(archive_path: str, dest_dir: str, collect_entries: bool) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let full = no_room(ddd.posix.free_bytes(dest_dir), try { std.sys.Fs.stat(archive_path)?.len } catch { _ => 0u64 })
     if !full.is_empty() { return scan_failure(full) }
-    let r = read_archive(archive_path, [ExtractTarget { arc_prefix: "containers", dest_dir: dest_dir.clone() }], [], ReadHow { collect_entries: collect_entries, no_links: true }).0
+    let r = read_archive(whole(archive_path), [ExtractTarget { arc_prefix: "containers", dest_dir: dest_dir.clone() }], [], ReadHow { collect_entries: collect_entries, no_links: true }).0
     if !r.ok || !archive_path.ends_with(".age.tar") { return r }
     for e in try { std.sys.Fs.list(dest_dir)? } catch { std.sys.IoError { .. } => [] } {
         if e.name.ends_with(".age") { continue }
@@ -1794,7 +1844,7 @@ pub fn unpack_stack_members(archive_path: str, dest_dir: str, names: Vec<str>) -
         if sealed_only && end == ".tar.gz" { continue }
         targets.push(ExtractTarget { arc_prefix: "containers/${n}${end}", dest_dir: "${dest_dir}/${n}${end}" })
     } }
-    let r = read_archive(archive_path, move targets, [], ReadHow { no_links: true, check_room: true }).0
+    let r = read_archive(whole(archive_path), move targets, [], ReadHow { no_links: true, check_room: true }).0
     // What reads them next looks at the content, so an encrypted one needs no other name after this.
     for n in names {
         let file = "${dest_dir}/${n}.tar.gz.age"
@@ -1808,10 +1858,90 @@ pub fn unpack_stack_members(archive_path: str, dest_dir: str, names: Vec<str>) -
 
 /// Unpack only the saved image of an archive. It is opened again right after, so it may not be a link.
 pub fn unpack_image(archive_path: str, dest_dir: str) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    read_archive(archive_path, [ExtractTarget { arc_prefix: "image", dest_dir: dest_dir.clone() }], [], ReadHow { no_links: true, check_room: true }).0
+    read_archive(whole(archive_path), [ExtractTarget { arc_prefix: "image", dest_dir: dest_dir.clone() }], [], ReadHow { no_links: true, check_room: true }).0
+}
+
+/// Where an archive is: a file, or a part of one when it is inside a stack bundle.
+pub struct Place {
+    path: str,
+    from: u64 = 0u64,
+    len: Option<u64> = .None, // up to the end
+    name: str = "",           // of the archive inside the bundle
+}
+
+pub fn whole(path: str) -> Place { Place { path: path.clone() } }
+
+/// An archive in a stack bundle.
+pub struct Member {
+    name: str, // "web.tar.gz" or "web.tar.gz.age"
+    from: u64,
+    len: u64,
+}
+
+/// What a stack bundle holds, found by reading the headers only: the archives in it are passed over. `scan.ok` says
+/// whether the bundle itself is in order, and nothing about these archives.
+pub struct Bundle {
+    path: str,
+    scan: TarScanResult,
+    members: Vec<Member>,
+}
+
+pub fn Bundle.open(path: str) -> Bundle needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let side = Side.new()
+    let scan = read_archive_with(whole(path), [], [], ReadHow { collect_entries: true, no_links: true, find_members: true }, mut side).0
+    // The hashes are not those of the files, which were not read.
+    for e in mut scan.entries { if e.path.starts_with("containers/") { e.sha256 = "" } }
+    scan.archive_sha256 = ""
+    if scan.ok && path.ends_with(".age.tar") {
+        for m in side.members {
+            if m.name.ends_with(".age") { continue }
+            scan.ok = false
+            scan.error = "'${ddd.posix.clip(m.name, 80u64)}' in this encrypted backup is not encrypted. It may have been replaced, so it is not used"
+        }
+    }
+    Bundle { path: path.clone(), scan: scan, members: std.mem.take(mut side.members) }
+}
+
+/// The archive with this file name.
+pub fn Bundle.file(b: Bundle, name: str) -> Option<Place> {
+    for m in b.members { if m.name == name { return .Some(Place { path: b.path.clone(), from: m.from, len: .Some(m.len), name: name.clone() }) } }
+    .None
+}
+
+/// The archive of a container, encrypted or not.
+pub fn Bundle.of(b: Bundle, container: str) -> Option<Place> {
+    if b.file("${container}.tar.gz.age") is .Some(p) { return .Some(p) }
+    b.file("${container}.tar.gz")
+}
+
+/// What comes with reading an archive besides the result.
+pub struct Side {
+    in_bundle: bool,          // `outer` also gets every byte that is read, for the hash of the bundle around it
+    outer: std.crypto.Sha256,
+    read: u64,                // how many these were
+    list_lost: bool,          // the list could not be written
+    members: Vec<Member>,
+}
+
+pub fn Side.new() -> Side { Side { in_bundle: false, outer: std.crypto.Sha256.new(), read: 0u64, list_lost: false, members: [] } }
+
+/// Check an archive and write the list of its files as [list_archive] does, all in one go. An empty `list_path` or a list
+/// that cannot be written changes nothing about the result.
+pub fn check_archive_at(at: Place, list_path: str, collect_entries: bool, mut side: Side) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let raw = if list_path.is_empty() { -1i32 } else { try { std.os.into_raw(std.sys.Fs.open(list_path, std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => -1i32 } }
+    let r = read_archive_with(at, [], [], ReadHow { collect_entries: collect_entries, list_fd: raw, list_soft: true }, mut side)
+    if raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) } else { side.list_lost = true }
+    r
+}
+
+/// The Golden Record of an archive, which is its first file. The rest is neither read nor checked.
+pub fn read_record(at: Place) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    read_archive(at, [], [], ReadHow { stop_at: "golden_record.json" }).0
 }
 
 struct ReadHow {
+    list_soft: bool = false,
+    find_members: bool = false,
     collect_entries: bool = false,
     apply_perms: bool = false,
     no_links: bool = false,
@@ -1822,12 +1952,31 @@ struct ReadHow {
     list_fd: i32 = -1i32,
 }
 
-fn read_archive(
-    archive_path: str,
+fn read_archive(at: Place, move targets: Vec<ExtractTarget>, wanted: Vec<ListedFile>, how: ReadHow) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let side = Side.new()
+    read_archive_with(at, move targets, wanted, how, mut side)
+}
+
+/// The next piece of an archive, which the hash of the bundle around it gets as well.
+fn next_piece(mut source: ddd.crypt.Reader, fd: std.os.Fd, mut io_buf: std.bytes.Bytes, mut side: Side) -> u64 needs { std.sys.Fs } {
+    let before = source.at
+    let n = source.next(fd, mut io_buf)
+    if side.in_bundle && source.error.is_empty() && source.at > before {
+        // As it is on the disk
+        if source.sealed { side.outer.update(source.raw.view_of()) } else { side.outer.update(io_buf.view_of()) }
+        side.read = side.read + (source.at - before)
+    }
+    n
+}
+
+fn read_archive_with(
+    at: Place,
     move targets: Vec<ExtractTarget>,
     wanted: Vec<ListedFile>,
     how: ReadHow,
+    mut side: Side,
 ) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let archive_path = at.path.clone()
     let fd_opt: Option<std.os.Fd> = try {
         .Some(std.sys.Fs.open(archive_path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
     } catch {
@@ -1845,8 +1994,16 @@ fn read_archive(
         if st.kind is std.sys.FileKind.File { .Some(st.len) } else { .None }
     } catch { _ => .None }
     let .Some(file_size) = size else { return (scan_failure("Not a file: ${archive_path}"), []) }
-    let source = ddd.crypt.Reader.open(fd, file_size)
-    let replaced = ddd.crypt.not_as_named(archive_path, source.sealed)
+    // A bundle that became shorter since its headers were read
+    if at.from > file_size || (at.len ?? 0u64) > file_size - at.from { return (scan_failure("Archive is truncated"), []) }
+    let source = ddd.crypt.Reader.open(fd, at.len ?? (file_size - at.from), at.from)
+    side.read = 0u64
+    if side.in_bundle && source.at > at.from {
+        // The header of an encrypted archive is read before the first piece.
+        side.read = source.at - at.from
+        side.outer.update(source.raw.view_of()[0u64..side.read])
+    }
+    let replaced = ddd.crypt.not_as_named(if at.name.is_empty() { archive_path.clone() } else { at.name.clone() }, source.sealed)
     if !replaced.is_empty() { return (scan_failure(replaced), []) }
 
     // Entry names come from the archive, so the map that holds them is keyed randomly.
@@ -1862,11 +2019,13 @@ fn read_archive(
     machine.stop_early = how.stop_early
     machine.stop_at = how.stop_at.clone()
     machine.list_fd = how.list_fd
+    machine.list_soft = how.list_soft
+    machine.find_members = how.find_members
     for w in wanted { machine.wanted.insert(w.path.clone(), w.sha256.clone()) }
     let io_buf = std.bytes.Bytes.with_capacity(65536u64)
 
     // Read first chunk to sniff gzip magic (0x1f 0x8b)
-    let first_n = source.next(fd, mut io_buf)
+    let first_n = next_piece(mut source, fd, mut io_buf, mut side)
     if !source.error.is_empty() {
         let bad = scan_failure(source.error)
         bad.locked = source.locked
@@ -1881,7 +2040,8 @@ fn read_archive(
     if !is_gzip {
         feed_tar_bytes(mut machine, first_slice)
         while true {
-            let n = source.next(fd, mut io_buf)
+            source.at = source.at + pass_over(mut machine, source.size - source.at)
+            let n = next_piece(mut source, fd, mut io_buf, mut side)
             if n == 0u64 {
                 if machine.error.is_empty() { machine.error = source.error.clone() }
                 break
@@ -1891,6 +2051,9 @@ fn read_archive(
             if !machine.error.is_empty() || machine.stopped { break }
         }
         let sha_hex = ddd.posix.hex_encode_32(source.sha.finish())
+        flush_list(mut machine)
+        side.list_lost = machine.list_lost
+        side.members = std.mem.take(mut machine.members)
         return finalize_tar_machine(move machine, false, sha_hex)
     }
 
@@ -1933,7 +2096,7 @@ fn read_archive(
         if !dec_err.is_empty() || !machine.error.is_empty() || machine.stopped || eof {
             break
         }
-        let n = source.next(fd, mut io_buf)
+        let n = next_piece(mut source, fd, mut io_buf, mut side)
         if n == 0u64 {
             // Says more than the gzip stream, which then ends too early.
             dec_err = source.error.clone()
@@ -1969,5 +2132,7 @@ fn read_archive(
         machine.error = dec_err
     }
     let sha_hex = ddd.posix.hex_encode_32(source.sha.finish())
+    flush_list(mut machine)
+    side.list_lost = machine.list_lost
     finalize_tar_machine(move machine, true, sha_hex)
 }

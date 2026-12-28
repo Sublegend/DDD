@@ -2804,7 +2804,7 @@ function renderRestore() {
     `<option value="${esc(b.filename)}" ${b.filename === me.file ? 'selected' : ''}>${esc(b.target_name)}${b.kind === 'stack' ? ' (stack)' : ''} · ${esc(ago(b.modified_epoch))} · ${fmtBytes(b.size_bytes)}</option>`).join('')}</select>`;
   const cancel = '<button class="btn quiet" data-act="close-drawer">Cancel</button>';
   if (me.phase === 'loading') {
-    setHtml(body, html + '<div class="verify dim" role="status">Verifying SHA-256 checksums…</div><div class="track indet" style="margin-top:12px"><i></i></div>');
+    setHtml(body, html + '<div class="verify dim" role="status">Reading the backup…</div><div class="track indet" style="margin-top:12px"><i></i></div>');
     foot.innerHTML = cancel;
     return;
   }
@@ -2815,11 +2815,13 @@ function renderRestore() {
   }
 
   const v = me.data.verify || {};
+  /* A good result from before is not checked again here, but always before the restore changes anything. */
+  const when = !me.data.checked_now && me.data.checked_epoch ? ' ' + esc(fullTime(me.data.checked_epoch)) : '';
   if (me.isStack) {
     const files = services(me).reduce((n, s) => n + (s.files_verified || 0), 0);
-    html += me.verified ? `<div class="verify ok">${icon('check')}SHA-256 verified, ${count(files)} files in ${plural(services(me).length, 'service')}</div>` : `<div class="verify err">${icon('warn')}Some services failed SHA-256 verification</div>`;
+    html += me.verified ? `<div class="verify ok">${icon('check')}SHA-256 verified${when}, ${count(files)} files in ${plural(services(me).length, 'service')}</div>` : `<div class="verify err">${icon('warn')}Some services failed SHA-256 verification</div>`;
   } else {
-    html += me.verified ? `<div class="verify ok">${icon('check')}SHA-256 verified, ${count(v.files_verified)} of ${count(v.checksums_expected)} files match</div>`
+    html += me.verified ? `<div class="verify ok">${icon('check')}SHA-256 verified${when}, ${count(v.files_verified)} of ${count(v.checksums_expected)} files match</div>`
       : `<div class="verify err">${icon('warn')}SHA-256 verification failed${v.error ? ': ' + esc(v.error) : ''}</div>`;
   }
   html += '<div id="rAlerts"></div><div id="rMachine">' + machineNote(me) + '</div>';
@@ -3049,18 +3051,58 @@ async function openInspect(file) {
   const me = ins = { file, item, tab: 'files', scan: null, error: '', svc: '', services: null, roots: [], nodes: {}, open: new Set(), pick: new Map(), search: '', typed: '', to: '', elsewhere: false, over: false, asking: false, top: 0, jobId: '', msg: null };
   openDrawer('inspect', item.target_name, `<span class="mono">${esc(file)}</span>`, true);
   renderInspect();
-  try {
-    const res = await api('/api/backups/' + encodeURIComponent(file) + '/inspect');
-    if (!res.scan) throw new Error(res.error || 'The archive could not be read');
-    me.scan = res.scan;
-    if (res.scan.locked) throw new Error(res.scan.error);
-    if (!state.readOnly && !res.scan.golden_record_json && !res.scan.stack_manifest_json) { state.notArchive[file] = true; renderBackups(); throw new Error('This file has no Golden Record, so it is not a DDD backup or it is damaged.'); }
-    state.verified[file] = !!res.scan.ok;
-    renderBackups();
-  } catch (e) { me.error = e.message; }
+  await glance(me);
   if (ins !== me) return;
   renderInspect();
-  if (!me.error && me.scan.ok) loadFolder(me, '');
+  if (me.error || !readable(me)) return;
+  await loadFolder(me, '');
+  /* What the end of an archive says is known once its files were listed. */
+  if (ins === me && item.kind !== 'stack' && !me.scan.manifest_json && me.nodes[''] && me.nodes[''].ok) { await glance(me); if (ins === me) renderInspect(); }
+}
+/* What there is to see without reading all of the archive, and how its last check went. */
+async function glance(me) {
+  try {
+    const res = await api('/api/backups/' + encodeURIComponent(me.file) + '/inspect?check=false');
+    if (me.full || me.checking) return;
+    takeScan(me, res);
+    me.last = res.last_check;
+    if (!me.scan.ok && me.last.ok === null) throw new Error(me.scan.error);
+  } catch (e) { if (!me.full && !me.checking) me.error = e.message; }
+}
+function takeScan(me, res) {
+  if (!res.scan) throw new Error(res.error || 'The archive could not be read');
+  me.scan = res.scan;
+  if (res.scan.locked) throw new Error(res.scan.error);
+  if (!state.readOnly && !res.scan.golden_record_json && !res.scan.stack_manifest_json) { state.notArchive[me.file] = true; renderBackups(); throw new Error('This file has no Golden Record, so it is not a DDD backup or it is damaged.'); }
+}
+const readable = me => me.full || !me.last ? me.scan.ok : me.last.ok !== false && me.scan.ok;
+/* Read all of it and compare every checksum. */
+async function verifyInspect() {
+  const me = ins;
+  if (me.checking) return;
+  me.checking = true;
+  renderInspect();
+  try {
+    const res = await api('/api/backups/' + encodeURIComponent(me.file) + '/inspect');
+    takeScan(me, res);
+    me.full = true;
+    state.verified[me.file] = !!res.scan.ok;
+    renderBackups();
+  } catch (e) {
+    if (me.scan && me.scan.locked) me.error = e.message; else if (ins === me) toast('Could not verify: ' + e.message, 'err');
+  }
+  me.checking = false;
+  if (ins !== me) return;
+  renderInspect();
+  if (!me.error && readable(me) && !me.nodes['']) loadFolder(me, '');
+}
+function checkLine(me) {
+  const s = me.scan, line = (cls, ic, text, button) => `<div class="verify ${cls}" style="margin-top:0">${ic ? icon(ic) : ''}<span style="min-width:0;overflow-wrap:anywhere">${text}</span>${button ? `<button class="btn quiet" id="insVerify" data-act="ins-verify" style="margin-left:auto">${button}</button>` : ''}</div>`;
+  if (me.checking) return '<div class="verify dim" style="margin-top:0" role="status">Verifying SHA-256 checksums…</div><div class="track indet" style="margin-top:12px"><i></i></div>';
+  if (me.full || !me.last) return s.ok ? line('ok', 'check', `SHA-256 verified, ${count(s.files_verified)} of ${count(s.checksums_expected)} files match`) : line('err', 'warn', `Verification failed${s.error ? ': ' + esc(s.error) : ''}`);
+  const when = me.last.epoch ? ' ' + esc(fullTime(me.last.epoch)) : '';
+  if (me.last.ok) return line('ok', 'check', 'Verified' + when, 'Verify again');
+  return me.last.ok === false ? line('err', 'warn', 'Failed its last check' + when, 'Verify again') : line('dim', '', 'Not verified yet', 'Verify');
 }
 function renderInspect() {
   if (drawer !== 'inspect' || !ins) return;
@@ -3071,11 +3113,9 @@ function renderInspect() {
   else if (n) $('dFoot').innerHTML = `<span class="left">${plural(n, 'item')} chosen</span><button class="btn quiet" data-act="ins-none">Clear</button><button class="btn primary" id="insAsk" data-act="ins-ask">Restore ${plural(n, 'item')}…</button>`;
   else $('dFoot').innerHTML = `<button class="btn quiet left" style="color:var(--dim);margin-left:-13px" data-act="delete" data-file="${esc(ins.file)}">${icon('trash')}Delete</button><a class="btn quiet" href="/api/backups/${enc}/download">${icon('down')}Download</a><button class="btn primary" data-act="restore" data-file="${esc(ins.file)}">${fullLabel}</button>`;
   if (ins.error) { $('dBody').innerHTML = callout('err', esc(ins.error)); return; }
-  if (!s) { $('dBody').innerHTML = '<div class="verify dim" style="margin-top:0" role="status">Verifying SHA-256 checksums…</div><div class="track indet" style="margin-top:12px"><i></i></div>'; return; }
+  if (!s) { $('dBody').innerHTML = '<div class="verify dim" style="margin-top:0" role="status">Opening the backup…</div><div class="track indet" style="margin-top:12px"><i></i></div>'; return; }
   if (n && ins.asking) { setHtml($('dBody'), putBackView()); return; }
-  const status = s.ok
-    ? `<div class="verify ok" style="margin-top:0">${icon('check')}SHA-256 verified, ${count(s.files_verified)} of ${count(s.checksums_expected)} files match</div>`
-    : `<div class="verify err" style="margin-top:0">${icon('warn')}Verification failed${s.error ? ': ' + esc(s.error) : ''}</div>`;
+  const status = checkLine(ins);
   let pretty = s.golden_record_json || s.stack_manifest_json || '';
   try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch { /* show as stored */ }
   const recName = s.golden_record_json || !s.stack_manifest_json ? 'Golden Record' : 'Stack manifest';
@@ -3089,7 +3129,7 @@ function renderInspect() {
     ['Created', esc(fullTime(ins.item.modified_epoch))],
     ['SHA-256', s.archive_sha256 ? `<span class="mono">${esc(s.archive_sha256)}</span>` : '']
   ]).replace('class="kv"', 'class="kv" style="border:0;padding:16px 0 22px"') +
-  `<div class="seg" style="margin-bottom:18px;width:max-content"><button id="it-files" data-act="ins-tab" data-tab="files" aria-pressed="${ins.tab === 'files'}">Files${ins.item.kind === 'stack' ? '' : ` <span class="muted num">${count(s.checksums_expected + (s.base_files || 0))}</span>`}</button><button id="it-record" data-act="ins-tab" data-tab="record" aria-pressed="${ins.tab === 'record'}">${recName}</button></div>` +
+  `<div class="seg" style="margin-bottom:18px;width:max-content"><button id="it-files" data-act="ins-tab" data-tab="files" aria-pressed="${ins.tab === 'files'}">Files${ins.item.kind === 'stack' || !s.checksums_expected ? '' : ` <span class="muted num">${count(s.checksums_expected + (s.base_files || 0))}</span>`}</button><button id="it-record" data-act="ins-tab" data-tab="record" aria-pressed="${ins.tab === 'record'}">${recName}</button></div>` +
   (ins.tab === 'files' ? filesTab() : `<div class="code tall">${esc(pretty || 'Not present in this archive')}</div>`));
 }
 
@@ -3170,7 +3210,7 @@ function backToFiles() {
   $('insAsk').focus({ preventScroll: true });
 }
 function filesTab() {
-  if (!ins.scan.ok) return callout('err', 'The files of a damaged backup cannot be opened.');
+  if (!readable(ins)) return callout('err', 'The files of a damaged backup cannot be opened.');
   const svc = ins.services && ins.services.length > 1 ? `<select class="input" id="insSvc" aria-label="Service" style="width:200px">${ins.services.map(x => `<option${x === ins.svc ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>` : '';
   return `${ins.msg ? (ins.msg.ok ? `<div class="verify ok" style="margin:0 0 14px" role="status">${icon('check')}<span style="min-width:0;overflow-wrap:anywhere">${esc(ins.msg.text)}</span></div>` : callout('err', esc(ins.msg.text))) : ''}<div class="ffind">${svc}<input class="input" id="insSearch" type="search" placeholder="Search by name" aria-label="Search files by name" value="${esc(ins.typed)}"></div><div class="ftree">${folderRows(ins.search ? '?' : '', 0)}</div>`;
 }
@@ -3672,6 +3712,7 @@ const ACTIONS = {
   'ins-none': () => { ins.pick.clear(); ins.msg = null; renderInspect(); },
   'ins-ask': askWhere,
   'ins-back': backToFiles,
+  'ins-verify': verifyInspect,
   'ins-put': putFilesBack,
   'close-drawer': closeDrawer,
   'sch-add': () => toggleScheduleForm(true),
