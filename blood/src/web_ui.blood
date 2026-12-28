@@ -2804,7 +2804,7 @@ function renderRestore() {
     `<option value="${esc(b.filename)}" ${b.filename === me.file ? 'selected' : ''}>${esc(b.target_name)}${b.kind === 'stack' ? ' (stack)' : ''} · ${esc(ago(b.modified_epoch))} · ${fmtBytes(b.size_bytes)}</option>`).join('')}</select>`;
   const cancel = '<button class="btn quiet" data-act="close-drawer">Cancel</button>';
   if (me.phase === 'loading') {
-    setHtml(body, html + '<div class="verify dim" role="status">Verifying SHA-256 checksums…</div><div class="track indet" style="margin-top:12px"><i></i></div>');
+    setHtml(body, html + '<div class="verify dim" role="status">Reading the backup…</div><div class="track indet" style="margin-top:12px"><i></i></div>');
     foot.innerHTML = cancel;
     return;
   }
@@ -2815,11 +2815,13 @@ function renderRestore() {
   }
 
   const v = me.data.verify || {};
+  /* A good result from before is not checked again here, but always before the restore changes anything. */
+  const when = !me.data.checked_now && me.data.checked_epoch ? ' ' + esc(fullTime(me.data.checked_epoch)) : '';
   if (me.isStack) {
     const files = services(me).reduce((n, s) => n + (s.files_verified || 0), 0);
-    html += me.verified ? `<div class="verify ok">${icon('check')}SHA-256 verified, ${count(files)} files in ${plural(services(me).length, 'service')}</div>` : `<div class="verify err">${icon('warn')}Some services failed SHA-256 verification</div>`;
+    html += me.verified ? `<div class="verify ok">${icon('check')}SHA-256 verified${when}, ${count(files)} files in ${plural(services(me).length, 'service')}</div>` : `<div class="verify err">${icon('warn')}Some services failed SHA-256 verification</div>`;
   } else {
-    html += me.verified ? `<div class="verify ok">${icon('check')}SHA-256 verified, ${count(v.files_verified)} of ${count(v.checksums_expected)} files match</div>`
+    html += me.verified ? `<div class="verify ok">${icon('check')}SHA-256 verified${when}, ${count(v.files_verified)} of ${count(v.checksums_expected)} files match</div>`
       : `<div class="verify err">${icon('warn')}SHA-256 verification failed${v.error ? ': ' + esc(v.error) : ''}</div>`;
   }
   html += '<div id="rAlerts"></div><div id="rMachine">' + machineNote(me) + '</div>';

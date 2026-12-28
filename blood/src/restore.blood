@@ -49,6 +49,8 @@ pub struct StackPreflightResponse {
     stack_name: str = "",
     archive_filename: str = "",
     all_verified: bool = false,
+    checked_epoch: u64 = 0u64, // when every checksum was compared last
+    checked_now: bool = false, // that was just now
     can_direct_restore: bool = false,
     suggested_network: str = "",
     services: Vec<StackServicePreflight>,
@@ -968,6 +970,14 @@ fn Bases.check(mut b: Bases, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.t
     match b.find(scan) { .Ok(at) => check_base(at, scan, listed), .Err(why) => BaseCheck { error: why, locked: false } }
 }
 
+/// Does DDD have the key for it? Nothing else is looked at.
+fn Bases.opens(mut b: Bases, scan: ddd.tar_gzip.TarScanResult) -> BaseCheck needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    if scan.base_archive.is_empty() { return BaseCheck { error: "", locked: false } }
+    let at = match b.find(scan) { .Ok(p) => p, .Err(why) => return BaseCheck { error: why, locked: false } }
+    let r = ddd.tar_gzip.read_record(at)
+    if r.golden_record_json.is_empty() || r.locked { BaseCheck { error: "The full backup '${scan.base_archive}', which this one builds on, cannot be used: ${r.error}", locked: r.locked } } else { BaseCheck { error: "", locked: false } }
+}
+
 const NO_SUCH_BASE: str = "The archive names a full backup that cannot exist"
 
 fn base_missing(backup_dir: str, base: str) -> str needs { std.sys.Fs } {
@@ -1040,6 +1050,22 @@ pub fn glance(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanRes
     r.ok = !r.golden_record_json.is_empty() && !r.locked
     if r.ok { r.error = "" }
     r
+}
+
+/// What a restore of one container has to know before anything is asked. An archive that passed its last check is not read
+/// again for that: the restore itself checks everything. Any other one is checked now. Returns when it was checked last,
+/// and whether that is now.
+pub fn preview_backup(backup_dir: str, archive_filename: str) -> (ddd.tar_gzip.TarScanResult, u64, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let last = last_check(backup_dir, archive_filename)
+    if (last.result ?? false) && last.at > 0u64 {
+        let scan = ddd.browse.known(backup_dir, archive_filename, "", ddd.tar_gzip.whole("${backup_dir}/${archive_filename}"))
+        if scan.ok {
+            let bases = Bases { backup_dir: backup_dir.clone(), open: [] }
+            scan = with_base(scan, bases.opens(scan))
+        }
+        if scan.ok { return (scan, last.at, false) }
+    }
+    (look_at_backup(backup_dir, archive_filename, false), ddd.posix.now_epoch_secs(), true)
 }
 
 /// The same for an archive of any kind, without the list of its files.
@@ -2918,7 +2944,24 @@ pub fn preflight_stack_archive(
     let all_ver = true
     let all_direct = true
 
-    let read = check_members(self_cfg.backup_dir, bundle, archive_filename, members).0
+    // A bundle that passed its last check is not read again: the restore itself checks everything before it changes
+    // anything. Any other one is checked now, which also tells which service is damaged.
+    let last = last_check(self_cfg.backup_dir, archive_filename)
+    let read = Vec.new<Checked>()
+    let light = (last.result ?? false) && last.at > 0u64
+    if light {
+        let bases = Bases { backup_dir: self_cfg.backup_dir.clone(), open: [] }
+        for mem in members {
+            let scan = match bundle.file(mem.inner_file) { .Some(at) => ddd.browse.known(self_cfg.backup_dir, archive_filename, mem.name, at), .None => ddd.tar_gzip.scan_failure("missing") }
+            if !scan.ok || !bases.opens(scan).error.is_empty() { light = false; break }
+            read.push(Checked { scan: scan, error: "", locked: false })
+        }
+    }
+    let checked_at = last.at
+    if !light {
+        read = check_members(self_cfg.backup_dir, bundle, archive_filename, members).0
+        checked_at = ddd.posix.now_epoch_secs()
+    }
     for p in read {
         if p.scan.locked { return StackPreflightResponse { ok: false, error: p.error.clone(), archive_filename: archive_filename.clone(), services: [] } }
     }
@@ -3030,6 +3073,8 @@ pub fn preflight_stack_archive(
         stack_name: stack_name,
         archive_filename: archive_filename.clone(),
         all_verified: all_ver,
+        checked_epoch: checked_at,
+        checked_now: !light,
         can_direct_restore: all_direct,
         suggested_network: suggested_net,
         services: move sorted_services,

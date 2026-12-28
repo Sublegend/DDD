@@ -1717,7 +1717,10 @@ def scenario_changes_stack():
     expect("nothing was created", docker("dst", "volume", "ls", "-q", "-f", "name=grow"), "")
     put(full["archive_name"], files[full["archive_name"]])
     p = api("dst", "POST", "/api/restore/stack/preflight", {"archive_filename": small["archive_name"]})
-    check("the preview finds everything", p.get("ok") and p.get("all_verified"), json.dumps(p)[:900])
+    check("the preview finds everything", p.get("ok") and p.get("all_verified") and p.get("checked_now"), json.dumps(p)[:900])
+    q = api("dst", "POST", "/api/restore/stack/preflight", {"archive_filename": small["archive_name"]})
+    same = lambda x: {k: v for k, v in x.items() if k not in ("checked_now", "checked_epoch")}
+    check("the next preview says the same without reading it all again", q.get("checked_now") is False and same(q) == same(p), json.dumps(q)[:900])
     r = ask(mode="sandbox", target_suffix="-restored", db_source="files")
     check("there are no database files to restore from", not r.get("ok") and "only as a dump" in r.get("error", ""), r.get("error"))
     reset_names = docker("dst", "ps", "-aq", "-f", "name=-restored").split()

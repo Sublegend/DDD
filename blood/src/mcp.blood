@@ -236,7 +236,7 @@ For a single run with other options use `POST /api/backup/container` or `POST /a
   - `ddd_list_backups`: List archives in `/backups` with sizes, scopes, and timestamps.
   - `ddd_inspect_backup`: Stream-verify every SHA-256 checksum and inspect Golden Record / manifest (`{"archive_filename":"..."}`).
   - `ddd_browse_backup`: List one folder of an archive, or search it by file name (`{"archive_filename":"...","service":"","folder":"data/volumes/app_data","search":""}`).
-  - `ddd_preflight_restore`: Verify archive, build a `guide` (is this the same computer, where each host folder goes and what is there now, are the images available, which version was each database and which one is here, which secrets are missing) and check live Docker conflicts, dependency order, bind mounts, and isolated target volumes (`{"archive_filename":"...","target_name":"..."}`). Works for both container `.tar.gz` and `stack_*.tar`.
+  - `ddd_preflight_restore`: Verify archive (one that passed its last check is not read again: `checked_epoch` says when that was, and the restore itself always checks), build a `guide` (is this the same computer, where each host folder goes and what is there now, are the images available, which version was each database and which one is here, which secrets are missing) and check live Docker conflicts, dependency order, bind mounts, and isolated target volumes (`{"archive_filename":"...","target_name":"..."}`). Works for both container `.tar.gz` and `stack_*.tar`.
   - `ddd_list_schedules`: List configured interval/cron backup schedules.
   - `ddd_get_container_settings`: The saved backup settings of all containers and stacks, or of one (`{"target":"stack:media"}`; `saved` is false when it has none). A read-only token sees `********` in place of `pre_exec` and `post_exec`.
   - `ddd_list_offsite`: List the archives in the offsite storage (an S3 bucket or a WebDAV folder), and which of them are also here.
@@ -307,7 +307,7 @@ pub fn tools_list_json() -> str {
 {"name":"ddd_inspect_backup","description":"[Read-only] Stream-verify every SHA-256 checksum inside an archive and inspect its Golden Record, manifest, and entry list.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string","description":"Archive filename in /backups (e.g. myapp_1700000000.tar.gz)"}},"required":["archive_filename"]}},
 {"name":"ddd_browse_backup","description":"[Read-only] Look into an archive folder by folder, or search it by file name. Without a folder: the mounts of the container. For a stack archive, the first call without a service returns its services. At most 500 items; total says how many there are.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string"},"service":{"type":"string","description":"Container name, for a stack archive"},"folder":{"type":"string","description":"The path of an item from an earlier call, e.g. data/volumes/app_data"},"search":{"type":"string","description":"Part of a file name; searches everything below folder"}},"required":["archive_filename"]}},
 {"name":"ddd_restore_files","description":"[DESTRUCTIVE - requires confirm:true] Put single files or folders of a backup back, without touching anything else. They go where they came from, or into to_folder. Refused when files are in the way, unless overwrite is true. The files of a database server cannot go back one by one.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string"},"service":{"type":"string","description":"Container name, for a stack archive"},"paths":{"type":"array","items":{"type":"string"},"description":"Paths of items from ddd_browse_backup"},"to_folder":{"type":"string","description":"Folder on the Docker host. Default: where the files came from"},"overwrite":{"type":"boolean","description":"Replace files that are there now. Default false"},"confirm":{"type":"boolean","description":"Must be true"}},"required":["archive_filename","paths","confirm"]}},
-{"name":"ddd_preflight_restore","description":"[Read-only] Verify archive integrity and run live Docker conflict checks (names, ports, networks, live volumes, dependency order, bind mounts). Supports both container .tar.gz and stack_*.tar.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string","description":"Archive filename in /backups"},"target_name":{"type":"string","description":"Optional target container name override (container archives only)"}},"required":["archive_filename"]}},
+{"name":"ddd_preflight_restore","description":"[Read-only] Verify archive integrity (or report the last good check) and run live Docker conflict checks (names, ports, networks, live volumes, dependency order, bind mounts). Supports both container .tar.gz and stack_*.tar.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string","description":"Archive filename in /backups"},"target_name":{"type":"string","description":"Optional target container name override (container archives only)"}},"required":["archive_filename"]}},
 {"name":"ddd_list_schedules","description":"[Read-only] List all configured automated interval/cron backup schedules and retention policies.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"ddd_get_container_settings","description":"[Read-only] Show the saved backup settings that every backup of a container or stack follows: mounts and patterns to leave out, quiesce mode, image, and commands around a backup. All of them, or those of one target. A read-only token sees ******** in place of the commands.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"stack:<name> or container:<name>. Omit it for all saved settings"}},"additionalProperties":false}},
 {"name":"ddd_audit_log","description":"[Read-only] Read recent security and DR audit trail entries from /backups/.ddd/audit.jsonl.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","description":"Maximum number of most recent entries to return (default 50)"}},"additionalProperties":false}},
@@ -645,7 +645,9 @@ pub fn handle_mcp_request(
             return .Some(tool_result_text(resp_id, "{\"ok\":false,\"error\":\"Invalid archive_filename\"}", true))
         }
         if fname.starts_with("stack_") && fname.ends_with(".tar") {
+            let stamp = ddd.state.check_stamp(ctx.backup_dir, fname)
             let pf = ddd.restore.preflight_stack_archive(ctx.sock_path, ctx.self_cfg, fname)
+            if pf.ok && pf.checked_now { record_check(ctx, fname, stamp, pf.all_verified) }
             if ctx.role == ddd.auth.AuthRole.ReadOnly {
                 pf.compose_yml = ""
                 pf.env_file = ""
@@ -653,7 +655,9 @@ pub fn handle_mcp_request(
             record_mcp_audit(ctx, tool_name, fname, pf.ok, "stack preflight")
             return .Some(tool_result_text(resp_id, std.json.encode(pf), !pf.ok))
         }
-        let scan = ddd.restore.look_at_backup(ctx.backup_dir, fname, false)
+        let stamp = ddd.state.check_stamp(ctx.backup_dir, fname)
+        let (scan, checked_at, checked_now) = ddd.restore.preview_backup(ctx.backup_dir, fname)
+        if checked_now && !scan.locked { record_check(ctx, fname, stamp, scan.ok) }
         let record = scan.golden_record_json.clone()
         // A damaged archive gives away as much as a good one.
         if ctx.role == ddd.auth.AuthRole.ReadOnly { scan = ddd.restore.without_secrets(scan) }
@@ -664,7 +668,7 @@ pub fn handle_mcp_request(
         let pf = ddd.restore.run_live_preflight(ctx.sock_path, ctx.self_cfg, record, target_override)
         let guide = ddd.folders.build_guide(ctx.sock_path, ctx.self_cfg, [ddd.restore.guide_part(pf.original_name, scan)].to_vec())
         record_mcp_audit(ctx, tool_name, fname, true, "container preflight")
-        return .Some(tool_result_text(resp_id, "{\"ok\":true,\"verify\":${std.json.encode(scan)},\"preflight\":${std.json.encode(pf)},\"guide\":${std.json.encode(guide)}}", false))
+        return .Some(tool_result_text(resp_id, "{\"ok\":true,\"verify\":${std.json.encode(scan)},\"checked_epoch\":${checked_at},\"checked_now\":${checked_now},\"preflight\":${std.json.encode(pf)},\"guide\":${std.json.encode(guide)}}", false))
     }
 
     if tool_name == "ddd_list_schedules" {
