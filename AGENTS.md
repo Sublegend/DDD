@@ -33,6 +33,14 @@ node blood/drill/ui_e2e.mjs             # Web UI changes
 
 Verify any JavaScript edit inside `blood/src/web_ui.blood` with `node --check`.
 
+## Releasing (Agent Runbook)
+
+1. From `main`, create branch `release/vX.Y.Z` and build both targets (`bash blood/build.sh all`).
+2. Run `python3 scripts/prepare-release.py X.Y.Z` — this atomically updates `blood/src/version.blood`, all 6 image/binary size slots in `README.md` and `docs/assets/badge-image.svg`, and scaffolds `## vX.Y.Z` in `CHANGELOG.md`.
+3. Replace the draft `TODO` section in `CHANGELOG.md` with curated user-facing release notes, then verify with `python3 scripts/prepare-release.py --check`.
+4. Open the `release/vX.Y.Z` PR and (optionally) run a `workflow_dispatch` dry run of `.github/workflows/release.yml` on the branch.
+5. After merge to `main`, push an annotated tag `git tag -a vX.Y.Z -m "DDD vX.Y.Z" && git push origin vX.Y.Z`. CI builds cold, runs all drills (including native ARM64), publishes GHCR + binaries + `SHA256SUMS.txt` + SLSA attestations, and publishes the GitHub Release directly from `CHANGELOG.md` (no post-publish `gh release edit` needed).
+
 ## Non-Obvious Invariants & Gotchas
 
 - **FFI symbols:** Every C function called via FFI must also be listed in `ffi.symbols` in `blood/package.blood`, or `blood test` refuses to run.

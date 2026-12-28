@@ -3,6 +3,12 @@ name: Full drills
 # Called by CI (weekly, by hand) and by Release. The caller has uploaded ddd-amd64 and ddd-arm64.
 on:
   workflow_call:
+    inputs:
+      version:
+        description: "Expected `ddd version` string (optional; asserted on both amd64 and arm64)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -30,10 +36,16 @@ jobs:
           name: ddd-${{ matrix.arch || 'amd64' }}
           path: blood/bin/${{ matrix.arch || 'amd64' }}
       - name: Build the image
+        env:
+          DDD_VERSION: ${{ inputs.version }}
         run: |
           chmod +x blood/bin/*/ddd
           docker build -q -t ddd:drill -t ddd:drill-arm64 -f blood/Dockerfile blood
-          docker run --rm ddd:drill version
+          out="$(docker run --rm ddd:drill version)"
+          echo "$out"
+          if [[ -n "$DDD_VERSION" ]]; then
+            [[ "$out" == "ddd $DDD_VERSION "* ]] || { echo "::error::Expected ddd $DDD_VERSION, got: $out"; exit 1; }
+          fi
       - run: ${{ matrix.run }}
         env:
           DDD_DRILL_TARGETS: ${{ matrix.targets }}

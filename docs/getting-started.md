@@ -70,6 +70,7 @@ With `docker run`: `docker pull ghcr.io/sublegend/ddd:v0.1`, then `docker rm -f 
 
 - Backups, jobs, and settings live in the `/backups` volume or folder and stay. Do not remove it (`docker compose down -v` would).
 - `v0.1` follows every `0.1.x` release. To stay on one version, use its full tag, such as `v0.1.1`.
+- **Standalone binaries & verification:** Each GitHub Release also attaches static `ddd-linux-amd64` / `ddd-linux-arm64` binaries, `SHA256SUMS.txt`, and GitHub build provenance attestations. Verify checksums with `sha256sum -c --ignore-missing SHA256SUMS.txt`, or verify provenance with `gh attestation verify ddd-linux-amd64 -R Sublegend/DDD` (or `gh attestation verify oci://ghcr.io/sublegend/ddd:v0.1 -R Sublegend/DDD`).
 
 ---
 

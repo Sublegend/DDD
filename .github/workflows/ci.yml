@@ -67,6 +67,7 @@ jobs:
           print(*bad, sep="\n")
           sys.exit(bool(bad))
           PY
+          python3 scripts/prepare-release.py --check
 
   unit:
     needs: lint

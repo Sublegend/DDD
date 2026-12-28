@@ -1,0 +1,25 @@
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+    authors:
+      - dependabot
+  categories:
+    - title: Fixes
+      labels:
+        - bug
+        - fix
+    - title: Features
+      labels:
+        - enhancement
+        - feat
+    - title: Performance
+      labels:
+        - perf
+    - title: Documentation
+      labels:
+        - documentation
+        - docs
+    - title: Other Changes
+      labels:
+        - "*"
