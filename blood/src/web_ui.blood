@@ -1970,7 +1970,7 @@ function uploadArchive(e) {
   if (files.some(f => !/\.(tar\.gz(\.age)?|tar)$/.test(plainName(f.name)))) { toast('Choose backups of DDD: .tar.gz, .tar.gz.age or .tar', 'err'); return; }
   /* The full ones first, so that none is ever here without what it needs */
   files.sort((a, b) => a.name.includes('~') - b.name.includes('~'));
-  const me = up = { files, at: 0, n: 0, names: [], days: [], want: up && up.lost || '', lost: '', name: '', size: 0, phase: 'sending', sent: 0, hidden: false, item: null, scan: null, error: '', xhr: null };
+  const me = up = { files, at: 0, n: 0, names: [], days: [], want: up && up.lost || '', lost: '', read: {}, name: '', size: 0, phase: 'sending', sent: 0, hidden: false, item: null, scan: null, error: '', xhr: null };
   sendNext(me);
 }
 function sendNext(me) {
@@ -2018,8 +2018,8 @@ function popUpload(me, text, kind) {
 }
 /* What came out of a file in the backup folder is offered in the same way. */
 function offerDays(names) {
-  if (up || pack || drawer || !$('dialog').hidden) { toast(plural(names.length, 'backup') + ' unpacked', 'ok'); loadBackups(); return; }
-  uploadArrived(up = { files: [], names, days: [], want: '', lost: '', name: '', size: 0, hidden: false });
+  if (up || pack || drawer || !$('dialog').hidden) { toast(plural(names.length, 'backup') + ' unpacked', 'ok'); loadBackups().then(() => checkOthers(names)).then(() => sayDamaged(names)); return; }
+  uploadArrived(up = { files: [], names, days: [], want: '', lost: '', read: {}, name: '', size: 0, hidden: false });
 }
 async function uploadArrived(me) {
   await loadBackups();
@@ -2029,23 +2029,65 @@ async function uploadArrived(me) {
   const all = want ? [want, ...familyOf(want)] : got.length === 1 && got[0].base ? got : got.flatMap(b => [b, ...familyOf(b)]);
   me.days = [...new Set(all)].sort((a, b) => b.modified_epoch - a.modified_epoch);
   const first = want || (got.length === 1 ? me.days[0] : newest(got));
-  checkDay(me, first ? first.filename : me.names[0]);
+  const chosen = checkDay(me, first ? first.filename : me.names[0]);
   popUpload(me, 'Uploaded ' + (me.names.length === 1 ? me.names[0] : plural(me.names.length, 'backup')), 'ok');
+  await chosen;
+  /* The chosen one can be restored already. The others are checked meanwhile, also when the window is closed. */
+  me.set = { names: [...new Set([...me.days.map(b => b.filename), ...me.names])], busy: true };
+  tickSet(me);
+  await checkOthers(me.set.names, () => tickSet(me));
+  me.set.busy = false;
+  tickSet(me);
+  if (up !== me || me.hidden) sayDamaged(me.set.names);
 }
+/* Read a whole backup and compare every checksum. Who asks for one that is being read waits for the same answer. */
+const reading = {};
+function readBackup(name) {
+  return reading[name] = reading[name] || (async () => {
+    try {
+      const res = await api('/api/backups/' + encodeURIComponent(name) + '/inspect');
+      if (res.scan && !res.scan.locked) {
+        if (!res.scan.golden_record_json && !res.scan.stack_manifest_json && !state.readOnly) state.notArchive[name] = true;
+        state.verified[name] = !!res.scan.ok;
+        renderBackups();
+      }
+      return res;
+    } finally { delete reading[name]; }
+  })();
+}
+/* One after the other, those that are not known to be intact. */
+async function checkOthers(names, each = () => {}) {
+  for (const n of names) {
+    if (state.verified[n] === true || state.notArchive[n] || !state.backups.some(b => b.filename === n)) continue;
+    try { await readBackup(n); } catch { /* it stays as it was: not checked */ }
+    each();
+  }
+}
+const damagedOf = names => names.filter(n => state.notArchive[n] || state.verified[n] === false && !baseGone(state.backups.find(b => b.filename === n)));
+function sayDamaged(names) {
+  const bad = damagedOf(names);
+  if (bad.length) toast((bad.length === 1 ? bad[0] + ' is' : plural(bad.length, 'backup') + ' are') + ' damaged', 'err');
+}
+/* How far the check of several backups is. Nothing to say about a single one. */
+function setLine(set) {
+  if (!set || set.names.length < 2) return '';
+  const all = set.names.length, ok = set.names.filter(n => state.verified[n] === true).length, bad = damagedOf(set.names);
+  if (set.busy && ok + bad.length < all) return `<div class="verify dim" role="status"><span>Checking the others: ${ok} of ${all} verified</span></div>`;
+  if (bad.length) return `<div class="verify err">${icon('warn')}<span style="min-width:0;overflow-wrap:anywhere">Damaged: ${bad.map(esc).join(', ')}</span></div>`;
+  return ok === all ? `<div class="verify ok">${icon('check')}<span>All ${all} backups are verified</span></div>` : `<div class="verify dim"><span>${ok} of ${all} verified</span></div>`;
+}
+/* Only this line, so that a list that is open stays open. */
+function tickSet(me) { if (up === me && $('upSet')) $('upSet').innerHTML = setLine(me.set); }
 async function checkDay(me, name) {
   Object.assign(me, { name, scan: null, error: '', lost: '', phase: 'checking' });
   me.item = state.backups.find(b => b.filename === name) || { filename: name, target_name: name, kind: '', size_bytes: me.size, modified_epoch: 0, base: '' };
   if (up === me && !me.hidden) renderUpload();
   let scan = null, error = '';
   try {
-    const res = await api('/api/backups/' + encodeURIComponent(name) + '/inspect');
+    const res = me.read[name] || await readBackup(name);
     if (!res.scan) throw new Error(res.error || 'The archive could not be read');
+    me.read[name] = res;
     scan = res.scan;
-    if (!scan.locked) {
-      if (!scan.golden_record_json && !scan.stack_manifest_json) state.notArchive[name] = true;
-      state.verified[name] = !!scan.ok;
-      renderBackups();
-    }
   } catch (e) { error = e.message; }
   if (me.name !== name) return; // another one was chosen meanwhile
   Object.assign(me, { scan, error, phase: 'ready' });
@@ -2121,7 +2163,7 @@ function renderUpload() {
     const targets = new Set(u.days.map(x => x.kind + ':' + x.target_name)).size;
     const day = x => (targets > 1 ? x.target_name + ', ' : '') + fullTime(x.modified_epoch) + (x.base ? ' · Incremental' : ' · Full') + (x === u.days[0] ? ' · Latest' : '');
     const pick = several ? `<label class="up-pick"><span>The app comes back as it was at that time.</span><select id="upDay" class="input">${u.days.map(x => `<option value="${esc(x.filename)}"${x === b || x.filename === u.name ? ' selected' : ''}>${esc(day(x))}</option>`).join('')}</select></label>` : '';
-    body = pick + file + about + body;
+    body = pick + file + about + body + `<div id="upSet">${u.phase === 'ready' ? setLine(u.set) : ''}</div>`;
     foot = !bad ? btn('up-close', 'Just keep it', 'quiet') + btn('up-look', 'Look inside') + btn('up-restore', 'Restore', 'primary')
       : s && s.locked ? btn('up-close', 'Close')
       : lost ? btn('up-close', 'Later', 'quiet') + btn('up-more', 'Upload full backup', 'primary')
@@ -3304,11 +3346,9 @@ async function verifyInspect() {
   me.checking = true;
   renderInspect();
   try {
-    const res = await api('/api/backups/' + encodeURIComponent(me.file) + '/inspect');
+    const res = await readBackup(me.file);
     takeScan(me, res);
     me.full = true;
-    state.verified[me.file] = !!res.scan.ok;
-    renderBackups();
   } catch (e) {
     if (me.scan && me.scan.locked) me.error = e.message; else if (ins === me) toast('Could not verify: ' + e.message, 'err');
   }
@@ -3316,6 +3356,15 @@ async function verifyInspect() {
   if (ins !== me) return;
   renderInspect();
   if (!me.error && readable(me) && !me.nodes['']) loadFolder(me, '');
+  /* What belongs to it as well, unless that is known to be intact */
+  if (me.error) return;
+  me.set = { names: familyOf(me.item).map(b => b.filename), busy: true };
+  const show = () => { if (ins === me && $('insSet')) $('insSet').innerHTML = setLine(me.set); };
+  show();
+  await checkOthers(me.set.names, show);
+  me.set.busy = false;
+  show();
+  if (ins !== me) sayDamaged(me.set.names);
 }
 function checkLine(me) {
   const s = me.scan, line = (cls, ic, text, button) => `<div class="verify ${cls}" style="margin-top:0">${ic ? icon(ic) : ''}<span style="min-width:0;overflow-wrap:anywhere">${text}</span>${button ? `<button class="btn quiet" id="insVerify" data-act="ins-verify" style="margin-left:auto">${button}</button>` : ''}</div>`;
@@ -3336,7 +3385,7 @@ function renderInspect() {
   if (ins.error) { $('dBody').innerHTML = callout('err', esc(ins.error)); return; }
   if (!s) { $('dBody').innerHTML = '<div class="verify dim" style="margin-top:0" role="status">Opening the backup…</div><div class="track indet" style="margin-top:12px"><i></i></div>'; return; }
   if (n && ins.asking) { setHtml($('dBody'), putBackView()); return; }
-  const status = checkLine(ins);
+  const status = checkLine(ins) + `<div id="insSet">${ins.checking ? '' : setLine(ins.set)}</div>`;
   let pretty = s.golden_record_json || s.stack_manifest_json || '';
   try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch { /* show as stored */ }
   const recName = s.golden_record_json || !s.stack_manifest_json ? 'Golden Record' : 'Stack manifest';

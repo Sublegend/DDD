@@ -72,6 +72,7 @@ You do not have to work out which files belong together:
 
 - **Download** in the Web UI asks which backups to include. The full backup always comes along. All of them arrive in one plain `.tar` (`backups_<name>_<date>.tar`) with the original archives unchanged inside, so any tar program can open it too.
 - **Upload** takes that file apart again and asks which backup to restore, with the newest one chosen. You can also select several single archives at once. If a full backup is missing, DDD names it, and returns to the incremental one when it has arrived.
+- **Checked at once:** The backup you want to restore is checked first, then the others that came with it. **Verify** in a backup does the same for the full one and the increments that belong to it, except for those that passed their last check.
 - **Copied into the backup folder by hand**, such a file shows up above the list with an **Unpack** button (or run `/ddd unpack <file>`).
 - While there are incremental backups, DDD keeps a `README.txt` in the backup folder that says which files belong together, for whoever looks there without DDD.
 - DDD 0.1.1 and older do not know the combined file. Open it with a tar program there and upload the archives in it one by one.

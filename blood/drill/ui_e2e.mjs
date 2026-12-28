@@ -841,6 +841,9 @@ async function main() {
     await upReady();
     const three = await upState();
     check('the file is taken apart, and the newest backup in it is suggested', three.days.join() === [tue, mon, kin.full].join() && three.chosen === tue && /Which backup/.test(three.title) && /full backup is intact/.test(three.text), JSON.stringify(three));
+    const whole = () => browser.evalJs(`({ said: document.getElementById('upSet').innerText, ok: ${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f]) })`);
+    const checked = await waitFor('all of them are checked', async () => { const w = await whole(); return /All 3/.test(w.said) && w; }, 20000);
+    check('all backups in the file are checked, not only the chosen one', checked.ok.every(v => v === true), JSON.stringify(checked));
     await browser.evalJs(`(() => { const d = document.getElementById('upDay'); d.value = ${JSON.stringify(mon)}; d.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     await upReady();
     await browser.click('[data-act="up-restore"]');
@@ -880,7 +883,22 @@ async function main() {
     await waitFor('the file is unpacked', () => browser.evalJs(`!!up && up.phase === 'ready' && !state.sets.length`), 20000);
     const unpacked = await upState();
     check('it can be unpacked there, and is gone then', unpacked.days.length === 3 && unpacked.chosen === tue, JSON.stringify(unpacked));
+    await waitFor('the unpacked ones are checked', async () => /All 3/.test((await whole()).said), 20000);
     await browser.evalJs(`closeUpload()`);
+    // Deleted and brought back, a file is another one: what was known about the old one does not count.
+    const list = '/var/lib/docker/volumes/ddd_backups/_data';
+    sh('docker', ['exec', HOST_NAME, 'touch', `${list}/${kin.full}`]);
+    await browser.evalJs(`loadBackups()`);
+    const stale = await browser.evalJs(`${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f] ?? null)`);
+    await browser.evalJs(`openInspect(${JSON.stringify(mon)})`);
+    await browser.click('#insVerify');
+    const set = await waitFor('the set is verified', () => browser.evalJs(`/All 3/.test(document.getElementById('insSet')?.innerText || '') && ${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f])`), 20000);
+    check('Verify covers everything that belongs together', stale.every(v => v === null) && set.every(v => v === true), JSON.stringify({ stale, set }));
+    await browser.evalJs(`closeDrawer()`);
+    // Nobody asks this time, and the time of the last check is a minute old.
+    sh('docker', ['exec', HOST_NAME, 'touch', `${list}/${kin.full}`]);
+    const cared = await waitFor('the regular check', async () => { await browser.evalJs(`loadBackups()`); const v = await browser.evalJs(`state.verified[${JSON.stringify(kin.full)}] ?? null`); return v; }, 120000);
+    check('a file that was replaced is checked again soon by itself', cared === true, String(cared));
     const readme = await waitFor('the README', () => { try { return sh('docker', ['exec', HOST_NAME, 'cat', '/var/lib/docker/volumes/ddd_backups/_data/README.txt']); } catch { return ''; } }, 60000);
     check('a README in the backup folder says what belongs together', readme.includes(mon) && readme.includes(`needs ${kin.full}`) && !/demo-stack/.test(readme), readme);
 
