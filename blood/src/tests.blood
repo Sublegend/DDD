@@ -1335,6 +1335,27 @@ test "a_made_up_size_in_a_stack_ends_nothing" {
     }
 }
 
+test "a_stack_without_services_is_not_a_good_one" {
+    provide { std.sys.Host, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_no_services")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for manifest in ["{\"stack_name\":\"x\",\"containers\":[]}", "{\"stack_name\":\"x\"}", "{\"stack_name\":\"x\",\"containers\":[{\"name\":\"\"}]}"] {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(ddd.tar_gzip.build_entry_header("stack_manifest.json", 420u32, 0u32, 0u32, manifest.len(), 0u64, 48u8, "").view_of())
+            b.push_str(manifest)
+            while b.len() % 512u64 != 0u64 { b.push_bytes([0u8]) }
+            for _ in 0u64..1024u64 { b.push_bytes([0u8]) }
+            std.sys.Fs.write("${root}/stack_x_1.tar", b.view_of().to_vec())?
+            let seen = ddd.restore.inspect_archive(root, "stack_x_1.tar")
+            assert !seen.ok && seen.error.contains("lists no services")
+            let pf = ddd.restore.preflight_stack_archive("${root}/none.sock", ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, "stack_x_1.tar")
+            assert !pf.ok && !pf.all_verified && !pf.checked_now
+            assert pf.error == seen.error
+        }
+    }
+}
+
 test "a_backup_that_was_checked_is_not_read_again_to_preview_it" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_preview")?

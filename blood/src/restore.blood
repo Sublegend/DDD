@@ -2767,6 +2767,8 @@ struct StackMemberMeta {
     image: str, // fingerprint of the image its archive carries
 }
 
+const NO_SERVICES: str = "stack_manifest.json lists no services"
+
 fn parse_stack_manifest(manifest_json: str) -> (str, Vec<StackMemberMeta>) {
     let members = Vec.new<StackMemberMeta>()
     let val = try { std.json.Value.parse(manifest_json)? } catch { _ => return ("", move members) }
@@ -2881,7 +2883,7 @@ pub fn inspect_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.T
     let (_, members) = parse_stack_manifest(scan.stack_manifest_json)
     if members.is_empty() {
         scan.ok = false
-        scan.error = "stack_manifest.json lists no services"
+        scan.error = NO_SERVICES
     }
     let (all, sha) = check_members(backup_dir, bundle, archive_filename, members)
     scan.archive_sha256 = sha
@@ -2936,6 +2938,9 @@ pub fn preflight_stack_archive(
     }
 
     let (stack_name, members) = parse_stack_manifest(outer.stack_manifest_json)
+    if members.is_empty() {
+        return StackPreflightResponse { ok: false, error: NO_SERVICES, archive_filename: archive_filename.clone(), services: [] }
+    }
     let raw_services = Vec.new<StackServicePreflight>()
     let order_inputs = Vec.new<ddd.golden_record.StackOrderItem>()
     let gr_map = Map.new<str, str>()
