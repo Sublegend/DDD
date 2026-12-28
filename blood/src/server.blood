@@ -844,13 +844,11 @@ fn state_record_check(
     stamp: str,
     ok: bool,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    if !stamp.is_empty() { state_record_read(st_shared, backup_dir, filename, ddd.state.check_note(ok, stamp)) }
-}
-
-fn state_record_read(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, backup_dir: str, filename: str, note: str) needs { std.sys.Fs, std.sys.Clock } {
+    // Deleted or replaced while it was read: that says nothing about what is there now.
+    if stamp.is_empty() || stamp != ddd.state.check_stamp(backup_dir, filename) { return }
     state_adopt_notes(st_shared, backup_dir)
     std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
-        st.verified.insert(filename.clone(), note.clone())
+        st.verified.insert(filename.clone(), ddd.state.check_note(ok, stamp))
         if !st.can_save(backup_dir) { return }
         ddd.state.note_read_at(backup_dir, filename, ddd.posix.now_epoch_secs())
         let _ = ddd.state.save_checks(backup_dir, st.verified)
@@ -1076,8 +1074,8 @@ fn state_tell(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>
 }
 
 /// Read one archive again. Only a new finding is worth a message; a good archive leaves nothing but the time. Returns
-/// whether it could be read.
-fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, it: ddd.orchestrator.BackupArchiveItem, was_bad: bool) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+/// whether it could be read. `sealed` gets what one looks like that could not be opened without its key.
+fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, it: ddd.orchestrator.BackupArchiveItem, was_bad: bool, mut sealed: Map<str, str>) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let started = ddd.posix.now_epoch_secs()
     let stamp = ddd.state.check_stamp(ctx.backup_dir, it.filename)
     let scan = ddd.restore.check_archive(ctx.backup_dir, it.filename)
@@ -1087,9 +1085,8 @@ fn read_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex
     // Another file came in its place meanwhile. That one has its own turn.
     if stamp != ddd.state.check_stamp(ctx.backup_dir, it.filename) { return true }
     if scan.locked {
-        let noted = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str => (st.verified.get_str(it.filename) ?? "").clone() }
-        // What was found out while the key was there still holds.
-        if ddd.state.was_read(noted, stamp) { ddd.state.note_read_at(ctx.backup_dir, it.filename, end_s) } else { state_record_read(st_shared, ctx.backup_dir, it.filename, ddd.state.locked_note(stamp)) }
+        sealed.insert(it.filename.clone(), stamp)
+        ddd.state.note_read_at(ctx.backup_dir, it.filename, end_s)
         return true
     }
     state_record_check(st_shared, ctx.backup_dir, it.filename, stamp, scan.ok)
@@ -1170,7 +1167,9 @@ fn run_drill_job(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mu
 fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, scheduled: std.sync.Channel<JobWork>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let more = false
     let tried = Map.new<str, u64>()
-    let looks = Map.new<str, str>() // what each archive looked like a round ago
+    let looks = Map.new<str, str>() // what each archive looks like
+    let since = Map.new<str, u64>() // and since when
+    let sealed = Map.new<str, str>() // those without their key. Not kept: the next start may bring the key
     let explained: Option<str> = .None // what the README in the backup folder says
     while true {
         std.sys.Clock.sleep(std.time.seconds(if more { 1i64 } else { 30i64 }))
@@ -1186,20 +1185,21 @@ fn care_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<
         explained = ddd.sets.keep_readme(ctx.backup_dir, items, ctx.zone, explained)
         if settings.verify_every_days > 0u64 {
             let known = Vec.new<str>()
-            let now_looks = Map.new<str, str>()
+            let seen_s = ddd.posix.now_epoch_secs()
             for it in items {
                 let stamp = ddd.state.check_stamp(ctx.backup_dir, it.filename)
-                now_looks.insert(it.filename.clone(), stamp.clone())
-                if ddd.state.was_read(checks.get_str(it.filename) ?? "", stamp) { known.push(it.filename.clone()) }
+                if ddd.state.check_result(checks.get_str(it.filename) ?? "", stamp) is .Some(_) || (sealed.get_str(it.filename) ?? "") == stamp { known.push(it.filename.clone()) }
+                if (looks.get_str(it.filename) ?? "") == stamp { continue }
                 // Another file under this name has not been tried.
-                if (looks.get_str(it.filename) ?? "") != stamp { let _ = tried.remove(it.filename) }
+                let _ = tried.remove(it.filename)
+                looks.insert(it.filename.clone(), stamp)
+                since.insert(it.filename.clone(), seen_s)
             }
-            let ready = ddd.care.settled(items, known, now_looks, looks)
-            looks = move now_looks
+            let ready = ddd.care.settled(items, known, since, seen_s)
             if ddd.care.next_check(ddd.care.not_tried(ready, tried, ddd.posix.now_epoch_secs()), ddd.state.load_read_at(ctx.backup_dir), known, settings.verify_every_days, ddd.posix.now_epoch_secs()) is .Some(it) {
                 let was_bad = !ddd.care.damaged(ctx.backup_dir, [it.filename.clone()].to_vec(), checks).is_empty()
                 tried.insert(it.filename.clone(), ddd.posix.now_epoch_secs())
-                more = read_again(ctx, st_shared, it, was_bad)
+                more = read_again(ctx, st_shared, it, was_bad, mut sealed)
                 continue
             }
         }

@@ -32,11 +32,15 @@ pub fn next_check(items: Vec<ddd.orchestrator.BackupArchiveItem>, read_at: Map<s
     found
 }
 
-/// The archives that are as they were a round ago, or known already. `now` and `before`: what each file looks like. One
-/// that changes is still being copied here.
-pub fn settled(items: Vec<ddd.orchestrator.BackupArchiveItem>, known: Vec<str>, now: Map<str, str>, before: Map<str, str>) -> Vec<ddd.orchestrator.BackupArchiveItem> {
+/// The archives that are known already, or have not changed for half a minute. One that changes is still being copied
+/// here. `since`: when each of them was first seen as it is.
+pub fn settled(items: Vec<ddd.orchestrator.BackupArchiveItem>, known: Vec<str>, since: Map<str, u64>, now_s: u64) -> Vec<ddd.orchestrator.BackupArchiveItem> {
     let out = Vec.new<ddd.orchestrator.BackupArchiveItem>()
-    for it in items { if known.contains(it.filename) || (before.get_str(it.filename) ?? "") == (now.get_str(it.filename) ?? "-") { out.push(it.clone()) } }
+    for it in items {
+        let at = try { since.get_str(it.filename)?.clone() } catch { _ => now_s }
+        // A clock that was put back must not stop the checks.
+        if known.contains(it.filename) || now_s < at || now_s - at >= 30u64 { out.push(it.clone()) }
+    }
     out
 }
 

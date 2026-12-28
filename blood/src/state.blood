@@ -641,12 +641,6 @@ pub fn check_stamp(backup_dir: str, filename: str) -> str needs { std.sys.Fs } {
 
 pub fn check_note(ok: bool, stamp: str) -> str { "${if ok { "ok" } else { "bad" }} ${stamp}" }
 
-/// For one that was read, but could not be opened without its key.
-pub fn locked_note(stamp: str) -> str { "locked ${stamp}" }
-
-/// Was exactly this file read before, whatever came of it?
-pub fn was_read(noted: str, stamp: str) -> bool { check_result(noted, stamp) is .Some(_) || (!stamp.is_empty() && noted == locked_note(stamp)) }
-
 /// The result of an earlier check, or nothing if the file has changed since.
 pub fn check_result(noted: str, stamp: str) -> Option<bool> {
     if stamp.is_empty() { return .None }
