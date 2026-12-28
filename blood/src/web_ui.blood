@@ -1980,6 +1980,7 @@ function sendNext(me) {
   me.item = state.backups.find(b => b.filename === me.name) || null;
   if (me.item) {
     if (me.files.length === 1 && !me.want) { me.phase = 'here'; showUpload(); return; }
+    if (me.item.size_bytes !== file.size) { uploadFailed(me, 'Another file with the name ' + me.name + ' is already here. Delete it first'); return; }
     me.names.push(me.name);
     me.n++;
     sendNext(me);
@@ -3901,7 +3902,7 @@ const ACTIONS = {
   'view-backups': () => { closeDrawer(); switchView('backups'); },
   upload: () => { if (up && up.phase === 'sending') showUpload(); else $('uploadInput').click(); },
   'up-close': () => closeUpload(),
-  'up-stop': () => { up.xhr.abort(); up.phase = 'failed'; closeUpload(); },
+  'up-stop': () => { up.xhr.abort(); up.phase = 'failed'; if (up.names.length) loadBackups(); closeUpload(); },
   'up-look': () => leaveUpload(openInspect),
   'up-restore': () => leaveUpload(openRestore),
   'up-delete': () => leaveUpload(deleteArchive),

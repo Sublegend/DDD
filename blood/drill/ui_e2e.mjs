@@ -776,6 +776,15 @@ async function main() {
     await browser.evalJs(`pick('app-one_1700000100.tar.gz.age', blob1)`);
     const twice = await upText();
     check('a backup that is here already is not sent again', /already here/.test(twice) && await browser.evalJs(`!up.xhr`), twice);
+    const clash = await browser.evalJs(`(async () => {
+      const keep = up, d = new DataTransfer(), i = document.getElementById('uploadInput');
+      for (const n of ['app-one_1700000100.tar.gz.age', 'other_1700000100.tar.gz']) d.items.add(new File(['x'], n));
+      i.files = d.files; i.dispatchEvent(new Event('change', { bubbles: true }));
+      const said = document.getElementById('upWin').innerText;
+      up = keep; showUpload();
+      return said;
+    })()`);
+    check('another file under the name of a backup that is here is not passed over in silence', /Upload failed/.test(clash) && /app-one_1700000100\.tar\.gz\.age is already here/.test(clash), clash);
     await browser.click('[data-act="up-look"]');
     check('Look inside opens the files', await browser.evalJs(`drawer === 'inspect' && ins.file === 'app-one_1700000100.tar.gz.age'`));
     await browser.evalJs(`closeDrawer(); pick('junk_1700000100.tar.gz', 'this is no archive')`);
