@@ -5231,6 +5231,19 @@ test "a_dumped_data_folder_keeps_what_people_put_there" {
         }
         assert std.sys.Fs.read_text("${root}/new-pg/postgresql.conf")? == "saved pg/postgresql.conf" && std.sys.Fs.read_text("${root}/new-pg/conf.d/tls.conf")? == "saved pg/conf.d/tls.conf"
         assert ddd.posix.stat_meta_ids("${root}/new-pg/server.key").mode == 0o600u32
+        // A link takes the place of the new server's file, and what is mounted in the data folder is not written to.
+        for d in ["conf/certs", "conf/conf.d/ours", "conf/conf.d/mine", "at/certs", "at/conf.d/ours"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        for f in ["certs/x", "conf.d/ours/x", "conf.d/mine/x", "set.conf"] { std.sys.write_text("${root}/conf/${f}", "saved")? }
+        for f in ["certs/x", "conf.d/ours/x", "set.conf", "ca.pem"] { std.sys.write_text("${root}/at/${f}", "there")? }
+        let at = std.sys.command("/bin/sh")
+        for a in ["-c", "cd \"$$1\" && ln -s /etc/ssl/ca.pem conf/ca.pem && at=$$(cd at && pwd -P) && for m in '' /certs /conf.d/ours /set.conf; do echo \"1 2 0:1 / $$at$$m rw - ext4 disk rw\"; done > mounts", "sh", root.clone()] { std.sys.arg(mut at, a) }
+        assert std.sys.Process.run_status(at)?.status is std.sys.Exit.Code { code: 0u8 }
+        let put = std.sys.command("/bin/sh")
+        for a in ["-c", ddd.orchestrator.script_text(ddd.restore.DB_CONF_SCRIPT), "sh", "postgres", "${root}/conf", "${root}/at", "${root}/mounts"] { std.sys.arg(mut put, a) }
+        assert std.sys.Process.run_status(put)?.status is std.sys.Exit.Code { code: 0u8 }
+        for f in ["certs/x", "conf.d/ours/x", "set.conf"] { assert std.sys.Fs.read_text("${root}/at/${f}")? == "there" }
+        assert std.sys.Fs.read_text("${root}/at/conf.d/mine/x")? == "saved"
+        assert std.sys.stat_meta(std.os.lstat("${root}/at/ca.pem")?).kind is std.sys.FileKind.Symlink
         // Folders of databases that the dump made are left alone, and empty ones would be taken for a database.
         assert std.sys.Fs.read_text("${root}/new-my/certs/x.pem")? == "saved my/certs/x.pem"
         assert !ddd.worker.is_present("${root}/new-my/shop/stray") && !ddd.worker.is_present("${root}/new-my/empty")

@@ -2142,6 +2142,39 @@ pub const DB_CONF_SCRIPT: str = r#"
 dir="$3"
 [ "$1" = mongodb ] && exit 0
 own=$(stat -c %u:%g "$dir") || exit 1
+real=$(cd "$dir" && pwd -P) || exit 1
+mounts="${4:-/proc/self/mountinfo}"
+# Is something mounted at this place or, with "/" at the end, below it? That has a backup of its own, or is the host's and
+# cannot be written to. It can be on the same disk, so only this list tells.
+mounted() {
+  while read -r _ _ _ _ at _; do
+    case "$1" in
+      */) case "$at" in "$1"*) return 0;; esac;;
+      *) [ "$at" = "$1" ] && return 0;;
+    esac
+  done < "$mounts"
+  return 1
+}
+# put <from> <to> <the same place, as the list of mounts has it>
+put() {
+  mounted "$3" && return 0
+  if [ -L "$1" ]; then
+    # Not every cp replaces a file by a link.
+    ln -sfn "$(readlink "$1")" "$2" || return 1
+  elif [ -d "$1" ] && mounted "$3/"; then
+    for e in "$1"/* "$1"/.[!.]*; do
+      [ -e "$e" ] || [ -L "$e" ] || continue
+      ( put "$e" "$2/${e##*/}" "$3/${e##*/}" ) || return 1
+    done
+    return 0
+  elif [ -f "$1" ] && [ -f "$2" ]; then
+    cat "$1" > "$2"
+    return
+  else
+    cp -a "$1" "${2%/*}/" || return 1
+  fi
+  [ "$(stat -c %u "$1")" = 0 ] || chown -hR "$own" "$2"
+}
 for f in "$2"/* "$2"/.[!.]*; do
   [ -e "$f" ] || [ -L "$f" ] || continue
   to="$dir/${f##*/}"
@@ -2150,12 +2183,7 @@ for f in "$2"/* "$2"/.[!.]*; do
     [ -e "$to" ] && continue
     [ -n "$(ls -A "$f")" ] || continue
   fi
-  if [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$to" ]; then
-    cat "$f" > "$to" || exit 1
-  else
-    cp -a "$f" "$dir/" || exit 1
-    [ "$(stat -c %u "$f")" = 0 ] || chown -hR "$own" "$to" || exit 1
-  fi
+  put "$f" "$to" "$real/${f##*/}" || exit 1
   echo changed
 done
 "#
