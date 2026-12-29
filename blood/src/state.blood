@@ -207,6 +207,8 @@ pub struct AppState {
     put_off: Option<Vec<str>>, // someone was at work in the backup folder when DDD started: what may be left over, for later
     owed: Vec<ddd.hooks.Owed>, // commands that backups still owe which were cut off
     stopping: bool, // DDD was told to stop, so nothing new begins
+    notes_due: u64, // when to look again at restores that were cut off and could not be ended yet
+    notes_said: Vec<str>, // what the log says about these already
     looking: u64, // requests that have a container look at something right now, see `take_turn` in `server.blood`
     mount_sizes: Map<str, str>, // short-lived cache: target -> "<epoch>\n<json>"
 }
@@ -240,6 +242,8 @@ pub fn AppState.empty() -> AppState {
         put_off: .None,
         owed: [],
         stopping: false,
+        notes_due: 0u64,
+        notes_said: [],
         looking: 0u64,
         mount_sizes: Map.new<str, str>(),
     }

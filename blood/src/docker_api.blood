@@ -957,6 +957,15 @@ pub fn remove_helper(sock_path: str, id: str) needs { std.sys.Net } {
     let _ = try { let _ = delete_req(sock_path, "/containers/${url_encode_segment(id)}?force=1&v=1")? } catch { _ => () }
 }
 
+/// The same, but says whether it is gone for sure. A worker that may still write has to be, before its work is undone.
+pub fn remove_for_sure(sock_path: str, id: str) -> bool needs { std.sys.Net } {
+    for _ in 0u64..3u64 {
+        let status = try { delete_req(sock_path, "/containers/${url_encode_segment(id)}?force=1&v=1")?.status } catch { _ => 0u64 }
+        if (status >= 200u64 && status < 300u64) || status == 404u64 { return true }
+    }
+    false
+}
+
 /// Split a Docker image reference into `(fromImage, tag)` for `POST /images/create`.
 /// Preserves registry ports (`localhost:5000/repo:tag`) and digests (`repo@sha256:...`).
 pub fn parse_image_repo_tag(image: str) -> (str, str) {

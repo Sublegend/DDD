@@ -106,6 +106,10 @@ pub struct RestoreJobSpec {
     hold: Vec<str> = [], // folders whose old contents stay set aside until a second job with `finish` or `undo`
     loading: str = "",   // one of these: when it held anything, make an empty folder in it for a database to fill
     only_move: bool = false, // with `finish`: put the new in its place, but keep the old
+    look: bool = false,  // change nothing; say what is in the places of a restore that was cut off
+    since: i64 = 0i64,   // with `look`: when a restore was last seen at work there, in nanoseconds since 1970
+    after: u64 = 0u64,   // with `undo` and `look`: old contents with a smaller number are not from this restore
+    note: str = "",      // the note of this restore, see `HalfDone`
     finish: Vec<Aside> = [], // unpack nothing; the restore worked, so these old contents can go
 }
 
@@ -126,6 +130,16 @@ pub struct RestoreWorkerOutput {
     held: Vec<Aside> = [],
     loading: bool = false, // the folder for the database was made
     stuck: bool = false,   // it failed, and not all old contents could be put back
+    seen: Vec<Seen> = [],  // the answer to `look`
+}
+
+/// What is in a place that a restore was filling when it was cut off.
+@derive(std.Json)
+pub struct Seen {
+    place: str,
+    old: bool = false,   // old contents are set aside there
+    empty: bool = false, // there is nothing beside them
+    newer: bool = false, // something beside them was written after the restore was cut off
 }
 
 /// The lines of `checksums.sha256`. They wait in a file next to the archive: with a million files they are 100 MB, and
@@ -1057,6 +1071,89 @@ fn delete_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
+/// The error when undoing would cost what somebody wrote after the restore was cut off. ECANCELED
+const NEWER: i32 = 125i32
+
+/// A restore gives its marks a new time every few seconds. What changed this much later is not its work.
+const SETTLED_NS: i64 = 60000000000i64
+
+/// When the restore that set these old contents aside was last seen at work, by the clock of the disk they are on.
+fn mark_of(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.lstat(path)?
+    // The time of an old file is the one it had before.
+    if s.kind is std.sys.FileKind.Dir && s.modified.ns > s.changed.ns { s.modified.ns } else { s.changed.ns }
+}
+
+fn is_mark(name: str) -> bool { is_aside(name) || name.starts_with(FILE_OLD) || name.starts_with(FILE_NONE) }
+
+/// Is there a file that changed after `mark`? No program can choose the change time. Folders do not count: theirs changes
+/// with what is deleted in them, also by an undo that was cut off.
+pub fn has_newer(dir: str, mark: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let todo = [dir.clone()].to_vec()
+    while !todo.is_empty() {
+        let at = try { todo.pop()? } catch { _ => break }
+        for e in std.sys.Fs.list_lossless(at)?.entries {
+            if is_mark(e.name) { continue }
+            let s = std.sys.Fs.lstat("${at}/${e.name}")?
+            if s.kind is std.sys.FileKind.Dir { todo.push("${at}/${e.name}") } else if s.changed.ns > mark + SETTLED_NS { return true }
+        }
+    }
+    false
+}
+
+/// The number in the name of a folder with old contents. It counts from the start of the computer.
+fn number_of(name: str) -> u64 {
+    for p in [ASIDE_MOVING, ASIDE_PREVIOUS] { if name.starts_with(p) { let n: view str = name[p.len()..name.len()]; return std.text.parse_u64(n) ?? 0u64 } }
+    0u64
+}
+
+/// Look at a place without changing it. `since`: as in the job.
+fn look_at(t: ddd.tar_gzip.ExtractTarget, since: i64, after: u64) -> Seen needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Seen { place: t.dest_dir.clone() }
+    let mark = since
+    if t.single_file {
+        for what in [FILE_OLD, FILE_NONE] {
+            if !is_present(beside(t.dest_dir, what)) { continue }
+            out.old = true
+            let m = mark_of(beside(t.dest_dir, what))?
+            if m > mark { mark = m }
+        }
+        out.empty = !is_present(t.dest_dir)
+        out.newer = !out.empty && std.sys.Fs.lstat(t.dest_dir)?.changed.ns > mark + SETTLED_NS
+        return out
+    }
+    let names = names_in(t.dest_dir)?
+    out.empty = true
+    for n in names {
+        if !is_aside(n) { out.empty = false; continue }
+        if !(n.starts_with(ASIDE_MOVING) || n.starts_with(ASIDE_PREVIOUS)) || number_of(n) < after || !is_folder_at("${t.dest_dir}/${n}") { continue }
+        out.old = true
+        let m = mark_of("${t.dest_dir}/${n}")?
+        if m > mark { mark = m }
+        // These go back among the others, and none of them may be replaced.
+        if n.starts_with(ASIDE_MOVING) { for o in names_in("${t.dest_dir}/${n}")? { out.newer = out.newer || (o != KEEP_LIST && names.contains(o)) } }
+    }
+    out.newer = out.newer || has_newer(t.dest_dir, mark)?
+    out
+}
+
+/// Note what is about to be set aside, before anything is touched. After a power cut, a folder that is empty then is not
+/// the one that was filled: its drive is missing.
+fn begin_note(job: RestoreJobSpec) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, ddd.posix.PosixPerm } {
+    if job.note.is_empty() { return true }
+    let known: Option<ddd.restore.HalfDone> = try { .Some(std.json.decode<ddd.restore.HalfDone>(std.sys.Fs.read_text(job.note)?)?) } catch { _ => .None }
+    let .Some(n) = known else { return false }
+    n.begun = true
+    for t in job.targets {
+        let holds = if t.single_file { is_present(t.dest_dir) } else { t.replace_existing && (try { !names_in(t.dest_dir)?.is_empty() } catch { std.sys.IoError { .. } => true }) }
+        if holds { n.had.push(t.dest_dir.clone()) }
+    }
+    let was = ddd.posix.stat_meta_ids(job.note)
+    if !ddd.state.atomic_write_text(job.note, std.json.encode(n)) { return false }
+    let _ = ddd.posix.apply_metadata(job.note, was.uid, was.gid, was.mode, ddd.posix.now_epoch_secs(), false)
+    true
+}
+
 /// Everything in this place is on the disk. One that the archive had nothing for may not exist.
 fn is_on_disk(path: str) -> bool needs { std.sys.Fs, ddd.posix.PosixPerm } {
     let at = path.clone()
@@ -1069,6 +1166,8 @@ fn is_on_disk(path: str) -> bool needs { std.sys.Fs, ddd.posix.PosixPerm } {
 
 fn move_back(dir: str, moving: str) needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
     if is_present("${dir}/${moving}/${KEEP_LIST}") { delete_path("${dir}/${moving}/${KEEP_LIST}")? }
+    // The restore put nothing beside them yet, so this is somebody else's.
+    for n in names_in("${dir}/${moving}")? { if is_present("${dir}/${n}") { fail std.sys.io_of(NEWER, dir) } }
     for n in names_in("${dir}/${moving}")? { std.sys.Fs.rename("${dir}/${moving}/${n}", "${dir}/${n}")? }
     copy_owner("${dir}/${moving}", dir)
     std.sys.Fs.remove_tree("${dir}/${moving}")?
@@ -1089,7 +1188,7 @@ fn beside(path: str, what: str) -> str {
 }
 
 fn set_aside_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let _ = recover_file(path)?
+    let _ = recover_file(path, true)?
     if !is_present(path) {
         std.sys.Fs.close_quiet(std.sys.Fs.open(beside(path, FILE_NONE), std.sys.OpenHow.CreateNew)?)
     } else {
@@ -1098,9 +1197,13 @@ fn set_aside_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-/// Returns whether an old file was put back.
-fn recover_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Returns whether an old file was put back. `careful`: not when the one in its place changed since then.
+fn recover_file(path: str, careful: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let back = is_present(beside(path, FILE_OLD))
+    if careful {
+        let s = look_at(ddd.tar_gzip.ExtractTarget { arc_prefix: "", dest_dir: path.clone(), single_file: true }, 0i64, 0u64)?
+        if s.old && s.newer { fail std.sys.io_of(NEWER, path) }
+    }
     if back { std.sys.Fs.rename(beside(path, FILE_OLD), path)? }
     if is_present(beside(path, FILE_NONE)) {
         if !back && is_present(path) { std.sys.Fs.remove(path)? }
@@ -1109,14 +1212,16 @@ fn recover_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError 
     back
 }
 
-/// Finish what a killed restore left. Returns whether old contents were put back.
-fn recover(dir: str) -> bool needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
+/// Finish what a killed restore left. Returns whether old contents were put back. `careful`: not when something beside
+/// them changed since then. `after`: as in the job.
+fn recover(dir: str, careful: bool, after: u64 = 0u64) -> bool needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
     let back = false
     for n in names_in(dir)? {
         // Anything else may be gone by now: putting old files back deletes what is beside them.
         if !(n.starts_with(ASIDE_TRASH) || n.starts_with(ASIDE_KEEPING) || n.starts_with(ASIDE_MOVING) || n.starts_with(ASIDE_PREVIOUS)) { continue }
         // The application can put anything here. A link with such a name would lead into other folders.
         if !(std.sys.Fs.lstat("${dir}/${n}")?.kind is std.sys.FileKind.Dir) { continue }
+        if (n.starts_with(ASIDE_MOVING) || n.starts_with(ASIDE_PREVIOUS)) && number_of(n) < after { continue }
         if n.starts_with(ASIDE_TRASH) { std.sys.Fs.remove_tree("${dir}/${n}")? }
         if n.starts_with(ASIDE_KEEPING) { std.sys.Fs.remove_tree("${dir}/${bring_over(dir, n)?}")? }
         if n.starts_with(ASIDE_MOVING) {
@@ -1124,6 +1229,7 @@ fn recover(dir: str) -> bool needs { std.sys.Clock, std.os.Libc, ddd.posix.Posix
             back = true
         }
         if n.starts_with(ASIDE_PREVIOUS) {
+            if careful && has_newer(dir, mark_of("${dir}/${n}")?)? { fail std.sys.io_of(NEWER, dir) }
             let had = !names_in("${dir}/${n}")?.is_empty()
             put_back(dir, n)?
             back = back || had
@@ -1140,7 +1246,7 @@ pub fn is_aside(rel: str) -> bool {
 /// Returns the name of the folder that now holds the old contents, empty when there were none. Either all of them are in
 /// it, or none. `mark_empty`: when there were none, an empty folder says so.
 pub fn set_aside(dir: str, mark_empty: bool = false) -> str needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
-    let _ = recover(dir)?
+    let _ = recover(dir, true)?
     let old = names_in(dir)?
     if old.is_empty() && !mark_empty { return "" }
     let id = std.perf.now_ns()
@@ -1244,6 +1350,12 @@ fn note_kept(t: ddd.tar_gzip.ExtractTarget, old: str) needs { std.sys.Fs } fails
     if kept.is_empty() { return }
     std.sys.Fs.close_quiet(std.sys.Fs.open("${old}/${KEEP_LIST}", std.sys.OpenHow.CreateNew)?)
     if !ddd.orchestrator.write_file("${old}/${KEEP_LIST}", std.json.encode(kept)) { fail std.sys.io_of(28i32, old) }
+}
+
+fn not_set_aside(kind: std.sys.IoKind, what: str, where: str) -> str {
+    let is_newer = match kind { .Other { code } => code == NEWER, _ => false }
+    if !is_newer { return "The old ${what} could not be set aside" }
+    "An earlier restore was cut off, and what is there now changed after that: the ${what}. Older ones are still beside it, under a name that begins with ${where}. Keep one of the two, delete or move the other, and restore again"
 }
 
 fn is_folder_at(path: str) -> bool needs { std.sys.Fs } {
@@ -1543,13 +1655,22 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
         }
     }
 
+    if job.look {
+        let out = RestoreWorkerOutput { ok: true, checksum_mismatches: [], missing_checksums: [] }
+        for t in job.targets {
+            let s = try { look_at(t, job.since, job.after)? } catch { std.sys.IoError { .. } => { out.ok = false; break } }
+            out.seen.push(s)
+        }
+        return out
+    }
+
     if job.undo {
         let out = RestoreWorkerOutput { ok: true, checksum_mismatches: [], missing_checksums: [] }
         // The last one first: it may lie in a folder that was set aside before it.
         for i in 0u64..job.targets.len() {
             let t = job.targets[job.targets.len() - 1u64 - i]
             if !t.replace_existing && !t.mark_empty && !t.single_file { continue }
-            let back = try { if t.single_file { recover_file(t.dest_dir)? } else { recover(t.dest_dir)? } } catch {
+            let back = try { if t.single_file { recover_file(t.dest_dir, false)? } else { recover(t.dest_dir, false, job.after)? } } catch {
                 std.sys.IoError { .. } => {
                     out.ok = false
                     false
@@ -1580,6 +1701,7 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
             out.error = "The restored files could not be written to the disk"
             return out
         }
+        if !job.note.is_empty() { ddd.posix.touch(job.note) }
         if job.only_move { return out }
         for a in job.finish {
             let left = try { drop_old(a)? } catch {
@@ -1619,20 +1741,18 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
 
     let warnings = Vec.new<str>()
     let asides = Vec.new<Aside>()
-    let problem = ""
+    let problem = if begin_note(job) { "" } else { "The note about this restore could not be written, so nothing was changed. Is the backup folder writable?" }
     for t in job.targets {
+        if !problem.is_empty() { break }
         let nothing = t.mark_empty && !t.replace_existing && (try { names_in(t.dest_dir)?.is_empty() } catch { std.sys.IoError { .. } => false })
         if t.single_file {
-            let done = try { set_aside_file(t.dest_dir)?; true } catch { std.sys.IoError { .. } => false }
-            if !done {
-                problem = "The old file for ${t.arc_prefix} could not be set aside"
-                break
-            }
+            problem = try { set_aside_file(t.dest_dir)?; "" } catch { std.sys.IoError { kind, .. } => not_set_aside(kind, "file for ${t.arc_prefix}", FILE_OLD) }
+            if !problem.is_empty() { break }
             asides.push(Aside { dir: t.dest_dir.clone(), name: FILE_OLD.clone() })
         } else if t.replace_existing || nothing {
             let name = try { set_aside(t.dest_dir, t.mark_empty)? } catch {
-                std.sys.IoError { .. } => {
-                    problem = "The old contents of ${t.arc_prefix} could not be set aside"
+                std.sys.IoError { kind, .. } => {
+                    problem = not_set_aside(kind, "contents of ${t.arc_prefix}", ASIDE_PREVIOUS)
                     break
                 }
             }
@@ -1656,19 +1776,23 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
         if !made { problem = "The folder ${t.make} for ${t.arc_prefix} could not be made" }
     }
 
+    let pulse = Vec.new<str>()
+    if !job.note.is_empty() { pulse.push(job.note.clone()) }
+    for a in asides { if a.name != FILE_OLD { pulse.push("${a.dir}/${a.name}") } }
+
     // The unchanged files first: the newer archive then sets owner, mode and time of every folder.
     let from_base: u64 = 0u64
     let from_base_bytes: u64 = 0u64
     let from_base_verified: u64 = 0u64
     if problem.is_empty() && !wanted.is_empty() {
-        let b = ddd.tar_gzip.read_base(ddd.tar_gzip.whole(job.base_path), base_sha, wanted, targets.clone(), job.apply_permissions)
+        let b = ddd.tar_gzip.read_base(ddd.tar_gzip.whole(job.base_path), base_sha, wanted, targets.clone(), job.apply_permissions, pulse)
         if !b.ok { problem = "The full backup could not be used: ${b.error}" }
         from_base = b.extracted_files
         from_base_bytes = b.extracted_bytes
         from_base_verified = wanted.len()
         for w in b.warnings { warnings.push(w.clone()) }
     }
-    let scan = if problem.is_empty() { ddd.tar_gzip.scan_or_extract_archive(job.archive_path, move targets, false, job.apply_permissions) } else { ddd.tar_gzip.scan_failure(problem) }
+    let scan = if problem.is_empty() { ddd.tar_gzip.scan_or_extract_archive(job.archive_path, move targets, false, job.apply_permissions, pulse) } else { ddd.tar_gzip.scan_failure(problem) }
     if job.base_path.is_empty() && scan.base_files > 0u64 && problem.is_empty() { problem = "The archive needs the full backup ${scan.base_archive}" }
     if !problem.is_empty() {
         scan.ok = false
@@ -1702,7 +1826,7 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
             let left = try { drop_old(a)? } catch { std.sys.IoError { .. } => "Old files are still in ${a.name} and can be deleted" }
             if !left.is_empty() { warnings.push(left) }
         } else {
-            let _ = try { if a.name == FILE_OLD { let _ = recover_file(a.dir)? } else { put_back(a.dir, a.name)? } } catch {
+            let _ = try { if a.name == FILE_OLD { let _ = recover_file(a.dir, false)? } else { put_back(a.dir, a.name)? } } catch {
                 std.sys.IoError { .. } => { stuck = true; scan.error = "${scan.error}. The old files could not be put back; they are in ${a.name}${if a.name == FILE_OLD { "* beside the file" } else { " inside the volume" }}" }
             }
         }

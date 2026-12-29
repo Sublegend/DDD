@@ -41,6 +41,19 @@ pub fn cannot_sync(kind: std.sys.IoKind) -> bool {
     }
 }
 
+/// Set the modification time to now, by the clock of the disk it is on.
+pub fn touch(path: str) needs { PosixPerm } {
+    provide { Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch { _ => return }
+        let times = std.os.FileTimes {
+            access: std.os.Timespec { sec: 0i64, nsec: std.os.UTIME_OMIT },
+            modified: std.os.Timespec { sec: 0i64, nsec: std.os.UTIME_NOW },
+        }
+        // AT_FDCWD, AT_SYMLINK_NOFOLLOW
+        let _ = try { PosixPerm.utimensat(-100i32, cpath, mut times, 256i32)? } catch { _ => 0i32 }
+    }
+}
+
 fn u64_at(b: [u8], at: u64) -> u64 {
     let v = 0u64
     for i in 0u64..8u64 { v = v | (b[at + i].to_u64() << (i * 8u64)) }

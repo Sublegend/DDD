@@ -5915,6 +5915,191 @@ test "only_labelled_containers_are_workers" {
     assert ddd.docker_api.owner_of(made) == "me" && body.to_str()?.contains("\"ddd.worker\":\"true\"")
 }
 
+test "what_was_used_after_a_restore_was_cut_off_is_not_undone" {
+    let places = ["data", "/srv/web", "/srv/one/app.conf"].to_vec()
+    for (mount, hit) in [
+        (r#"{"Type":"volume","Name":"data","RW":true}"#, "data"), (r#"{"Type":"volume","Name":"data2","RW":true}"#, ""),
+        (r#"{"Type":"volume","Name":"data","RW":false}"#, ""), // It can only read it
+        (r#"{"Type":"bind","Source":"/srv/web","RW":true}"#, "/srv/web"), (r#"{"Type":"bind","Source":"/srv/web/sub","RW":true}"#, "/srv/web"),
+        (r#"{"Type":"bind","Source":"/srv/web2","RW":true}"#, ""), (r#"{"Type":"bind","Source":"/srv/one","RW":true}"#, "/srv/one/app.conf"),
+        (r#"{"Type":"bind","Source":"/srv/one/other","RW":true}"#, ""), (r#"{"Type":"bind","Source":"/","RW":true}"#, ""),
+    ] {
+        let found = ddd.restore.writes_to(std.json.Value.parse("{\"Mounts\":[${mount}]}")?, places)
+        assert found == (if hit.is_empty() { Vec.new<str>() } else { [hit.clone()].to_vec() })
+    }
+    for (at, secs) in [("2026-12-29T10:00:00.123456789Z", 1798538400u64), ("0001-01-01T00:00:00Z", 0u64)] {
+        assert ddd.restore.last_start(std.json.Value.parse("{\"State\":{\"StartedAt\":\"${at}\"}}")?) == .Some(secs)
+    }
+    assert ddd.restore.last_start(std.json.Value.parse(r#"{"message":"no such container"}"#)?) is .None
+
+    let note = ddd.restore.HalfDone { target: "web", archive: "", live: true, binds: [], folders: [], created: ["new"], had: ["/dst/vol_0"].to_vec(), tracked: true, begun: true }
+    let sources = ["data", "new"].to_vec()
+    let old = ddd.worker.Seen { place: "/dst/vol_0", old: true }
+    let new = ddd.worker.Seen { place: "/look/vol_1" }
+    let next: fn(ddd.restore.Found) -> str = { f => match ddd.restore.next_step([f.clone()].to_vec()) { .Go => "go", .Keep => "keep", .Wait { why } => why.clone() } }
+
+    // Cut off, and nobody touched it: undo it.
+    assert next(ddd.restore.judge(note, [old.clone(), new.clone()].to_vec(), sources, [], "n")) == "go"
+    // A container ran with it, or left only its files behind.
+    let ran = ddd.restore.judge(note, [old.clone(), new.clone()].to_vec(), sources, [("shop", "data")].to_vec(), "n")
+    assert ran.old && next(ran).contains("'shop'") && next(ran).contains(".ddd-previous-*")
+    let changed = old.clone()
+    changed.newer = true
+    let by_time = ddd.restore.judge(note, [changed.clone(), new.clone()].to_vec(), sources, [], "n")
+    assert next(by_time).contains("'data' changed after")
+    // Times say nothing while a database is loaded, or once DDD itself has begun to put things back. Containers do.
+    let loads = note.clone()
+    loads.loading = true
+    let undoes = note.clone()
+    undoes.undoing = true
+    for n in [loads, undoes] {
+        assert next(ddd.restore.judge(n, [changed.clone(), new.clone()].to_vec(), sources, [], "n")) == "go"
+        assert next(ddd.restore.judge(n, [changed.clone(), new.clone()].to_vec(), sources, [("shop", "data")].to_vec(), "n")).contains("'shop'")
+    }
+    // A new volume that is in use stays also when nothing old waits any more, and so the user can decide: without the old files,
+    // the new ones are kept; without the new ones, the old ones come back.
+    let taken = new.clone()
+    taken.newer = true
+    let decided = ddd.worker.Seen { place: "/dst/vol_0" }
+    assert next(ddd.restore.judge(note, [old.clone(), taken.clone()].to_vec(), sources, [], "n")).contains("'new' changed")
+    assert next(ddd.restore.judge(note, [decided.clone(), taken.clone()].to_vec(), sources, [], "n")) == "keep"
+    assert next(ddd.restore.judge(note, [decided.clone(), new.clone()].to_vec(), sources, [("shop", "data")].to_vec(), "n")) == "keep"
+    let cleared = old.clone()
+    cleared.empty = true
+    assert next(ddd.restore.judge(note, [cleared.clone(), new.clone()].to_vec(), sources, [("shop", "data")].to_vec(), "n")) == "go"
+
+    // One service of a stack that has to wait holds all of them.
+    assert ddd.restore.next_step([ddd.restore.Found { old: true }, ddd.restore.Found { used: "x" }].to_vec()) is .Wait { .. }
+    assert ddd.restore.next_step([ddd.restore.Found {}, ddd.restore.Found { waits: "drive" }].to_vec()) is .Wait { .. }
+    assert ddd.restore.next_step([ddd.restore.Found {}, ddd.restore.Found { old: true }].to_vec()) is .Go
+}
+
+test "a_drive_that_is_not_mounted_keeps_its_note" {
+    let at: fn(str, bool) -> Vec<ddd.worker.PathState> = { state, lost => [ddd.worker.PathState { path: "/mnt/usb/photos", state: state.clone(), lost: lost }].to_vec() }
+    let photos = ["data", "/mnt/usb/photos"].to_vec()
+    assert ddd.restore.missing_drive(photos, at("missing", false), "NOTE").contains("/mnt/usb/photos") && ddd.restore.missing_drive(photos, at("missing", false), "NOTE").contains("NOTE")
+    // Docker Desktop keeps it in memory, or nobody could look.
+    assert !ddd.restore.missing_drive(photos, at("empty", true), "").is_empty() && !ddd.restore.missing_drive(photos, [], "").is_empty()
+    for state in ["used", "empty"] { assert ddd.restore.missing_drive(photos, at(state, false), "").is_empty() }
+    assert ddd.restore.missing_drive(["data"].to_vec(), [], "").is_empty()
+
+    // The folder it is mounted on is there, but it is empty although it held files.
+    let note = ddd.restore.HalfDone { target: "web", archive: "", live: false, binds: [], folders: [], created: [], had: ["/dst/vol_0"].to_vec(), tracked: true, begun: true }
+    let empty = ddd.worker.Seen { place: "/dst/vol_0", empty: true }
+    assert ddd.restore.judge(note, [empty.clone()].to_vec(), ["/mnt/usb"].to_vec(), [], "NOTE").waits.contains("/mnt/usb")
+    note.had = []
+    assert ddd.restore.judge(note, [empty.clone()].to_vec(), ["/mnt/usb"].to_vec(), [], "NOTE").waits.is_empty()
+}
+
+fn whole_folder(at: str) -> ddd.tar_gzip.ExtractTarget { ddd.tar_gzip.ExtractTarget { arc_prefix: "", dest_dir: at.clone(), replace_existing: true } }
+
+test "a_worker_looks_before_old_files_go_back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_look")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for d in ["a/.ddd-previous-9/sub", "b/.ddd-previous-5", "c/deep", "d", "m/.ddd-moving-9"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        for f in ["a/.ddd-previous-9/old", "a/new", "c/deep/x", "d/.ddd-file-old-app.conf", "d/app.conf", "m/.ddd-moving-9/x", "m/x"] { std.sys.write_text("${root}/${f}", f)? }
+        let conf = ddd.tar_gzip.ExtractTarget { arc_prefix: "", dest_dir: "${root}/d/app.conf", single_file: true }
+        let look = ddd.worker.RestoreJobSpec { archive_path: "", targets: [whole_folder("${root}/a"), whole_folder("${root}/b"), whole_folder("${root}/c"), conf.clone(), whole_folder("${root}/m")], look: true, after: 7u64 }
+        let r = restore_with(root, look)
+        assert r.ok && r.seen.len() == 5u64
+        // In "b" is something of an earlier restore, which is not this one's to undo.
+        assert r.seen[0u64].old && !r.seen[0u64].empty && !r.seen[0u64].newer
+        assert !r.seen[1u64].old && r.seen[1u64].empty
+        assert !r.seen[2u64].old && r.seen[2u64].newer && r.seen[3u64].old && !r.seen[3u64].newer
+        // Both are called x, and only one can stay.
+        assert r.seen[4u64].old && r.seen[4u64].newer
+        // A restore that was at work until now wrote it itself.
+        look.since = std.sys.Fs.lstat("${root}/c/deep/x")?.changed.ns
+        assert !restore_with(root, look).seen[2u64].newer
+        look.targets.push(whole_folder("${root}/none"))
+        assert !restore_with(root, look).ok
+
+        let written = std.sys.Fs.lstat("${root}/a/new")?.changed.ns
+        assert ddd.worker.has_newer("${root}/a", written - 61000000000i64)? && !ddd.worker.has_newer("${root}/a", written - 59000000000i64)?
+        // Nothing but what an unfinished restore set aside
+        std.sys.Fs.remove("${root}/a/new")?
+        assert !ddd.worker.has_newer("${root}/a", 0i64)?
+        std.sys.write_text("${root}/a/new", "new")?
+
+        // Undoing leaves alone what is not from this restore.
+        let undo = ddd.worker.RestoreJobSpec { archive_path: "", targets: [whole_folder("${root}/a"), whole_folder("${root}/b")], undo: true, after: 7u64 }
+        assert restore_with(root, undo).ok
+        assert std.sys.Fs.read_text("${root}/a/old")?.ends_with("old") && !std.sys.Fs.exists("${root}/a/new")? && std.sys.Fs.exists("${root}/b/.ddd-previous-5")?
+
+        // No restore replaces a file that somebody wrote beside old ones on their way.
+        assert (try { let _ = ddd.worker.set_aside("${root}/m")?; false } catch { std.sys.IoError { .. } => true })
+        assert std.sys.Fs.read_text("${root}/m/x")? == "m/x" && std.sys.Fs.read_text("${root}/m/.ddd-moving-9/x")? == "m/.ddd-moving-9/x"
+    }
+}
+
+test "a_worker_notes_what_it_sets_aside" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_noted")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for d in ["src", "vol", "empty", "bk/.ddd/restoring"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        std.sys.write_text("${root}/src/a.txt", "new")?
+        std.sys.write_text("${root}/vol/a.txt", "old")?
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"web\"}}")?
+        std.sys.write_text("${root}/job.json", std.json.encode(ddd.worker.BackupJobSpec {
+            container_name: "web", output_path: "${root}/web.tar.gz", golden_record_path: "${root}/golden_record.json", backup_timestamp: "2026-12-26T10:00:00Z",
+            mounts: [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/data", kind: "volume" }], host_files: [],
+        }))?
+        assert ddd.worker.run_backup_job("${root}/job.json").ok
+        let path = "${root}/bk/.ddd/restoring/5.json"
+        let job = ddd.worker.RestoreJobSpec { archive_path: "${root}/web.tar.gz", hold: ["${root}/vol"].to_vec(), note: path.clone(), targets: [
+            ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/data", dest_dir: "${root}/vol", replace_existing: true },
+            ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/none", dest_dir: "${root}/empty", replace_existing: true, mark_empty: true },
+            ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/none", dest_dir: "${root}/never/made" },
+        ] }
+        // Without the note nothing is touched.
+        assert !restore_with(root, job).ok && std.sys.Fs.read_text("${root}/vol/a.txt")? == "old" && std.sys.Fs.list("${root}/vol")?.len() == 1u64
+
+        assert !ddd.restore.has_notes("${root}/bk")
+        assert ddd.state.atomic_write_text(path, std.json.encode(ddd.restore.HalfDone { target: "web", archive: "web.tar.gz", live: true, binds: ["v:/dst/vol_0:rw"], folders: [], created: [], tracked: true }))
+        assert ddd.restore.has_notes("${root}/bk")
+        let done = restore_with(root, job)
+        assert done.ok && done.held.len() == 1u64
+        let n = std.json.decode<ddd.restore.HalfDone>(std.sys.Fs.read_text(path)?)?
+        assert n.begun && n.had == ["${root}/vol"].to_vec() && n.binds == ["v:/dst/vol_0:rw"].to_vec()
+        // Nothing else is left beside it.
+        assert std.sys.Fs.list("${root}/bk/.ddd/restoring")?.len() == 1u64
+        // Notes of older versions say none of this.
+        let old = std.json.decode<ddd.restore.HalfDone>("{\"target\":\"a\",\"archive\":\"b\",\"live\":true,\"binds\":[],\"folders\":[],\"created\":[]}")?
+        assert !old.tracked && !old.begun && old.had.is_empty()
+    }
+}
+
+test "a_lost_answer_of_docker_does_not_hide_what_a_worker_did" {
+    let end: fn(i64) -> ddd.restore.WorkerEnd = { code => ddd.restore.WorkerEnd { code: code } }
+    let worked: Option<(bool, bool)> = .Some((true, false))
+    assert ddd.restore.after_worker(end(0i64), worked, false) is .Use
+    // Only the answer to "wait" was lost
+    assert ddd.restore.after_worker(end(-1i64), worked, false) is .Use
+    assert ddd.restore.after_worker(end(137i64), worked, false) is .Undo
+    // It failed and put everything back itself, or could not.
+    assert ddd.restore.after_worker(end(1i64), .Some((false, false)), false) is .Nothing
+    assert ddd.restore.after_worker(end(1i64), .Some((false, true)), false) is .Undo
+    for code in [-1i64, 0i64, 137i64] { assert ddd.restore.after_worker(end(code), .None, false) is .Undo }
+    // The start failed, or only its answer was lost.
+    let start = ddd.restore.WorkerEnd { problem: "timeout" }
+    assert ddd.restore.after_worker(start, .None, false) is .Undo && ddd.restore.after_worker(start, .None, true) is .Nothing
+    start.gone = false
+    assert ddd.restore.after_worker(start, .None, true) is .Undo
+    assert ddd.restore.after_worker(ddd.restore.WorkerEnd { problem: "no image", made: false }, .None, false) is .Nothing
+}
+
+test "a_restore_that_waits_is_logged_once" {
+    let before = Vec.new<str>()
+    let waits = ("restore", false, "web", "Stop it first")
+    assert ddd.server.new_lines([waits.clone()].to_vec(), mut before).len() == 1u64
+    assert ddd.server.new_lines([waits.clone(), ("backup", false, "", "Stop it first")].to_vec(), mut before).len() == 1u64
+    assert ddd.server.new_lines([("restore", false, "web", "Connect its drive")].to_vec(), mut before).len() == 1u64
+    assert ddd.server.new_lines([("restore", true, "web", "done")].to_vec(), mut before).len() == 1u64 && before.is_empty()
+}
+
 test "what_is_written_reaches_the_disk" {
     provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_sync")?
