@@ -769,6 +769,24 @@ echo never
     dind("rm", "-f", "side-ddd", "drill-of-other", "other-ddd")
 
 
+def chaos_not_a_worker():
+    print("\n== Chaos 2i: A Container That Is Only Called Like a Worker ==", flush=True)
+    lab = ["--label", "com.docker.compose.project=ddd", "--label", "com.docker.compose.service=worker"]
+    dind("run", "-d", "--init", "--name", "ddd-worker-1", *lab, "-v", "/data", "alpine:3.19", "sleep", "infinity")
+    dind("volume", "create", "ddd-worker-dump-mine")
+    dind("run", "-d", "--name", "ddd-worker-rs-left-1", "--label", "ddd.worker=true", "--label", "ddd.owner=gone", "alpine:3.19", "sleep", "infinity")
+    dind("volume", "create", "--label", "ddd.owner=gone", "ddd-worker-dump-left")
+    dind("restart", "-t", "1", "ddd")
+    wait("ddd healthy", lambda: api("GET", "/api/health")[1].get("ok"))
+    names = dind("ps", "--format", "{{.Names}}").split()
+    vols = dind("volume", "ls", "-q").split()
+    check("a start leaves service 'worker' of a project 'ddd' alone, and removes a real worker", "ddd-worker-1" in names and "ddd-worker-rs-left-1" not in names, names)
+    check("the same for volumes", "ddd-worker-dump-mine" in vols and "ddd-worker-dump-left" not in vols, vols)
+    check("DDD shows that container", "ddd-worker-1" in json.dumps(api("GET", "/api/containers")[1]))
+    dind("rm", "-fv", "ddd-worker-1")
+    dind("volume", "rm", "ddd-worker-dump-mine")
+
+
 def chaos_port_in_use():
     print("\n== Chaos 2c: Somebody Has the Port ==", flush=True)
     dind("run", "-d", "--name", "port-app", "-p", "9000:80", "-v", "port_vol:/data", "alpine:3.19", "sh", "-c", "echo v1 > /data/ver.txt; sleep infinity")
@@ -972,6 +990,7 @@ def main():
         chaos_stack_of_old_and_new()
         chaos_nested_undone()
         chaos_command_beside()
+        chaos_not_a_worker()
         archives = chaos_hostile_filesystem(secret_key)
         chaos_bitflip_fuzz(archives, secret_key)
         chaos_drive_goes_away()

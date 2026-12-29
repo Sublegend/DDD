@@ -5891,3 +5891,26 @@ test "the_readme_explains_incremental_backups_only" {
         assert std.sys.Fs.read_text(path)? == "mine"
     }
 }
+
+test "only_labelled_containers_are_workers" {
+    for (json, is) in [
+        (r#"{"Names":["/ddd-worker-rs-web-1"],"Labels":{"ddd.worker":"true","ddd.owner":"me"}}"#, true),
+        // DDD may not know its own id.
+        (r#"{"Names":["/ddd-worker-bk-web-1"],"Labels":{"ddd.worker":"true","ddd.owner":""}}"#, true),
+        // Service "worker" of a project called "ddd"
+        (r#"{"Names":["/ddd-worker-1"],"Labels":{"com.docker.compose.project":"ddd","com.docker.compose.service":"worker"}}"#, false),
+        (r#"{"Names":["/ddd-worker-1"],"Labels":{"ddd.worker":"false"}}"#, false),
+        (r#"{"Names":["/ddd-worker-1"],"Labels":null}"#, false), (r#"{"Names":["/ddd-worker-1"]}"#, false),
+        (r#"{"Names":["/web"],"Labels":{"ddd.worker":"true"}}"#, false), (r#"{"Labels":{"ddd.worker":"true"}}"#, false),
+    ] { assert ddd.docker_api.is_worker(std.json.Value.parse(json)?) == is }
+    for (json, is) in [
+        (r#"{"Name":"ddd-worker-dump-1","Labels":{"ddd.worker":"true","ddd.owner":"me"}}"#, true), (r#"{"Name":"ddd-try-1","Labels":{"ddd.owner":"me"}}"#, true),
+        (r#"{"Name":"ddd-worker-dump-1","Labels":null}"#, false), (r#"{"Name":"ddd-worker-dump-1","Labels":{"ddd.owner":""}}"#, false), (r#"{"Name":"data","Labels":{"ddd.owner":"me"}}"#, false),
+    ] { assert ddd.docker_api.is_worker_volume(std.json.Value.parse(json)?) == is }
+
+    // Every worker is made with what makes it one.
+    let body = std.bytes.Bytes.new()
+    ddd.orchestrator.push_worker_container(mut body, ddd.docker_api.SelfMountConfig { self_container_id: "me" }, "probe", "/j", "x", [], [], "", "fast", "")
+    let made = std.json.Value.parse(body.to_str()?)?
+    assert ddd.docker_api.owner_of(made) == "me" && body.to_str()?.contains("\"ddd.worker\":\"true\"")
+}
