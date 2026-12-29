@@ -599,11 +599,14 @@ fn restore(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.
 }
 
 /// Hand a file to the server, which keeps the jobs in memory. Without a server, write it down here.
-fn load_here(ctx: ddd.mcp.McpContext, name: str, text: str, only_look: bool) -> str needs { std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
+pub fn load_here(ctx: ddd.mcp.McpContext, name: str, text: str, only_look: bool) -> str needs { std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
     let dir = ctx.backup_dir.clone()
     let plain = match ddd.config.unpack(name, text) { .Ok(t) => t, .Err(why) => return ddd.config.error_json(why) }
     let here = match ddd.state.read_container_settings(dir) { .Ok(v) => v.clone(), .Err(u) => return ddd.config.error_json(u.why) }
-    let p = match ddd.config.plan(plain, ddd.state.load_schedules(dir), here, ddd.state.load_settings(dir), ddd.posix.now_epoch_secs()) { .Ok(x) => move x, .Err(why) => return ddd.config.error_json(why) }
+    // What is here and cannot be read is not nothing: the plan would say that everything is new.
+    let jobs: Vec<ddd.state.ScheduleItem> = match ddd.state.read_schedules(dir) { .Ok(v) => v.clone(), .Err(u) => if u.aside { [] } else { return ddd.config.error_json(u.why) } }
+    let settings = match ddd.state.read_settings(dir) { .Ok(v) => v.clone(), .Err(u) => if u.aside { ddd.state.AppSettings {} } else { return ddd.config.error_json(u.why) } }
+    let p = match ddd.config.plan(plain, jobs, here, settings, ddd.posix.now_epoch_secs()) { .Ok(x) => move x, .Err(why) => return ddd.config.error_json(why) }
     if only_look { return p.json(false) }
     let (ask, answer) = (ddd.config.hand_over_path(dir), ddd.config.answer_path(dir))
     let _ = try { std.sys.Fs.remove(answer)? } catch { _ => () }

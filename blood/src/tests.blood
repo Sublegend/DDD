@@ -1714,6 +1714,32 @@ test "what_could_not_be_read_at_the_start_is_read_later_and_never_overwritten" {
     }
 }
 
+test "a_file_with_jobs_is_loaded_as_a_whole_or_not_at_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_config_whole")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/.ddd")?
+        let job = ddd.state.ScheduleItem { id: "a", target_kind: "container", target_name: "web", schedule: "6h" }
+        let file = "{\"ddd_config\":1,\"jobs\":[${std.json.encode(job)}],\"settings\":{\"default_keep_last\":3},\"container_settings\":[{\"target\":\"container:web\",\"quiesce_mode\":\"stop\"}]}"
+        let p = match ddd.config.plan(file, [], [], ddd.state.AppSettings {}, 100u64) { .Ok(x) => x.clone(), .Err(_) => { assert false; return } }
+        for name in [ddd.state.SCHEDULES, ddd.state.SETTINGS, ddd.state.CONTAINER_SETTINGS] {
+            let path = "${root}/.ddd/${name}"
+            std.sys.Fs.make_dir_all(path)?
+            assert ddd.config.save(root, p).contains(name)
+            // Asking alone says so too, and does not call everything new.
+            let ctx = ddd.mcp.McpContext { sock_path: "", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.Full, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "cli" }
+            assert ddd.cli.load_here(ctx, "", file, true).contains(name)
+            std.sys.Fs.remove_tree(path)?
+            for other in [ddd.state.SCHEDULES, ddd.state.SETTINGS, ddd.state.CONTAINER_SETTINGS] { assert !std.sys.Fs.exists("${root}/.ddd/${other}")? }
+        }
+        // Damaged jobs are kept aside, so new ones may take their place.
+        std.sys.write_text("${root}/.ddd/${ddd.state.SCHEDULES}", "[{")?
+        assert ddd.config.save(root, p).is_empty() && ddd.state.load_schedules(root).len() == 1u64 && ddd.state.load_settings(root).default_keep_last == 3u64
+        assert ddd.state.load_container_settings(root)[0u64].quiesce_mode == "stop" && std.sys.Fs.exists("${root}/.ddd/schedules.json.damaged")?
+    }
+}
+
 test "nothing_is_deleted_while_it_is_not_known_what_has_to_stay" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_unread_rules")?
