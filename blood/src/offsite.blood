@@ -602,7 +602,11 @@ pub fn Memory.is_mended(mut m: Memory, waiting: Vec<ddd.orchestrator.BackupArchi
 }
 
 /// Is this answer about the size of the one file, and not about the storage?
-fn is_too_large(a: ddd.outbound.Answer) -> bool { a.status == 413u64 || (a.status >= 400u64 && a.status < 500u64 && tag(a.body, "Code") == "EntityTooLarge") }
+/// The end of an upload in parts can fail with the status of a success.
+pub fn is_too_large(a: ddd.outbound.Answer) -> bool {
+    let failed = (a.status >= 400u64 && a.status < 500u64) || (a.is_ok() && a.body.contains("<Error>"))
+    a.status == 413u64 || (failed && tag(a.body, "Code") == "EntityTooLarge")
+}
 
 pub fn Memory.worked(mut m: Memory) {
     m.upload_failed = false
@@ -724,8 +728,13 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
     // This one can fail with the status of a success. And an answer that got lost may have been one: the file tells.
     let bad = !a.is_ok() || a.body.contains("<Error>")
     if settle(p, roots, mut m, it, now_s) { return }
+    if is_too_large(a) {
+        // The parts are still there, and cost money.
+        give_up_half(p, roots, mut m)
+        m.refuse(it.filename, trouble(a, p).0)
+        return
+    }
     if a.status == 404u64 || !bad || (a.status >= 400u64 && a.status < 500u64) { m.half = Half {} }
-    if is_too_large(a) { m.refuse(it.filename, trouble(a, p).0); return }
     let (why, _) = trouble(a, p)
     m.not_sent(if bad { why } else { "${p.address.host} took ${it.filename} but does not have it" }, false, 0u64, now_s)
 }

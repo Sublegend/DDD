@@ -4165,6 +4165,32 @@ test "an_upload_that_gets_no_name_for_lack_of_room_leaves_nothing_there" {
     }
 }
 
+test "an_archive_that_is_too_large_at_the_end_leaves_no_parts_there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let too_large = "<Error><Code>EntityTooLarge</Code><Message>Too much</Message></Error>"
+        for status in ["200 OK", "400 Bad Request"] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.1")?, 0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let p = ddd.offsite.place_of("http://127.0.0.1:${std.sys.Net.local_port(listener)?}", "b", "", "", "k", "s", "")
+            let it = test_archive("big_1700000300.tar.gz", 5u64)
+            let answers = [(status.clone(), too_large.clone()), ("404 Not Found", ""), ("204 No Content", "")].to_vec()
+            let both = std.tasks.for_n_bounded(2u64, 2u64) { (i: u64) -> Vec<str> =>
+                if i == 0u64 { return serve_answers(listener, answers) }
+                let m = ddd.offsite.Memory { half: ddd.offsite.Half { name: it.filename.clone(), size: 5u64, upload_id: "u7", part_bytes: 16777216u64, etags: ["e"].to_vec() } }
+                ddd.offsite.advance(p, tls.TrustStore.new(), mut m, it, 100u64, { (_: u64) -> bool => true })
+                [m.half.name.clone(), m.error.clone(), if m.refused.len() == 1u64 { m.refused[0u64].why.clone() } else { "" }].to_vec()
+            }
+            assert both[1u64][0u64].is_empty() && both[1u64][1u64].is_empty() && both[1u64][2u64].contains("EntityTooLarge")
+            assert both[0u64] == ["POST /b/big_1700000300.tar.gz?uploadId=u7", "HEAD /b/big_1700000300.tar.gz", "DELETE /b/big_1700000300.tar.gz?uploadId=u7"].to_vec()
+        }
+        // A success that only speaks of errors is none.
+        let fine = ddd.outbound.failed("")
+        fine.status = 200u64
+        fine.body = "<CompleteMultipartUploadResult><Code>EntityTooLarge</Code></CompleteMultipartUploadResult>"
+        assert !ddd.offsite.is_too_large(fine)
+    }
+}
+
 test "only_copies_of_this_ddd_are_deleted_offsite" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let m = ddd.offsite.Memory { copies: [ddd.offsite.Copy { name: "web_1700000100.tar.gz", size: 5u64 }, ddd.offsite.Copy { name: "web_1700000200.tar.gz", size: 5u64 }] }
