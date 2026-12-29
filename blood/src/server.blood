@@ -3641,78 +3641,113 @@ fn scheduler_loop(
 }
 
 /// A command that a backup still owes, and how the tries went.
-struct OpenHook {
+pub struct OpenHook {
     owed: ddd.hooks.Owed,
     since: u64,
     next: u64,
     told: bool, // that it has to wait
 }
 
+/// A container that did not come back after its backup, and how the tries went.
+pub struct Down {
+    id: str,
+    since: u64,
+    next: u64,
+}
+
+/// Which of the containers that backups hold are due for another try. Each one has a pace of its own, so that one that
+/// stays down for days does not keep the others waiting. Forgets those that are back.
+pub fn due_to_resume(mut down: Vec<Down>, held: Vec<str>, now_s: u64) -> Vec<str> {
+    down.retain { (d: Down) -> bool => held.contains(d.id) }
+    let out = Vec.new<str>()
+    for id in held {
+        let wait = false
+        // The clock can be put back.
+        for d in down { if d.id == id && now_s < d.next && d.next <= now_s + 120u64 { wait = true } }
+        if !wait { out.push(id.clone()) }
+    }
+    out
+}
+
+/// What backups have left to be done.
+pub struct ToDo {
+    open: Vec<OpenHook>,
+    down: Vec<Down>,
+    next_look: u64,
+}
+
+pub fn ToDo.new() -> ToDo { ToDo { open: [], down: [], next_look: 0u64 } }
+
 /// Put right what backups could not: resume their containers, and run the commands that they still owe.
 fn make_up_for(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.crypt.Keys, ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
-    // In turns: one that stays down must not keep the others in their maintenance mode.
-    let open = Vec.new<OpenHook>()
-    let down = Map.new<str, u64>() // containers that did not come back, and since when
-    let next_look: u64 = 0u64
+    let todo = ToDo.new()
     while true {
-        catch_up(ctx, st_shared)
-        let now_s = ddd.posix.now_epoch_secs()
-        let new = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.hooks.Owed> => std.mem.take(mut st.owed) }
-        // The clock can be put back.
-        if (now_s >= next_look || next_look > now_s + 120u64) && folder_problem(ctx, st_shared).is_empty() {
-            // First, because a command needs its container to run.
-            resume_again(ctx, st_shared, mut down, now_s)
-            for o in ddd.hooks.waiting(ctx.backup_dir) { new.push(o.clone()) }
-            let longest: u64 = 0u64
-            down.for_each { (_: str, since: u64) -> () => if now_s > since + longest { longest = now_s - since } }
-            next_look = now_s + (if down.is_empty() { 5u64 } else { ddd.hooks.pause_after(longest) })
-        }
-        for o in new {
-            let known = false
-            for h in open { if h.owed.container_id == o.container_id { known = true } }
-            if !known { open.push(OpenHook { owed: o.clone(), since: now_s, next: 0u64, told: false }) }
-        }
-        let later = Vec.new<OpenHook>()
-        for h in open {
-            if now_s < h.next && h.next <= now_s + 120u64 { later.push(OpenHook { owed: h.owed.clone(), since: h.since, next: h.next, told: h.told }); continue }
-            match ddd.hooks.make_up(ctx.sock_path, ctx.backup_dir, h.owed) {
-                .Some(bad) => {
-                    state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", h.owed.name, bad.is_empty(), if bad.is_empty() { "Ran the command after a backup, which was still owed" } else { bad.clone() }, ddd.posix.now_epoch_secs())
-                    if !bad.is_empty() { state_tell(st_shared, h.owed.name, false, "DDD could not finish a backup", bad) }
-                    else if h.told { state_tell(st_shared, h.owed.name, true, "DDD finished a backup", "The command after the backup of '${h.owed.name}' has run now.") }
-                }
-                .None => {
-                    let waited = if now_s > h.since { now_s - h.since } else { 0u64 }
-                    let told = h.told
-                    if !told && waited >= 300u64 {
-                        told = true
-                        let text = "The command after the backup of '${h.owed.name}' could not run yet, because the container is not running. DDD runs it as soon as it can"
-                        state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", h.owed.name, false, text, now_s)
-                        state_tell(st_shared, h.owed.name, false, "DDD could not finish a backup", text)
-                    }
-                    later.push(OpenHook { owed: h.owed.clone(), since: h.since, next: now_s + ddd.hooks.pause_after(waited), told: told })
-                }
-            }
-        }
-        open = move later
+        make_up_once(ctx, st_shared, mut todo)
         std.sys.Clock.sleep(std.time.seconds(2i64))
     }
 }
 
-/// Try again to resume the containers that backups left paused or stopped. Says so once for each that stays down, and
-/// again when it is back.
-fn resume_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, mut down: Map<str, u64>, now_s: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let before = std.mem.take(mut down)
-    for (name, err) in ddd.orchestrator.resume_late(ctx.sock_path, ctx.backup_dir) {
-        if !err.is_empty() && !ddd.docker_api.is_gone(err) {
-            let since = before.get_str(name) ?? 0u64
-            down.insert(name.clone(), if since > 0u64 { since } else { now_s })
-            if since > 0u64 { continue }
-        }
-        let text = if err.is_empty() { "Resumed ${name}, which an earlier backup could not" } else { ddd.orchestrator.not_resumed(name, err) }
-        state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", name, err.is_empty(), text, now_s)
-        state_tell(st_shared, name, err.is_empty(), if err.is_empty() { "DDD resumed a container" } else { "DDD could not resume a container" }, text)
+pub fn make_up_once(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, mut todo: ToDo) needs { ddd.crypt.Keys, ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    catch_up(ctx, st_shared)
+    // Without the drive nobody can note that a command has run, and it would run again. All of it waits.
+    if !folder_problem(ctx, st_shared).is_empty() { return }
+    let now_s = ddd.posix.now_epoch_secs()
+    let new = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.hooks.Owed> => std.mem.take(mut st.owed) }
+    // The clock can be put back.
+    if now_s >= todo.next_look || todo.next_look > now_s + 120u64 {
+        // First, because a command needs its container to run.
+        for id in due_to_resume(mut todo.down, ddd.orchestrator.held_containers(ctx.backup_dir), now_s) { resume_again(ctx, st_shared, mut todo.down, id, now_s) }
+        for o in ddd.hooks.waiting(ctx.backup_dir) { new.push(o.clone()) }
+        todo.next_look = now_s + 5u64
     }
+    for o in new {
+        let known = false
+        for h in todo.open { if h.owed.container_id == o.container_id { known = true } }
+        if !known { todo.open.push(OpenHook { owed: o.clone(), since: now_s, next: 0u64, told: false }) }
+    }
+    let later = Vec.new<OpenHook>()
+    for h in todo.open {
+        if now_s < h.next && h.next <= now_s + 120u64 { later.push(OpenHook { owed: h.owed.clone(), since: h.since, next: h.next, told: h.told }); continue }
+        match ddd.hooks.make_up(ctx.sock_path, ctx.backup_dir, h.owed) {
+            ddd.hooks.MadeUp.Done { bad } => {
+                state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", h.owed.name, bad.is_empty(), if bad.is_empty() { "Ran the command after a backup, which was still owed" } else { bad.clone() }, ddd.posix.now_epoch_secs())
+                if !bad.is_empty() { state_tell(st_shared, h.owed.name, false, "DDD could not finish a backup", bad) }
+                else if h.told { state_tell(st_shared, h.owed.name, true, "DDD finished a backup", "The command after the backup of '${h.owed.name}' has run now.") }
+            }
+            // Not when the drive has just gone, and the note of it with it.
+            ddd.hooks.MadeUp.Dropped => { if !folder_problem(ctx, st_shared).is_empty() { later.push(OpenHook { owed: h.owed.clone(), since: h.since, next: h.next, told: h.told }) } }
+            ddd.hooks.MadeUp.Later => {
+                let waited = if now_s > h.since { now_s - h.since } else { 0u64 }
+                let told = h.told
+                if !told && waited >= 300u64 {
+                    told = true
+                    let text = "The command after the backup of '${h.owed.name}' could not run yet, because the container is not running. DDD runs it as soon as it can"
+                    state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", h.owed.name, false, text, now_s)
+                    state_tell(st_shared, h.owed.name, false, "DDD could not finish a backup", text)
+                }
+                later.push(OpenHook { owed: h.owed.clone(), since: h.since, next: now_s + ddd.hooks.pause_after(waited), told: told })
+            }
+        }
+    }
+    todo.open = move later
+}
+
+/// Try again to resume a container that a backup left paused or stopped. Says so once when it stays down, and again when
+/// it is back.
+fn resume_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, mut down: Vec<Down>, id: str, now_s: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let .Some(tried) = ddd.orchestrator.resume_late(ctx.sock_path, ctx.backup_dir, ctx.self_cfg.self_container_id, id) else { return }
+    let (name, err) = tried
+    if !err.is_empty() && !ddd.docker_api.is_gone(err) {
+        for d in mut down {
+            if d.id != id { continue }
+            d.next = now_s + ddd.hooks.pause_after(if now_s > d.since { now_s - d.since } else { 0u64 })
+            return
+        }
+        down.push(Down { id: id.clone(), since: now_s, next: now_s + ddd.hooks.pause_after(0u64) })
+    }
+    let text = if err.is_empty() { "Resumed ${name}, which an earlier backup did not" } else { ddd.orchestrator.not_resumed(name, err) }
+    state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", name, err.is_empty(), text, now_s)
+    state_tell(st_shared, name, err.is_empty(), if err.is_empty() { "DDD resumed a container" } else { "DDD could not resume a container" }, text)
 }
 
 fn accept_loop(listener: view std.os.Fd, new_ch: std.sync.Channel<i32>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {

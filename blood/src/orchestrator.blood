@@ -802,14 +802,18 @@ pub fn make_marker(path: str, content: str) needs { std.sys.Fs } fails { std.sys
 /// Put another text into a marker, or leave it as it was. The new one is written beside the folder of the markers, where
 /// nobody takes it for one of them.
 pub fn replace_marker(backup_dir: str, path: str, content: str) -> bool needs { std.sys.Fs } {
-    let tmp = "${backup_dir}/.ddd/marker_${std.perf.now_ns()}.tmp"
-    try {
-        make_marker(tmp, content)?
-        std.sys.Fs.rename(tmp, path)?
-        true
-    } catch {
-        _ => { let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }; false }
+    let tmp = "${backup_dir}/.ddd/marker_${try { path.rsplit_once("/")?.after.clone() } catch { _ => "" }}_${std.perf.now_ns()}.tmp"
+    // When this fails, it leaves nothing of its own, and what is there belongs to somebody else.
+    if !(try { make_marker(tmp, content)?; true } catch { std.sys.IoError { .. } => false }) { return false }
+    try { std.sys.Fs.rename(tmp, path)?; true } catch {
+        std.sys.IoError { .. } => { let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }; false }
     }
+}
+
+/// The text of a marker, empty when it is damaged. None: there is none, or it cannot be read now.
+fn marker_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(try { std.text.from_utf8_slice(raw)? } catch { _ => "" })
 }
 
 /// What a marker says: "pause" or "stop", and the name of the container once its backup is over and could not resume it.
@@ -857,25 +861,72 @@ pub fn not_resumed(name: str, err: str) -> str {
     "'${name}' could not be resumed after the backup, please start it: ${err}. The DDD server keeps trying"
 }
 
-/// Try once more to resume what backups could not. Returns the name of each container and why it is still not back, empty
-/// when it is. Those that a backup is working with are left alone.
-pub fn resume_late(sock_path: str, backup_dir: str) -> Vec<(str, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let out = Vec.new<(str, str)>()
-    for e in try { std.sys.Fs.list("${backup_dir}/.ddd/resume")? } catch { _ => return out } {
-        if marker_of(backup_dir, e.name).1.is_empty() { continue }
-        let (free, lock) = container_if_free(backup_dir, e.name)
-        if free {
-            // Somebody else may have done it just now.
-            let (how, name) = marker_of(backup_dir, e.name)
-            if !name.is_empty() { out.push((name.clone(), release_container(sock_path, backup_dir, e.name, name, how, 1u64))) }
-        }
-        ddd.restore.end_turn(lock)
+/// What became of what an earlier backup had left.
+enum Left {
+    Nothing,
+    Busy, // it is not over yet
+    Tried { name: str, err: str }, // `err` is empty when the container runs again
+}
+
+/// End what is left of a backup of this container whose process has died. False: somebody else is at work with it, maybe
+/// an older version of DDD, which knows no locks. `own`: the container DDD runs in. A process in there is dead when
+/// nobody holds the lock.
+fn end_left_worker(sock_path: str, own: str, name: str) -> bool needs { std.sys.Net } {
+    let all = try { ddd.docker_api.get_json(sock_path, "/containers/json?all=1")? } catch { _ => return false }
+    if !(all is std.json.Value.List { .. }) { return false }
+    let states = Vec.new<(str, str)>()
+    for i in 0u64..all.len() { if all.at_view(i) is .Some(c) { states.push((get_jstr(c, "Id"), get_jstr(c, "State"))) } }
+    let old = Vec.new<str>()
+    for i in 0u64..all.len() {
+        let .Some(c) = all.at_view(i) else { continue }
+        let called = match c.get_view("Names") { .Some(n) => match n.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }, .None => "" }
+        let target = match c.get_view("Labels") { .Some(l) => get_jstr(l, "ddd.target"), .None => "" }
+        if !called.starts_with("/ddd-worker-bk-") || target != name { continue }
+        if ddd.docker_api.is_owner_at_work(ddd.docker_api.owner_of(c), own, states) { return false }
+        old.push(get_jstr(c, "Id"))
     }
+    // Before the container runs again: what it would copy from then on is worth nothing.
+    for id in old { ddd.docker_api.remove_helper(sock_path, id) }
+    true
+}
+
+/// Put right what an earlier backup of this container has left, once. The caller has its lock; `sure` says whether that
+/// means anything here.
+fn mend_left(sock_path: str, backup_dir: str, own: str, container_id: str, sure: bool) -> Left needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let marker = quiesce_marker(backup_dir, container_id)
+    let .Some(text) = marker_text(marker) else { return Left.Nothing }
+    let (how, late) = read_marker(text)
+    if how.is_empty() {
+        // Nobody is writing it now, so it stays unfinished and would only be in the way.
+        if sure { let _ = try { std.sys.Fs.remove(marker)? } catch { std.sys.IoError { .. } => () } }
+        return Left.Nothing
+    }
+    let name = late
+    if name.is_empty() {
+        // Its backup is still at work, unless the lock tells that its process has died.
+        if !sure { return Left.Busy }
+        let info = try { ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(container_id)}/json")? } catch { _ => return Left.Busy }
+        name = std.text.replace(get_jstr(info, "Name"), "/", "")
+        if name.is_empty() { name = container_id.clone() }
+        if !end_left_worker(sock_path, own, name) { return Left.Busy }
+    }
+    Left.Tried { name: name.clone(), err: release_container(sock_path, backup_dir, container_id, name, how, 1u64) }
+}
+
+/// The containers that a backup has paused or stopped, or could not resume.
+pub fn held_containers(backup_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for e in try { std.sys.Fs.list("${backup_dir}/.ddd/resume")? } catch { _ => return out } { out.push(e.name.clone()) }
     out
 }
 
-fn marker_of(backup_dir: str, container_id: str) -> (str, str) needs { std.sys.Fs } {
-    read_marker(try { std.sys.Fs.read_text(quiesce_marker(backup_dir, container_id))? } catch { _ => "" })
+/// Try once more to resume a container that a backup could not, or did not live to. Returns its name and why it is still
+/// not back, empty when it is. None: a backup is working with it, or somebody else has done it.
+pub fn resume_late(sock_path: str, backup_dir: str, own: str, container_id: str) -> Option<(str, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let (free, sure, lock) = try_container(backup_dir, container_id)
+    defer ddd.restore.end_turn(lock)
+    if !free { return .None }
+    match mend_left(sock_path, backup_dir, own, container_id, sure) { Left.Tried { name, err } => .Some((name, err)), _ => .None }
 }
 
 // ---------------------------------------------------------------- one backup of a container at a time
@@ -891,7 +942,15 @@ fn try_container(backup_dir: str, container_id: str) -> (bool, bool, i32) needs 
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${container_id}.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return (true, false, -1i32) }
     let fd = std.os.from_raw(raw)
     let (free, sure) = try { std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?; (true, true) } catch { e => if e.kind is std.sys.IoKind.WouldBlock { (false, true) } else { (true, false) } }
+    if !free { std.sys.Fs.close_quiet(move fd); return (false, true, -1i32) }
     (free, sure, std.os.into_raw(move fd))
+}
+
+/// Does nobody work with this container, for certain?
+pub fn is_left(backup_dir: str, container_id: str) -> bool needs { std.sys.Fs } {
+    let (free, sure, lock) = try_container(backup_dir, container_id)
+    ddd.restore.end_turn(lock)
+    free && sure
 }
 
 pub fn container_if_free(backup_dir: str, container_id: str) -> (bool, i32) needs { std.sys.Fs } {
@@ -902,19 +961,17 @@ pub fn container_if_free(backup_dir: str, container_id: str) -> (bool, i32) need
 /// Wait until no other backup works with this container. A second one would see it stopped or paused, take that for its
 /// usual state, and copy its files while the first one lets it run again. Returns the lock, why there can be no backup,
 /// and what to mention in it.
-pub fn hold_container(sock_path: str, backup_dir: str, container_id: str, name: str, job_id: str, longest_s: u64 = LONGEST_WAIT_S) -> (i32, str, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn hold_container(sock_path: str, backup_dir: str, own: str, container_id: str, name: str, job_id: str, longest_s: u64 = LONGEST_WAIT_S) -> (i32, str, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let until = std.perf.now_ns() + longest_s * 1000000000u64
     while true {
         if is_cancelled(backup_dir, job_id) { return (-1i32, CANCELLED, "") }
         let (free, sure, lock) = try_container(backup_dir, container_id)
         if free {
-            let (how, late) = marker_of(backup_dir, container_id)
-            if !late.is_empty() {
-                let err = release_container(sock_path, backup_dir, container_id, name, how, 1u64)
-                return (lock, "", if err.is_empty() { "" } else { "'${name}' could not be resumed after an earlier backup and was not running during this one: ${err}" })
+            match mend_left(sock_path, backup_dir, own, container_id, sure) {
+                Left.Nothing => return (lock, "", ""),
+                Left.Tried { err, .. } => return (lock, "", if err.is_empty() { "" } else { "'${name}' could not be resumed after an earlier backup and was not running during this one: ${err}" }),
+                Left.Busy => (),
             }
-            // Without locks only the marker tells that somebody is at work.
-            if sure || how.is_empty() { return (lock, "", "") }
         }
         ddd.restore.end_turn(lock)
         if std.perf.now_ns() >= until { return (-1i32, "Another backup of '${name}' is still running, so this one was not made", "") }
@@ -1015,7 +1072,7 @@ pub fn resume_interrupted(sock_path: str, backup_dir: str) -> Vec<str> needs { s
     let done = Vec.new<str>()
     let entries = try { std.sys.Fs.list("${backup_dir}/.ddd/resume")? } catch { _ => return done }
     for e in entries {
-        let text = try { std.sys.Fs.read_text(quiesce_marker(backup_dir, e.name))? } catch { _ => continue }
+        let .Some(text) = marker_text(quiesce_marker(backup_dir, e.name)) else { continue }
         let (how, late) = read_marker(text)
         if how.is_empty() {
             // Nothing was paused or stopped yet when this was cut off. Its container may be down because somebody wants it so.
@@ -1192,7 +1249,7 @@ fn make_backup(
     let late_note = ""
     let target = id_of(sock_path, container_ref)
     while !target.is_empty() {
-        let (lock, why, note) = hold_container(sock_path, self_cfg.backup_dir, target, container_ref, opts.job_id)
+        let (lock, why, note) = hold_container(sock_path, self_cfg.backup_dir, self_cfg.self_container_id, target, container_ref, opts.job_id)
         held = lock
         if !why.is_empty() { return backup_failed(container_ref, eff_scope, [], t_total_0, why) }
         late_note = note
@@ -1203,17 +1260,20 @@ fn make_backup(
         held = -1i32
         target = now
     }
+    // Without its lock nobody may touch it.
+    let missing = "There is no container named '${container_ref}', or Docker did not answer"
+    if target.is_empty() { return backup_failed(container_ref, eff_scope, [], t_total_0, missing) }
     let epoch = ddd.posix.now_epoch_secs()
     let ts_iso = ddd.posix.now_iso_utc()
     let ext = try {
-        ddd.golden_record.extract_golden_record_with_options(sock_path, container_ref, ts_iso, eff_secrets)?
+        ddd.golden_record.extract_golden_record_with_options(sock_path, target, ts_iso, eff_secrets)?
     } catch {
         _ => {
             return ContainerBackupResult {
                 ok: false,
                 container_name: container_ref.clone(),
                 backup_scope: eff_scope,
-                error: "There is no container named '${container_ref}', or Docker did not answer",
+                error: missing,
                 total_wall_ms: (std.perf.now_ns() - t_total_0) / 1000000u64,
             }
         }

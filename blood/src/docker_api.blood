@@ -639,7 +639,7 @@ fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool
                         }
                         let msg = try { ddd.orchestrator.get_jstr(std.json.Value.parse(why)?, "message") } catch { _ => "" }
                         let clean = if msg.is_empty() { why.trim() } else { msg }
-                        return Streamed { bytes: 0u64, stderr: "", problem: "Docker refused: ${ddd.posix.clip(clean, 300u64)}", begun: !(text.starts_with("HTTP/1.1 409") || is_not_running(clean)) }
+                        return Streamed { bytes: 0u64, stderr: "", problem: "Docker refused: ${ddd.posix.clip(clean, 300u64)}", begun: !(text.starts_with("HTTP/1.1 409") || is_not_running(clean) || clean.contains("No such exec")) }
                     }
                     st.chunked = ascii_contains_ci(text, "transfer-encoding: chunked")
                     if !st.chunked {

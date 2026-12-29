@@ -135,34 +135,50 @@ pub fn left_over(backup_dir: str) -> Vec<Owed> needs { std.sys.Fs } {
     out
 }
 
-/// The commands that could not be started when their backup ended, whichever process made it. The others may belong to a
-/// backup that is still running.
+/// The commands that could not be started when their backup ended, and those of backups whose process has died, whichever
+/// process that was. The others belong to a backup that is still running.
 pub fn waiting(backup_dir: str) -> Vec<Owed> needs { std.sys.Fs } {
     let out = Vec.new<Owed>()
     for e in try { std.sys.Fs.list("${backup_dir}/.ddd/hooks")? } catch { _ => return out } {
         let o = try { std.json.decode<Owed>(std.sys.Fs.read_text(marker(backup_dir, e.name))?)? } catch { _ => continue }
-        if o.waiting && o.container_id == e.name { out.push(o) }
+        if o.container_id == e.name && (o.waiting || ddd.orchestrator.is_left(backup_dir, e.name)) { out.push(o) }
     }
     out
 }
 
-/// Try to make up for one of them. None: not possible yet, because its container does not run, a backup of it does, or
-/// Docker does not answer. As long as the container exists, the command stays owed.
-pub fn make_up(sock_path: str, backup_dir: str, o: Owed) -> Option<str> needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
-    let v = try { ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(o.container_id)}/json")? } catch { _ => return .None }
+pub enum MadeUp {
+    Later, // not possible yet: its container does not run, a backup of it does, or Docker does not answer
+    Dropped, // it is not owed any more
+    Done { bad: str }, // empty when all went well
+}
+
+/// Is the command still owed? None: the folder does not answer.
+fn is_owed(backup_dir: str, container_id: str) -> Option<bool> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.exists(marker(backup_dir, container_id))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Try to make up for one of them. As long as the container exists, the command stays owed.
+pub fn make_up(sock_path: str, backup_dir: str, o: Owed) -> MadeUp needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    // First of all, so that nothing is written into a folder whose drive is gone.
+    let .Some(owed) = is_owed(backup_dir, o.container_id) else { return MadeUp.Later }
+    if !owed { return MadeUp.Dropped }
+    let v = try { ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(o.container_id)}/json")? } catch { _ => return MadeUp.Later }
     if ddd.docker_api.is_gone(ddd.orchestrator.get_jstr(v, "message")) {
         forget(backup_dir, o.container_id)
-        return .Some("The command after the backup of '${o.name}' could not run, because the container is gone")
+        return MadeUp.Done { bad: "The command after the backup of '${o.name}' could not run, because the container is gone" }
     }
     let state = match v.get_view("State") { .Some(st) => ddd.orchestrator.get_jstr(st, "Status"), .None => "" }
-    if state != "running" { return .None }
+    if state != "running" { return MadeUp.Later }
     let (free, lock) = ddd.orchestrator.container_if_free(backup_dir, o.container_id)
     defer ddd.restore.end_turn(lock)
-    if !free { return .None }
+    if !free { return MadeUp.Later }
+    // Another DDD may have run it while this one waited.
+    let .Some(still) = is_owed(backup_dir, o.container_id) else { return MadeUp.Later }
+    if !still { return MadeUp.Dropped }
     let (bad, begun) = run(sock_path, o.container_id, o.command, o.limit_s, "")
-    if try_later(bad, begun) { return .None }
+    if try_later(bad, begun) { return MadeUp.Later }
     forget(backup_dir, o.container_id)
-    .Some(if bad.is_empty() { "" } else { "The command after the backup of '${o.name}' did not work: ${bad}. Look whether the container needs your help" })
+    MadeUp.Done { bad: if bad.is_empty() { "" } else { "The command after the backup of '${o.name}' did not work: ${bad}. Look whether the container needs your help" } }
 }
 
 /// How long to wait before the next try, after having waited `waited` seconds in all: a crashed computer comes up within
