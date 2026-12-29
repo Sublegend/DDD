@@ -367,7 +367,7 @@ pub fn discover_containers(
                         _ => ()
                     }
                 }
-                if cname.starts_with("ddd-worker-") {
+                if ddd.docker_api.is_worker(c) {
                     i = i + 1u64
                     continue
                 }
