@@ -142,7 +142,7 @@ pub fn drill_problems(done: Vec<ddd.state.DrillRecord>, skip: Vec<str>, there: V
     let out = Vec.new<str>()
     for d in done {
         if d.ok || is_skipped(d.kind, d.target, skip) || !there.contains("${d.kind}:${d.target}") { continue }
-        out.push("The last restore test of '${d.target}' failed: ${ddd.posix.clip(d.message, 300u64)}")
+        out.push("The last restore test of '${d.target}' failed: ${ddd.posix.clip(ddd.golden_record.scrub_text(d.message, []), 300u64)}")
     }
     out
 }

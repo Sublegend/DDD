@@ -5891,3 +5891,122 @@ test "the_readme_explains_incremental_backups_only" {
         assert std.sys.Fs.read_text(path)? == "mine"
     }
 }
+
+// ---------------------------------------------------------------- a Docker with one container, made of files
+
+fn docker_file(dir: str, name: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text("${dir}/${name}")? } catch { _ => "" } }
+
+fn put(dir: str, name: str, text: str) needs { std.sys.Fs } { assert ddd.orchestrator.write_file("${dir}/${name}", text) }
+
+fn has(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { _ => false } }
+
+/// Answers like Docker until somebody asks for /quit. The container is what the files in `dir` say: `status`, `inspect`
+/// for more of its settings, `refuse` with the error when it cannot be resumed, `rm` when it is deleted once it stops,
+/// `code` for how a command in it ends. What was asked for is written to `log`.
+fn play_docker(dir: str) needs { std.sys.Net, std.sys.Fs, std.sys.Unix } {
+    let listener = try { std.sys.Unix.listen("${dir}/sock", 16i32)? } catch { _ => return }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = ddd.orchestrator.write_file("${dir}/ready", "")
+    let log = ""
+    while true {
+        let fd = try { std.sys.Unix.accept(listener)? } catch { _ => return }
+        defer std.sys.Net.close_quiet(move fd)
+        let raw = std.bytes.Bytes.new()
+        while true {
+            let n = try { std.sys.Net.recv_upto(fd, mut raw, 65536u64)? } catch { _ => 0u64 }
+            if n == 0u64 { break }
+            let text = try { raw.to_str()? } catch { _ => break }
+            let parts = try { let p = text.split_once("\r\n\r\n")?; (p.before.clone(), p.after.clone()) } catch { _ => continue }
+            let want: u64 = 0u64
+            for line in parts.0.split("\r\n") { if ddd.golden_record.ascii_lower(line).starts_with("content-length:") { want = std.text.parse_u64(line.split(":")[1u64].trim()) ?? 0u64 } }
+            if parts.1.len() >= want { break }
+        }
+        let ask = try { raw.to_str()? } catch { _ => "" }
+        let words = ask.split("\r\n")[0u64].split(" ")
+        if words.len() < 2u64 { continue }
+        let path = words[1u64].split("?")[0u64].clone()
+        log = "${log}${words[0u64]} ${path}\n"
+        let _ = ddd.orchestrator.write_file("${dir}/log", log)
+        if path == "/quit" { return }
+        let status = docker_file(dir, "status")
+        let refuse = docker_file(dir, "refuse")
+        let (code, body) = (204u64, "")
+        if path.ends_with("/create") { code = 201u64; body = "{\"Id\":\"worker1\"}" }
+        else if path.contains("/worker1") { code = 200u64; body = if path.ends_with("/wait") { "{\"StatusCode\":1}" } else { "{}" } }
+        else if path.starts_with("/exec/") && path.ends_with("/json") { code = 200u64; body = "{\"Running\":false,\"ExitCode\":${if docker_file(dir, "code").is_empty() { "0" } else { docker_file(dir, "code") }}}" }
+        else if path.starts_with("/exec/") { code = 200u64 }
+        else if !path.starts_with("/containers/c1/") && !path.starts_with("/containers/web/") { code = 404u64; body = "{\"message\":\"page not found\"}" }
+        else if status == "gone" { code = 404u64; body = "{\"message\":\"No such container: c1\"}" }
+        else if path.ends_with("/pause") { let _ = ddd.orchestrator.write_file("${dir}/status", "paused") }
+        else if path.ends_with("/stop") { let _ = ddd.orchestrator.write_file("${dir}/status", if docker_file(dir, "rm").is_empty() { "exited" } else { "gone" }) }
+        else if path.ends_with("/unpause") || path.ends_with("/start") {
+            if refuse.is_empty() { let _ = ddd.orchestrator.write_file("${dir}/status", "running") } else { code = 500u64; body = "{\"message\":\"${refuse}\"}" }
+        }
+        else if path.ends_with("/exec") {
+            if status == "running" { code = 201u64; body = "{\"Id\":\"e1\"}" } else { code = 409u64; body = "{\"message\":\"container c1 is not running\"}" }
+        }
+        else if path.ends_with("/logs") { code = 200u64; body = docker_file(dir, "logs") }
+        else if path.ends_with("/json") { code = 200u64; body = "{\"Id\":\"c1\",\"Name\":\"/web\",\"State\":{\"Status\":\"${status}\"}${docker_file(dir, "inspect")}}" }
+        let answer: [u8] = "HTTP/1.1 ${code} X\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let _ = try { std.sys.Net.send(fd, answer)? } catch { _ => () }
+    }
+}
+
+fn wait_for_docker(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..500u64 {
+        if try { std.sys.Fs.exists("${dir}/ready")? } catch { _ => false } { return }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+fn end_docker(dir: str) needs { std.sys.Net } { let _ = try { ddd.docker_api.http_request("${dir}/sock", "GET", "/quit", "")?.status } catch { _ => 0u64 } }
+
+fn asked_for(dir: str, what: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0u64
+    for l in docker_file(dir, "log").split("\n") { if l == what { n = n + 1u64 } }
+    n
+}
+
+test "logs_are_told_without_secrets" {
+    let gone = "***REDACTED***"
+    let env = ["DB_PASSWORD=hunter22", "PIN_TOKEN=4711", "DATABASE_URL=postgres://app:s3cretpw@db/x", "APP_NAME=shop", "TLS_PRIVATE_KEY=-----BEGIN-----\nabcdefgh\nijklmnop"].to_vec()
+    for (said, told) in [
+        ("login failed for hunter22", "login failed for ${gone}"),
+        ("x=hunter22,y [hunter22]", "x=${gone},y [${gone}]"),
+        ("cannot reach postgres://app:s3cretpw@db/x", "cannot reach ${gone}"),
+        ("password s3cretpw is wrong", "password ${gone} is wrong"),
+        ("pin 4711 and port 14711", "pin ${gone} and port 14711"),
+        ("key abcdefgh\nijklmnop", "key ${gone}\n${gone}"),
+        ("shop is up", "shop is up"),
+    ] { assert ddd.golden_record.scrub_text(said, env) == told }
+    // What no environment tells
+    for (said, told) in [
+        ("dial postgres://app:secret@host/db failed", "dial postgres://${gone}@host/db failed"),
+        ("redis://:p@ss@cache:6379,amqp://u:pw@mq", "redis://${gone}@cache:6379,amqp://${gone}@mq"),
+        ("url=\"https://token@git.example/x\"", "url=\"https://${gone}@git.example/x\""),
+        ("dsn host=db password=abc user=me", "dsn host=db password=${gone} user=me"),
+        ("amqp://guest@mq and http://host/a@b", "amqp://guest@mq and http://host/a@b"),
+        ("a://b://c", "a://b://c"), ("", ""), ("://", "://"), ("ünï http://ü:ü@h", "ünï http://${gone}@h"),
+    ] { assert ddd.golden_record.scrub_text(said, []) == told }
+    let j = ddd.state.JobRecord { id: "a", kind: "drill", target: "web", status: "failed", error: "stopped: mysql://u:pw@db", result_json: "{}" }
+    ddd.server.hide_from_readers(mut j)
+    assert j.result_json == "" && j.error == "stopped: mysql://${gone}@db"
+    assert !ddd.care.drill_problems([ddd.state.DrillRecord { kind: "container", target: "web", archive_name: "x", ok: false, message: "mysql://u:pw@db", at_epoch: 1u64, duration_s: 1u64 }].to_vec(), [], ["container:web"].to_vec())[0u64].contains("pw")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_logs")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        std.sys.write_text("${dir}/logs", "FATAL: password hunter22 refused by postgres://app:other@db/x")?
+        scope {
+            let docker = fork { provide { std.sys.Unix.Live } { play_docker(dir) } }
+            wait_for_docker(dir)
+            // Nobody knows what is a secret here.
+            assert ddd.restore.last_log("${dir}/sock", "c1") == "its log could not be read"
+            put(dir, "inspect", ",\"Config\":{\"Env\":[\"DB_PASSWORD=hunter22\"]}")
+            assert ddd.restore.last_log("${dir}/sock", "c1") == "FATAL: password ${gone} refused by postgres://${gone}@db/x"
+            end_docker(dir)
+            std.tasks.Task.join_ok(move docker)
+        }
+    }
+}

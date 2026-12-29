@@ -819,6 +819,88 @@ pub fn secret_values(env: Vec<str>, image: str, container: str) -> Vec<str> {
     found
 }
 
+/// Text that a program printed, without passwords: those in addresses, those after a word such as `password=`, and with
+/// the environment of the program also those in there, wherever they stand.
+pub fn scrub_text(text: str, env: Vec<str>) -> str {
+    let out = text.clone()
+    let known = Vec.new<str>()
+    for item in env {
+        let (name, value) = try { let p = item.split_once("=")?; (p.before.clone(), p.after.clone()) } catch { _ => continue }
+        if !is_secret_env(name, value) { continue }
+        // Of a key with many lines each one is a secret. An address is one because of the password in it.
+        for line in value.split("\n") { known.push(line.trim()) }
+        let (user, password) = login_in(value)
+        known.push(if password.is_empty() { user } else { password })
+    }
+    known.sort_by { (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) }
+    // A short one would tear ordinary words apart, so it goes only where it stands alone.
+    for k in known { if k.len() >= 6u64 { out = std.text.replace(out, k, HIDDEN) } else if k.len() >= 3u64 && may_be_secret(k) { out = hide_value(out, k) } }
+    let lines = Vec.new<str>()
+    for line in out.split("\n") {
+        let words = Vec.new<str>()
+        for w in line.split(" ") {
+            let shown = hide_logins(w)
+            let (name, value) = try { let p = shown.split_once("=")?; (p.before.clone(), p.after.clone()) } catch { _ => ("", "") }
+            if is_secret_option(name) && may_be_secret(value) { shown = "${name}=${HIDDEN}" }
+            words.push(shown)
+        }
+        lines.push(std.text.join(words, " "))
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Where an address in `b` that begins at `from`, behind its "://", ends its user and password: the place of the last "@"
+/// before its path.
+fn login_end(b: [u8], from: u64) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in from..b.len() {
+        let c = b[i]
+        if c <= 32u8 || c == 47u8 || c == 63u8 || c == 35u8 || c == 34u8 || c == 39u8 || c == 60u8 || c == 62u8 { break }
+        if c == 64u8 { at = .Some(i) }
+    }
+    at
+}
+
+/// The user and the password in the first address that has them.
+fn login_in(text: str) -> (str, str) {
+    let rest = text.clone()
+    while true {
+        let after = try { rest.split_once("://")?.after.clone() } catch { _ => return ("", "") }
+        let b: [u8] = after
+        if login_end(b, 0u64) is .Some(end) {
+            let v: view str = after[0u64..end]
+            let login = v.to_owned()
+            return try { let p = login.split_once(":")?; (p.before.clone(), p.after.clone()) } catch { _ => (login, "") }
+        }
+        rest = after
+    }
+    ("", "")
+}
+
+/// `postgres://app:secret@db/x` without the user and the password. A user alone is no secret, except for the web, where
+/// it is a token.
+fn hide_logins(word: str) -> str {
+    if !word.contains("://") || !word.contains("@") { return word.clone() }
+    let web = ascii_lower(word).contains("http://") || ascii_lower(word).contains("https://")
+    let w: [u8] = word
+    let b = std.bytes.Bytes.with_capacity(w.len() + 16u64)
+    let i: u64 = 0u64
+    while i < w.len() {
+        b.push_byte(w[i])
+        i = i + 1u64
+        if i < 3u64 || w[i - 1u64] != 47u8 || w[i - 2u64] != 47u8 || w[i - 3u64] != 58u8 { continue }
+        if login_end(w, i) is .Some(end) {
+            let colon = false
+            for k in i..end { if w[k] == 58u8 && k + 1u64 < end { colon = true } }
+            if colon || (web && end > i) {
+                b.push_str(HIDDEN)
+                i = end
+            }
+        }
+    }
+    try { b.to_str()? } catch { _ => HIDDEN.clone() }
+}
+
 pub fn scrub_labels(labels_json: str) -> str {
     let v = try { std.json.Value.parse(labels_json)? } catch { _ => return labels_json.clone() }
     let b = std.bytes.Bytes.new()

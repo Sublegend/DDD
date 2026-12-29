@@ -1066,7 +1066,7 @@ fn current_problems(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync
 
 /// Send a message to the address in the settings. Good news goes only to those who asked for all of it.
 fn state_tell(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job: str, good: bool, title: str, text: str) {
-    let short = ddd.posix.clip(text, 1500u64)
+    let short = ddd.posix.clip(ddd.golden_record.scrub_text(text, []), 1500u64)
     std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
         if good && st.settings.notify_on != "all" { return }
         ddd.notify.queue(mut st.outbox, ddd.notify.Outgoing { kind: "message", job: job.clone(), url: st.settings.notify_url.clone(), auth: st.settings.notify_auth.clone(), title: title.clone(), text: short.clone(), tries: 0u64, not_before: 0u64 })
@@ -1527,6 +1527,12 @@ fn state_reject_job(
         timestamp_iso: ddd.posix.format_epoch_iso(now_s),
         message: error.clone(),
     })
+}
+
+/// What a read-only token must not see of a job.
+pub fn hide_from_readers(mut j: ddd.state.JobRecord) {
+    j.result_json = ""
+    j.error = ddd.golden_record.scrub_text(j.error, [])
 }
 
 /// Can this job be stopped? "open" when it can, "over" when it has ended, "restore" when it never can.
@@ -2673,6 +2679,7 @@ fn handle_connection(
     // 7c. Restore drills
     if req.method == "GET" && req.path == "/api/drills" {
         let all = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.state.DrillRecord> => st.drills.clone() }
+        if role == ddd.auth.AuthRole.ReadOnly { for d in mut all { d.message = ddd.golden_record.scrub_text(d.message, []) } }
         send_json(fd, 200u64, "OK", "{\"ok\":true,\"drills\":${std.json.encode(all)}}")
         return .None
     }
@@ -2864,7 +2871,7 @@ fn handle_connection(
     if req.method == "GET" && req.path == "/api/jobs" {
         let js = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
             let jobs = st.jobs.clone()
-            if role == ddd.auth.AuthRole.ReadOnly { for j in mut jobs { j.result_json = "" } }
+            if role == ddd.auth.AuthRole.ReadOnly { for j in mut jobs { hide_from_readers(mut j) } }
             "{\"ok\":true,\"jobs\":${std.json.encode(jobs)}}"
         }
         send_json(fd, 200u64, "OK", js)
@@ -2875,7 +2882,7 @@ fn handle_connection(
         let jid = url_decode_path(jid_v.to_owned())
         match find_job(st_shared, jid) {
             .Some(job) => {
-                if role == ddd.auth.AuthRole.ReadOnly { job.result_json = "" }
+                if role == ddd.auth.AuthRole.ReadOnly { hide_from_readers(mut job) }
                 send_json(fd, 200u64, "OK", "{\"ok\":true,\"job\":${std.json.encode(job)}}")
             }
             .None => send_json(fd, 404u64, "Not Found", "{\"ok\":false,\"error\":${jstr("Job not found: ${jid}")}}"),
@@ -3019,7 +3026,10 @@ fn handle_connection(
         let fresh = ddd.state.load_history(ctx.backup_dir)
         let js = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
             ddd.state.adopt_mcp_history(mut st.history, mut st.made, fresh)
-            "{\"ok\":true,\"history\":${std.json.encode(st.history)}}"
+            let all = st.history.clone()
+            // Older versions wrote down what a program had printed as it was.
+            if role == ddd.auth.AuthRole.ReadOnly { for h in mut all { h.message = ddd.golden_record.scrub_text(h.message, []) } }
+            "{\"ok\":true,\"history\":${std.json.encode(all)}}"
         }
         send_json(fd, 200u64, "OK", js)
         return .None
