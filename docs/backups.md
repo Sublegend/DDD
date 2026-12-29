@@ -131,6 +131,7 @@ For apps that need to enter maintenance mode or flush state before copying (such
 - Both run inside the container via `sh` (like `docker exec`), so the container must have a shell.
 - If the **before** command fails, no backup is taken and the error is reported.
 - The **after** command always runs — as soon as copying finishes, when a backup fails, when you cancel a job, and even on DDD's next startup if DDD crashed in between (tracked under `/backups/.ddd/hooks/`).
+- If the **after** command could not even be started (Docker is restarting, or the container is not running yet), it stays owed and DDD keeps trying for as long as the container exists.
 - If the **after** command fails, the archive is still kept, but the job is marked incomplete so you know the app may still be in maintenance mode.
 - Default timeout is 5 minutes (adjustable per container).
 - Hooks are skipped for stopped containers and config-only backups. For stacks, configure hooks on the individual containers.
@@ -143,6 +144,9 @@ For apps that need to enter maintenance mode or flush state before copying (such
 - **Schedules:** Create as many jobs as you need — targeting specific containers/stacks, or everything (including newly added containers). Schedule by interval (`30m`, `6h`, `24h`, `7d`) or 5-field cron (`0 3 * * *`) in `TZ`. Jobs take turns cleanly.
 - **Retention:** Keep either the newest *N* backups, or use GFS rules (e.g., newest 3 + 1 per day for 7 days, 1 per week for 4 weeks, 1 per month for 12 months, 1 per year for 2 years). An archive is kept if any rule matches or if an incremental backup needs it. Retention only prunes archives created by that same job — manual backups stay until you delete them.
 - **Automatic retries:** Failed containers (for instance, one being updated or a busy database) are retried automatically after 5 minutes and 15 minutes — backing up only what failed. You are notified if the final attempt fails.
+- **One backup per container at a time:** A second backup of the same container waits until the first one has let go of it.
+- **Containers always come back:** If Docker cannot resume a container after its backup (its port was taken, for example), the job is marked incomplete, you are notified, and DDD keeps trying until the container runs again.
+- **Containers started with `--rm`** are paused even if you chose **Stop**, because Docker would delete them.
 - **Cancel anytime:** Stopping a running backup unpauses/restarts any affected container and removes partial `.tmp` files.
 - **Processor load:** Under **Settings**, choose **Gentle**, **Auto** (default: uses idle CPU and yields to other containers), or **Fast**.
 - **Secrets scrubbing (`--no-secrets`):** Config-only or shareable backups can omit passwords from env vars, commands, health checks, labels, and URLs. For disaster recovery, keep secrets in and enable [`age` encryption](encryption-and-offsite.md) instead.

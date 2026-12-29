@@ -567,6 +567,7 @@ struct Streamed {
     bytes: u64,
     stderr: str,
     problem: str,
+    begun: bool = true, // false: Docker certainly did nothing of what was asked
 }
 
 /// How long a command may take in all. Without an `exec_id` there is no such limit.
@@ -595,6 +596,7 @@ fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool
     let st = ExecStream.new(plain)
     let begun = std.perf.now_ns()
     let watch = Watch { begun: begun, since: begun, bytes: 0u64, looked: 0u64, floor: if limit.exec_id.is_empty() { floor_of(ddd.posix.free_bytes(ddd.posix.parent_dir(out_path)) ?? 0u64) } else { 0u64 } }
+    let asked = false
     let done = provide { std.sys.Unix.Live } {
         try {
             let out = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
@@ -602,6 +604,8 @@ fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool
             let fd = std.sys.Unix.connect(sock_path)?
             defer std.sys.Net.close_quiet(move fd)
             let ask: [u8] = body
+            // Part of a request may have arrived, so from here on nobody knows.
+            asked = true
             send_request(fd, method, path, "", "application/json", ask)?
 
             let sep: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
@@ -636,7 +640,7 @@ fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool
                         }
                         let msg = try { ddd.orchestrator.get_jstr(std.json.Value.parse(why)?, "message") } catch { _ => "" }
                         let clean = if msg.is_empty() { why.trim() } else { msg }
-                        return Streamed { bytes: 0u64, stderr: "", problem: "Docker refused: ${ddd.posix.clip(clean, 300u64)}" }
+                        return Streamed { bytes: 0u64, stderr: "", problem: "Docker refused: ${ddd.posix.clip(clean, 300u64)}", begun: !(text.starts_with("HTTP/1.1 409") || is_not_running(clean) || clean.contains("No such exec")) }
                     }
                     st.chunked = ascii_contains_ci(text, "transfer-encoding: chunked")
                     if !st.chunked {
@@ -657,8 +661,11 @@ fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool
     }
     let err = printable(st.stderr.view_of())
     let cut_off = !done || st.is_cut_off()
-    Streamed { bytes: st.stdout_bytes, stderr: err, problem: if cut_off { "the output was cut off (disk full, or the connection to Docker broke)" } else { "" } }
+    Streamed { bytes: st.stdout_bytes, stderr: err, problem: if cut_off { "the output was cut off (disk full, or the connection to Docker broke)" } else { "" }, begun: asked }
 }
+
+/// Does Docker refuse a command only because the container does not run at the moment?
+fn is_not_running(said: str) -> bool { said.contains("not running") || said.contains("is paused") || said.contains("stopped container") || said.contains("is restarting") }
 
 /// Run a command in a container with its stdout going straight to a file.
 pub fn exec_to_file(sock_path: str, container_id: str, cmd: Vec<str>, out_path: str, cancel_mark: str) -> ExecFileResult needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
@@ -684,6 +691,7 @@ pub struct ExecLimitedResult {
     exit_code: i64,
     said: str,    // the first 16 KiB of what it printed
     problem: str, // why it did not get to its end
+    begun: bool = true, // false: it certainly never started, so it can be tried again
 }
 
 /// Text from a program that may print anything.
@@ -712,7 +720,7 @@ fn end_it(sock_path: str, container_id: str, pid: str) needs { std.sys.Net, std.
 /// takes too long or the backup is cancelled, a second one does.
 pub fn exec_limited(sock_path: str, container_id: str, command: str, limit_s: u64, cancel_mark: str) -> ExecLimitedResult needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
     let (exec_id, create_err) = exec_create(sock_path, container_id, ["sh", "-c", LIMITED, "sh", command.clone()].to_vec(), "")
-    if exec_id.is_empty() { return ExecLimitedResult { exit_code: -1i64, said: "", problem: create_err } }
+    if exec_id.is_empty() { return ExecLimitedResult { exit_code: -1i64, said: "", problem: create_err, begun: false } }
     let limit = Limit { exec_id: exec_id.clone(), until_ns: std.perf.now_ns() + limit_s * 1000000000u64 }
     let r = stream_to_file(sock_path, "POST", "/exec/${exec_id}/start", "{\"Detach\":false,\"Tty\":false}", false, "/dev/null", cancel_mark, limit)
     let (pid, said) = number_first(r.stderr)
@@ -720,7 +728,7 @@ pub fn exec_limited(sock_path: str, container_id: str, command: str, limit_s: u6
         end_it(sock_path, container_id, pid)
         return ExecLimitedResult { exit_code: -1i64, said: said, problem: if r.problem == WAS_CANCELLED { ddd.orchestrator.CANCELLED } else { "it took longer than ${limit_s} seconds and was ended" } }
     }
-    ExecLimitedResult { exit_code: if r.problem.is_empty() { exec_exit_code(sock_path, exec_id) } else { -1i64 }, said: said, problem: r.problem }
+    ExecLimitedResult { exit_code: if r.problem.is_empty() { exec_exit_code(sock_path, exec_id) } else { -1i64 }, said: said, problem: r.problem, begun: r.begun }
 }
 
 /// Write an image to a tar file. Named by its id, the file carries no tag, so loading it can take none over.
@@ -921,18 +929,23 @@ pub fn has_filled_file(sock_path: str, id: str, path: str) -> bool needs { std.s
     match stat_size(r.head) { .Some(n) => n > 0u64, .None => true }
 }
 
-/// Is there nothing left to undo? A container can stop, be deleted or be started by someone else during its backup.
+/// Does this error say that there is no such container any more?
+pub fn is_missing(err: str) -> bool { err.contains("No such container") }
+
+/// Is there nothing left to undo? A paused container can stop, be deleted or be started by someone else during its backup.
+/// One that DDD itself has stopped and that is gone now is a loss that somebody has to hear of.
 pub fn nothing_to_resume(err: str, how: str) -> bool {
-    err.is_empty() || err.contains("No such container") || (how == "pause" && (err.contains("is not paused") || err.contains("is not running")))
+    err.is_empty() || (how == "pause" && is_missing(err)) || (how == "pause" && (err.contains("is not paused") || err.contains("is not running")))
 }
 
 /// Undo `pause_container` or `stop_container`, retrying: leaving a service down is worse than a slow backup.
-pub fn resume_container(sock_path: str, id: str, how: str) -> str needs { std.sys.Net, std.sys.Clock } {
+pub fn resume_container(sock_path: str, id: str, how: str, tries: u64 = 5u64) -> str needs { std.sys.Net, std.sys.Clock } {
     let err = ""
-    for _ in 0u64..5u64 {
+    for n in 0u64..tries {
+        if n > 0u64 { std.sys.Clock.sleep(std.time.seconds(1i64)) }
         err = container_action(sock_path, id, if how == "pause" { "unpause" } else { "start" })
         if nothing_to_resume(err, how) { return "" }
-        std.sys.Clock.sleep(std.time.seconds(1i64))
+        if is_missing(err) { return err }
     }
     err
 }

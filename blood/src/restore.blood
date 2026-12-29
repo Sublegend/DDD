@@ -3033,10 +3033,15 @@ fn container_state(sock_path: str, cid: str) -> ContainerState needs { std.sys.N
     out
 }
 
-fn last_log(sock_path: str, cid: str) -> str needs { std.sys.Net } {
+/// The end of a container's log, for messages, the history and notifications. Programs print their addresses and
+/// settings when they fail, so everything that is a secret in the container's environment is taken out.
+pub fn last_log(sock_path: str, cid: str) -> str needs { std.sys.Net } {
+    let info = try { ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(cid)}/json")? } catch { _ => std.json.Value.Null }
+    // Without the environment nobody knows what is a secret.
+    let .Some(cfg) = info.get_view("Config") else { return "its log could not be read" }
     let (out, err) = try { ddd.docker_api.container_logs_tail(sock_path, cid, 5u64)? } catch { _ => ("", "") }
     let all = "${out}${err}".trim()
-    if all.is_empty() { "no log output" } else { all }
+    if all.is_empty() { "no log output" } else { ddd.golden_record.scrub_text(all, ddd.golden_record.read_str_array(cfg, "Env")) }
 }
 
 struct Watched {

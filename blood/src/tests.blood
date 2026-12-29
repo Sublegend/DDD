@@ -942,7 +942,7 @@ test "a_tool_runs_a_job_and_waits_for_it" {
 
         // The text that the caller of the server gets is that of the server
         let asked = ""
-        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } })
+        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
         assert asked == "b" && (r ?? "").contains("done here") && (r ?? "").contains("\"isError\":false")
     }
 }
@@ -5129,15 +5129,15 @@ test "a_tool_changes_jobs_only_where_they_are_kept" {
 
         // The server has a job in memory that waits for its turn. Its file is behind.
         let kept = [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h", last_status: "queued" }].to_vec()
-        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
         assert r is .Some(_)
         assert kept.len() == 2u64 && kept[0u64].last_status == "queued" && kept[1u64].id.starts_with("sch_")
         assert ddd.state.load_schedules(root).is_empty()
-        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
         assert kept.len() == 1u64 && kept[0u64].id.starts_with("sch_")
 
         // Not saved is not done
-        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
         if lost is .Some(s) { assert s.contains("\"isError\":true") }
 
         // A process of its own changes the file
@@ -5233,7 +5233,7 @@ test "a_job_in_the_skipped_hour_runs_at_any_second" {
 test "a_container_that_stopped_by_itself_is_not_held_for_ever" {
     for (err, how, over) in [
         ("", "pause", true), ("Docker HTTP 500: Container abc is not paused", "pause", true), ("Docker HTTP 409: Container abc is not running", "pause", true),
-        ("Docker HTTP 404: No such container: abc", "pause", true), ("Docker HTTP 404: No such container: abc", "stop", true),
+        ("Docker HTTP 404: No such container: abc", "pause", true), ("Docker HTTP 404: No such container: abc", "stop", false),
         ("Docker did not answer", "pause", false), ("Docker did not answer", "stop", false), ("Docker HTTP 500: port is already allocated", "stop", false),
     ] {
         assert ddd.docker_api.nothing_to_resume(err, how) == over
@@ -6757,6 +6757,578 @@ test "the_readme_explains_incremental_backups_only" {
         said = ddd.sets.keep_readme(root, plain, utc, said)
         assert std.sys.Fs.read_text(path)? == "mine"
     }
+}
+
+// ---------------------------------------------------------------- a Docker with one container, made of files
+
+fn docker_file(dir: str, name: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text("${dir}/${name}")? } catch { _ => "" } }
+
+fn put(dir: str, name: str, text: str) needs { std.sys.Fs } { assert ddd.orchestrator.write_file("${dir}/${name}", text) }
+
+fn has(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { _ => false } }
+
+/// Answers like Docker until somebody asks for /quit. The container is what the files in `dir` say: `status`, `inspect`
+/// for more of its settings, `refuse` with the error when it cannot be resumed, `rm` when it is deleted once it stops,
+/// `code` for how a command in it ends. What was asked for is written to `log`.
+fn play_docker(dir: str) needs { std.sys.Net, std.sys.Fs, std.sys.Unix } {
+    let listener = try { std.sys.Unix.listen("${dir}/sock", 16i32)? } catch { _ => return }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = ddd.orchestrator.write_file("${dir}/ready", "")
+    let log = ""
+    while true {
+        let fd = try { std.sys.Unix.accept(listener)? } catch { _ => return }
+        defer std.sys.Net.close_quiet(move fd)
+        let raw = std.bytes.Bytes.new()
+        while true {
+            let n = try { std.sys.Net.recv_upto(fd, mut raw, 65536u64)? } catch { _ => 0u64 }
+            if n == 0u64 { break }
+            let text = try { raw.to_str()? } catch { _ => break }
+            let parts = try { let p = text.split_once("\r\n\r\n")?; (p.before.clone(), p.after.clone()) } catch { _ => continue }
+            let want: u64 = 0u64
+            for line in parts.0.split("\r\n") { if ddd.golden_record.ascii_lower(line).starts_with("content-length:") { want = std.text.parse_u64(line.split(":")[1u64].trim()) ?? 0u64 } }
+            if parts.1.len() >= want { break }
+        }
+        let ask = try { raw.to_str()? } catch { _ => "" }
+        let words = ask.split("\r\n")[0u64].split(" ")
+        if words.len() < 2u64 { continue }
+        let path = words[1u64].split("?")[0u64].clone()
+        log = "${log}${words[0u64]} ${path}\n"
+        let _ = ddd.orchestrator.write_file("${dir}/log", log)
+        if path == "/quit" { return }
+        let status = docker_file(dir, "status")
+        let refuse = docker_file(dir, "refuse")
+        let (code, body) = (204u64, "")
+        if path.ends_with("/create") { code = 201u64; body = "{\"Id\":\"worker1\"}" }
+        else if path.contains("/worker1") { code = 200u64; body = if path.ends_with("/wait") { "{\"StatusCode\":1}" } else { "{\"State\":{\"Status\":\"exited\"}}" } }
+        else if path.starts_with("/exec/") && path.ends_with("/json") { code = 200u64; body = "{\"Running\":false,\"ExitCode\":${if docker_file(dir, "code").is_empty() { "0" } else { docker_file(dir, "code") }}}" }
+        else if path.starts_with("/exec/") { if docker_file(dir, "lost").is_empty() { code = 200u64 } else { code = 404u64; body = "{\"message\":\"No such exec instance: e1\"}" } }
+        else if path == "/containers/json" { code = 200u64; body = if docker_file(dir, "list").is_empty() { "[]" } else { docker_file(dir, "list") } }
+        else if !path.starts_with("/containers/c1/") && !path.starts_with("/containers/web/") { code = 404u64; body = "{\"message\":\"page not found\"}" }
+        else if status == "gone" { code = 404u64; body = "{\"message\":\"No such container: c1\"}" }
+        else if path.ends_with("/pause") { let _ = ddd.orchestrator.write_file("${dir}/status", "paused") }
+        else if path.ends_with("/stop") { let _ = ddd.orchestrator.write_file("${dir}/status", if docker_file(dir, "rm").is_empty() { "exited" } else { "gone" }) }
+        else if path.ends_with("/unpause") || path.ends_with("/start") {
+            if refuse.is_empty() { let _ = ddd.orchestrator.write_file("${dir}/status", "running") } else { code = 500u64; body = "{\"message\":\"${refuse}\"}" }
+        }
+        else if path.ends_with("/exec") {
+            if status == "running" { code = 201u64; body = "{\"Id\":\"e1\"}" } else { code = 409u64; body = "{\"message\":\"container c1 is not running\"}" }
+        }
+        else if path.ends_with("/logs") { code = 200u64; body = docker_file(dir, "logs") }
+        else if path.ends_with("/json") { code = 200u64; body = "{\"Id\":\"c1\",\"Name\":\"/web\",\"State\":{\"Status\":\"${status}\"}${docker_file(dir, "inspect")}}" }
+        let answer: [u8] = "HTTP/1.1 ${code} X\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let _ = try { std.sys.Net.send(fd, answer)? } catch { _ => () }
+    }
+}
+
+fn wait_for_docker(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..500u64 {
+        if try { std.sys.Fs.exists("${dir}/ready")? } catch { _ => false } { return }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+fn end_docker(dir: str) needs { std.sys.Net } { let _ = try { ddd.docker_api.http_request("${dir}/sock", "GET", "/quit", "")?.status } catch { _ => 0u64 } }
+
+fn asked_for(dir: str, what: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0u64
+    for l in docker_file(dir, "log").split("\n") { if l == what { n = n + 1u64 } }
+    n
+}
+
+test "a_container_that_could_not_be_resumed_is_tried_again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_resume")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let sock = "${dir}/sock"
+        let mark = "${dir}/.ddd/resume/c1"
+        scope {
+            let docker = fork { provide { std.sys.Unix.Live } { play_docker(dir) } }
+            wait_for_docker(dir)
+            put(dir, "status", "running")
+            let (busy, _, _) = ddd.orchestrator.hold_container(sock, dir, "me", "c1", "web", "", 0u64)
+            assert ddd.orchestrator.quiesce_container(sock, dir, "c1", "web", "stop") == "" && docker_file(dir, "status") == "exited" && (try { std.sys.Fs.read_text(mark)? } catch { _ => "" }) == "stop"
+            // While its backup is at work, nobody else resumes it.
+            assert ddd.orchestrator.held_containers(dir) == ["c1"].to_vec() && ddd.orchestrator.resume_late(sock, dir, "me", "c1") is .None && docker_file(dir, "status") == "exited"
+            ddd.restore.end_turn(busy)
+
+            put(dir, "refuse", "port is already allocated")
+            let err = ddd.orchestrator.release_container(sock, dir, "c1", "web", "stop", 2u64)
+            assert err.contains("port is already allocated") && asked_for(dir, "POST /containers/c1/start") == 2u64
+            assert ddd.orchestrator.not_resumed("web", err).contains("keeps trying") && (try { std.sys.Fs.read_text(mark)? } catch { _ => "" }) == "stop\nweb"
+            // Not while another backup holds it
+            let (lock, why, note) = ddd.orchestrator.hold_container(sock, dir, "me", "c1", "web", "", 0u64)
+            assert why == "" && note.contains("earlier backup") && note.contains("port is already allocated")
+            assert ddd.orchestrator.resume_late(sock, dir, "me", "c1") is .None
+            ddd.restore.end_turn(lock)
+
+            let again = ddd.orchestrator.resume_late(sock, dir, "me", "c1") ?? ("", "")
+            assert again.0 == "web" && again.1.contains("allocated") && has(mark)
+            put(dir, "refuse", "")
+            let done = ddd.orchestrator.resume_late(sock, dir, "me", "c1") ?? ("", "none")
+            assert done == ("web", "") && docker_file(dir, "status") == "running" && !has(mark)
+            assert ddd.orchestrator.resume_late(sock, dir, "me", "c1") is .None
+
+            // Deleted while it was stopped: that is told, and not tried for ever.
+            put(dir, "rm", "1")
+            assert ddd.orchestrator.quiesce_container(sock, dir, "c1", "web", "stop") == "" && docker_file(dir, "status") == "gone"
+            let lost = ddd.orchestrator.release_container(sock, dir, "c1", "web", "stop")
+            assert ddd.docker_api.is_missing(lost) && ddd.orchestrator.not_resumed("web", lost).contains("is gone") && !has(mark)
+            // One that was only paused has been deleted by somebody else.
+            assert ddd.orchestrator.release_container(sock, dir, "c1", "web", "pause") == ""
+            end_docker(dir)
+            std.tasks.Task.join_ok(move docker)
+        }
+    }
+}
+
+test "a_marker_says_how_far_a_backup_was" {
+    for (text, how, name) in [("pause", "pause", ""), ("stop\n", "stop", ""), ("stop\nweb", "stop", "web"), ("pause\nweb\n", "pause", "web"), ("", "", ""), (" \n", "", ""), ("sto", "", ""), ("x\nweb", "", "")] {
+        assert ddd.orchestrator.read_marker(text) == (how.clone(), name.clone())
+    }
+}
+
+test "a_marker_is_written_completely_or_not_at_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_marker")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("${dir}/.ddd/resume")?
+        let path = "${dir}/.ddd/resume/c1"
+        ddd.orchestrator.make_marker(path, "pause")?
+        // One that is there stays as it is.
+        let kind = try { ddd.orchestrator.make_marker(path, "stop")?; "made" } catch { e => if e.kind is std.sys.IoKind.Exists { "exists" } else { "other" } }
+        assert kind == "exists" && std.sys.Fs.read_text(path)? == "pause"
+        assert ddd.orchestrator.replace_marker(dir, path, "pause\nweb") && std.sys.Fs.read_text(path)? == "pause\nweb"
+        // /dev/full takes no bytes, as a full disk. It was there before, so it stays.
+        assert (try { ddd.orchestrator.make_marker("/dev/full", "x")?; "" } catch { _ => "failed" }) == "failed" && std.sys.Fs.exists("/dev/full")?
+
+        // The next start leaves the container of an unfinished marker alone: nothing here answers as Docker, and it is not asked.
+        for junk in ["", "sto"] {
+            std.sys.write_text(path, junk)?
+            let said = ddd.orchestrator.resume_interrupted("${dir}/none", dir)
+            assert said.len() == 1u64 && said[0u64].contains("as it is") && !said[0u64].starts_with("Could not") && !std.sys.Fs.exists(path)?
+        }
+        // The same for one that is not even text, also without another start.
+        for start in [true, false] {
+            let damaged = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+            let bytes: [u8; 3] = [255u8, 254u8, 0u8]
+            let wrote = try { std.sys.Fs.write_all(damaged, bytes)?; true } catch { _ => false }
+            std.sys.Fs.close_quiet(move damaged)
+            assert wrote
+            if start { assert ddd.orchestrator.resume_interrupted("${dir}/none", dir).len() == 1u64 } else {
+                let (lock, why, note) = ddd.orchestrator.hold_container("${dir}/none", dir, "me", "c1", "web", "", 0u64)
+                assert why == "" && note == ""
+                ddd.restore.end_turn(lock)
+            }
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+/// A disk on which files can be created and not written.
+layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(28i32, "full") }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(28i32, "full") }
+}
+
+test "a_full_disk_leaves_no_marker_behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_full")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        for d in ["resume", "hooks"] { std.sys.Fs.make_dir_all("${dir}/.ddd/${d}")? }
+        provide { FullDisk } {
+            assert ddd.orchestrator.quiesce_container("/none", dir, "c1", "web", "stop").contains("not writable")
+            let (owed, bad) = ddd.hooks.before("/none", dir, "c1", "web", ddd.state.ContainerSettings { target: "container:web", pre_exec: "a", post_exec: "b" }, "")
+            assert owed.container_id == "" && bad.contains("not writable")
+        }
+        for d in ["resume", "hooks"] { assert std.sys.Fs.list("${dir}/.ddd/${d}")?.is_empty() }
+    }
+}
+
+test "containers_started_with_rm_are_never_stopped" {
+    let (mode, note) = ddd.orchestrator.allowed_mode("stop", true, "web")
+    assert mode == "pause" && note.contains("--rm") && note.contains("web")
+    for (asked, auto_remove) in [("stop", false), ("pause", true), ("live", true), ("", true)] { assert ddd.orchestrator.allowed_mode(asked, auto_remove, "web") == (asked.clone(), "") }
+
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_rm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let cfg = ddd.docker_api.SelfMountConfig { backup_dir: dir.clone() }
+        std.sys.write_text("${dir}/status", "running")?
+        std.sys.write_text("${dir}/rm", "1")?
+        std.sys.write_text("${dir}/inspect", ",\"HostConfig\":{\"AutoRemove\":true},\"Config\":{\"Image\":\"app\"},\"Mounts\":[{\"Type\":\"volume\",\"Name\":\"v\",\"Source\":\"/x/v\",\"Destination\":\"/data\",\"RW\":true}]")?
+        scope {
+            let docker = fork { provide { std.sys.Unix.Live } { play_docker(dir) } }
+            wait_for_docker(dir)
+            // The worker of this Docker always fails. What counts is what happens to the container.
+            let r = ddd.orchestrator.backup_container_with_options("${dir}/sock", cfg, dir, "web", ddd.orchestrator.BackupOptions.full(6u8, "stop"))
+            assert !r.ok && std.text.join(r.warnings, " ").contains("--rm")
+            assert asked_for(dir, "POST /containers/c1/stop") == 0u64 && asked_for(dir, "POST /containers/c1/pause") == 1u64 && docker_file(dir, "status") == "running"
+
+            // A container that stays down is told of, also when the backup itself went wrong.
+            put(dir, "refuse", "port is already allocated")
+            let down = ddd.orchestrator.backup_container_with_options("${dir}/sock", cfg, dir, "web", ddd.orchestrator.BackupOptions.full(6u8, "pause"))
+            assert down.after_error.contains("could not be resumed") && down.error.contains("port is already allocated")
+            assert docker_file(dir, ".ddd/resume/c1") == "pause\nweb"
+            // Its lock is free again.
+            let (free, lock) = ddd.orchestrator.container_if_free(dir, "c1")
+            assert free
+            ddd.restore.end_turn(lock)
+
+            // One that crashes and starts again and again cannot be paused. It is stopped, and tried again as well.
+            put(dir, "rm", "")
+            put(dir, "inspect", ",\"Config\":{\"Image\":\"app\"},\"Mounts\":[{\"Type\":\"volume\",\"Name\":\"v\",\"Source\":\"/x/v\",\"Destination\":\"/data\",\"RW\":true}]")
+            put(dir, "refuse", "")
+            assert (ddd.orchestrator.resume_late("${dir}/sock", dir, "", "c1") ?? ("", "none")).1 == ""
+            put(dir, "status", "restarting")
+            put(dir, "refuse", "port is already allocated")
+            let looped = ddd.orchestrator.backup_container_with_options("${dir}/sock", cfg, dir, "web", ddd.orchestrator.BackupOptions.full(6u8, "pause"))
+            assert looped.after_error.contains("could not be resumed") && docker_file(dir, "status") == "exited" && docker_file(dir, ".ddd/resume/c1") == "stop\nweb"
+            put(dir, "refuse", "")
+            assert (ddd.orchestrator.resume_late("${dir}/sock", dir, "", "c1") ?? ("", "none")) == ("web", "") && docker_file(dir, "status") == "running"
+            end_docker(dir)
+            std.tasks.Task.join_ok(move docker)
+        }
+    }
+}
+
+test "one_backup_of_a_container_waits_for_the_other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_turns")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let (first, why, _) = ddd.orchestrator.hold_container("/none", dir, "me", "c1", "web", "")
+        assert why == "" && first >= 0i32
+        assert ddd.orchestrator.container_if_free(dir, "c1") == (false, -1i32)
+        // Other containers are not concerned.
+        let (other, other_why, _) = ddd.orchestrator.hold_container("/none", dir, "me", "c2", "db", "", 0u64)
+        assert other_why == ""
+        ddd.restore.end_turn(other)
+        assert ddd.orchestrator.hold_container("/none", dir, "me", "c1", "web", "", 0u64).1.contains("still running")
+        // Who waits can be cancelled.
+        std.sys.Fs.make_dir_all("${dir}/.ddd/cancel")?
+        std.sys.write_text(ddd.orchestrator.cancel_mark(dir, "job_1"), "")?
+        assert ddd.orchestrator.hold_container("/none", dir, "me", "c1", "web", "job_1").1 == ddd.orchestrator.CANCELLED
+        scope {
+            let second = fork { ddd.orchestrator.hold_container("/none", dir, "me", "c1", "web", "", 20u64) }
+            std.sys.Clock.sleep(std.time.millis(400i64))
+            let _ = ddd.orchestrator.write_file("${dir}/let_go", "")
+            ddd.restore.end_turn(first)
+            let (lock, late, _) = std.tasks.Task.join_ok(move second)
+            assert late == "" && lock >= 0i32
+            ddd.restore.end_turn(lock)
+        }
+    }
+}
+
+fn made_up(m: ddd.hooks.MadeUp) -> str { match m { ddd.hooks.MadeUp.Later => "later", ddd.hooks.MadeUp.Dropped => "dropped", ddd.hooks.MadeUp.Done { bad } => "done ${bad}" } }
+
+test "a_command_that_could_not_start_stays_owed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_owed")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let sock = "${dir}/sock"
+        let mark = "${dir}/.ddd/hooks/c1"
+        let s = ddd.state.ContainerSettings { target: "container:web", post_exec: "app on" }
+        scope {
+            let docker = fork { provide { std.sys.Unix.Live } { play_docker(dir) } }
+            wait_for_docker(dir)
+            put(dir, "status", "exited")
+            let (busy, _, _) = ddd.orchestrator.hold_container(sock, dir, "me", "c1", "web", "", 0u64)
+            let (owed, bad) = ddd.hooks.before(sock, dir, "c1", "web", s, "")
+            assert bad == "" && owed.container_id == "c1" && ddd.hooks.waiting(dir).is_empty()
+            // When its process dies, the lock is free and the command still owed.
+            ddd.restore.end_turn(busy)
+            assert ddd.hooks.waiting(dir).len() == 1u64
+            assert ddd.hooks.after(sock, dir, mut owed).contains("keeps trying") && owed.container_id == ""
+            let left = ddd.hooks.waiting(dir)
+            assert left.len() == 1u64 && left[0u64].command == "app on" && ddd.hooks.left_over(dir).len() == 1u64
+
+            // As long as the container exists and is down, and while a backup has it.
+            assert ddd.hooks.make_up(sock, dir, left[0u64]) is ddd.hooks.MadeUp.Later && has(mark)
+            assert ddd.hooks.make_up("${dir}/nobody", dir, left[0u64]) is ddd.hooks.MadeUp.Later && has(mark)
+            put(dir, "status", "running")
+            let (free, lock) = ddd.orchestrator.container_if_free(dir, "c1")
+            assert free && ddd.hooks.make_up(sock, dir, left[0u64]) is ddd.hooks.MadeUp.Later
+            ddd.restore.end_turn(lock)
+            assert asked_for(dir, "POST /exec/e1/start") == 0u64
+            // Docker was started anew between the two steps: it does not know the command any more.
+            put(dir, "lost", "1")
+            assert ddd.hooks.make_up(sock, dir, left[0u64]) is ddd.hooks.MadeUp.Later && has(mark) && asked_for(dir, "POST /exec/e1/start") == 1u64
+            put(dir, "lost", "")
+            assert made_up(ddd.hooks.make_up(sock, dir, left[0u64])) == "done " && !has(mark) && asked_for(dir, "POST /exec/e1/start") == 2u64
+            // Somebody else has run it: once is enough.
+            assert made_up(ddd.hooks.make_up(sock, dir, left[0u64])) == "dropped" && asked_for(dir, "POST /exec/e1/start") == 2u64
+
+            // One that ran and failed is not run again.
+            put(dir, "code", "3")
+            let (second, _) = ddd.hooks.before(sock, dir, "c1", "web", s, "")
+            assert ddd.hooks.after(sock, dir, mut second).contains("code 3") && !has(mark)
+
+            // Without its container there is nothing to run it in.
+            put(dir, "status", "gone")
+            let (third, _) = ddd.hooks.before(sock, dir, "c1", "web", s, "")
+            assert made_up(ddd.hooks.make_up(sock, dir, third)).contains("gone") && !has(mark)
+            end_docker(dir)
+            std.tasks.Task.join_ok(move docker)
+        }
+        assert ddd.hooks.pause_after(0u64) < ddd.hooks.pause_after(400u64) && ddd.hooks.pause_after(400u64) < ddd.hooks.pause_after(90000u64)
+    }
+}
+
+test "a_container_that_stays_down_makes_the_job_incomplete" {
+    let r = ddd.orchestrator.ContainerBackupResult { ok: true, container_name: "web", status: "complete", archive_name: "web_1.tar.gz", after_error: "'web' could not be resumed after the backup" }
+    let one = ddd.server.container_item("web", r)
+    let (status, error) = ddd.server.job_outcome([one].to_vec())
+    assert status == "partial" && error.contains("could not be resumed")
+    r.status = "partial"
+    assert ddd.server.job_outcome([ddd.server.container_item("web", r)].to_vec()).1.contains("could not be resumed")
+}
+
+test "who_waits_for_a_backup_gets_its_result" {
+    let j = ddd.state.JobRecord { id: "job_1", kind: "backup", target: "web", status: "done", result_json: "{\"ok\":true,\"archive_name\":\"web_1.tar.gz\"}" }
+    assert ddd.server.waited_backup("job_1", .Some(j.clone())) == (200u64, "OK", "{\"ok\":true,\"archive_name\":\"web_1.tar.gz\"}")
+    j.status = "failed"
+    j.result_json = "{\"ok\":false,\"error\":\"x\"}"
+    assert ddd.server.waited_backup("job_1", .Some(j.clone())) == (500u64, "Error", "{\"ok\":false,\"error\":\"x\"}")
+    // Without a result: it is still running when DDD stops, or never began.
+    for (status, error, want) in [("running", "", 503u64), ("failed", "Too many jobs are waiting", 503u64), ("failed", "DDD is stopping", 503u64), ("failed", "other", 500u64)] {
+        let none = ddd.state.JobRecord { id: "job_1", kind: "backup", target: "web", status: status.clone(), error: error.clone() }
+        let (code, _, body) = ddd.server.waited_backup("job_1", .Some(none))
+        let v = std.json.Value.parse(body)?
+        assert code == want && !ddd.golden_record.get_bool_field(v, "ok", true) && ddd.golden_record.get_str_field(v, "error") != "" && ddd.golden_record.get_str_field(v, "job_id") == "job_1"
+    }
+    assert ddd.server.waited_backup("job_1", .None).0 == 500u64
+}
+
+test "backup_tools_go_through_the_jobs_of_the_server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_mcp_jobs")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        let ctx = ddd.mcp.McpContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.Full, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "test" }
+        let seen = ""
+        for (tool, args) in [("ddd_backup_container", "{\"container\":\"web\",\"scope\":\"data_only\"}"), ("ddd_backup_stack", "{\"stack\":\"blog\",\"containers\":[\"a\",\"b\"]}")] {
+            let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}", ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) =>
+                seen = "${seen}${item.kind} ${item.name} ${std.text.join(item.containers, "+")} ${opts.scope};"
+                (true, "{\"ok\":true,\"backup_scope\":\"${opts.scope}\",\"archive_name\":\"x.tar.gz\"}")
+            })
+            assert (r ?? "").contains("x.tar.gz") && (r ?? "").contains("\"isError\":false")
+        }
+        assert seen == "container web  data_only;stack blog a+b full;"
+        let log = ddd.state.load_audit(root)
+        assert log.len() == 2u64 && log[0u64].detail == "scope=data_only archive=x.tar.gz" && log[0u64].ok
+    }
+}
+
+test "logs_are_told_without_secrets" {
+    let gone = "***REDACTED***"
+    let env = ["DB_PASSWORD=hunter22", "PIN_TOKEN=4711", "DATABASE_URL=postgres://app:s3cretpw@db/x", "APP_NAME=shop", "TLS_PRIVATE_KEY=-----BEGIN-----\nabcdefgh\nijklmnop"].to_vec()
+    for (said, told) in [
+        ("login failed for hunter22", "login failed for ${gone}"),
+        ("x=hunter22,y [hunter22]", "x=${gone},y [${gone}]"),
+        ("cannot reach postgres://app:s3cretpw@db/x", "cannot reach ${gone}"),
+        ("password s3cretpw is wrong", "password ${gone} is wrong"),
+        ("pin 4711 and port 14711", "pin ${gone} and port 14711"),
+        ("key abcdefgh\nijklmnop", "key ${gone}\n${gone}"),
+        ("bad pin 4711\nexiting", "bad pin ${gone}\nexiting"), ("pin [4711]\t{4711}\r\n4711.", "pin [${gone}]\t{${gone}}\r\n${gone}."), ("a4711 4711b x_4711", "a4711 4711b x_4711"),
+        ("shop is up", "shop is up"),
+    ] { assert ddd.golden_record.scrub_text(said, env) == told }
+    // What no environment tells
+    for (said, told) in [
+        ("dial postgres://app:secret@host/db failed", "dial postgres://${gone}@host/db failed"),
+        ("redis://:p@ss@cache:6379,amqp://u:pw@mq", "redis://${gone}@cache:6379,amqp://${gone}@mq"),
+        ("url=\"https://token@git.example/x\"", "url=\"https://${gone}@git.example/x\""),
+        ("dsn host=db password=abc user=me", "dsn host=db password=${gone} user=me"),
+        ("amqp://guest@mq and http://host/a@b", "amqp://guest@mq and http://host/a@b"),
+        ("host=db;password=hunter22;user=app", "host=db;password=${gone};user=app"), ("dsn=host=db,password=hunter22", "dsn=host=db,password=${gone}"),
+        ("GET https://api.example/hook?foo=1&api_key=sk_live_12345 failed", "GET https://api.example/hook?foo=1&api_key=${gone} failed"),
+        ("api_key=abc&foo=1\tPassword=x\nTOKEN=y", "api_key=${gone}&foo=1\tPassword=${gone}\nTOKEN=${gone}"), ("Server=db; User Id=me; Password=a,b;c; Pooling=1", "Server=db; User Id=me; Password=${gone}; Pooling=1"),
+        ("password='two words' user=me", "password=${gone} user=me"), ("{\"dsn\":\"password=abc\"}", "{\"dsn\":\"password=${gone}\"}"), ("password= and password=", "password= and password="),
+        ("password=a,b user=me", "password=${gone} user=me"), ("password=a;b user=me", "password=${gone} user=me"), ("password=it's'mine now", "password=${gone} now"),
+        ("{\"msg\":\"password=\\\"two words\\\" user=me\"}", "{\"msg\":\"password=${gone} user=me\"}"), ("password=\"open end", "password=${gone} end"),
+        ("a://b://c", "a://b://c"), ("", ""), ("://", "://"), ("ünï http://ü:ü@h", "ünï http://${gone}@h"),
+    ] { assert ddd.golden_record.scrub_text(said, []) == told }
+    let j = ddd.state.JobRecord { id: "a", kind: "drill", target: "web", status: "failed", error: "stopped: mysql://u:pw@db", result_json: "{}" }
+    ddd.server.hide_from_readers(mut j)
+    assert j.result_json == "" && j.error == "stopped: mysql://${gone}@db"
+    assert !ddd.care.drill_problems([ddd.state.DrillRecord { kind: "container", target: "web", archive_name: "x", ok: false, message: "mysql://u:pw@db", at_epoch: 1u64, duration_s: 1u64 }].to_vec(), [], ["container:web"].to_vec())[0u64].contains("pw")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_logs")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        std.sys.write_text("${dir}/logs", "FATAL: password hunter22 refused by postgres://app:other@db/x")?
+        scope {
+            let docker = fork { provide { std.sys.Unix.Live } { play_docker(dir) } }
+            wait_for_docker(dir)
+            // Nobody knows what is a secret here.
+            assert ddd.restore.last_log("${dir}/sock", "c1") == "its log could not be read"
+            put(dir, "inspect", ",\"Config\":{\"Env\":[\"DB_PASSWORD=hunter22\"]}")
+            assert ddd.restore.last_log("${dir}/sock", "c1") == "FATAL: password ${gone} refused by postgres://${gone}@db/x"
+            end_docker(dir)
+            std.tasks.Task.join_ok(move docker)
+        }
+    }
+}
+
+fn left_workers(owner: str, state: str) -> str {
+    "[{\"Id\":\"old1\",\"Names\":[\"/ddd-worker-bk-web-1\"],\"State\":\"running\",\"Labels\":{\"ddd.worker\":\"true\",\"ddd.target\":\"web\",\"ddd.owner\":\"${owner}\"}},{\"Id\":\"old2\",\"Names\":[\"/ddd-worker-bk-db-1\"],\"State\":\"running\",\"Labels\":{\"ddd.worker\":\"true\",\"ddd.target\":\"db\",\"ddd.owner\":\"${owner}\"}},{\"Id\":\"cli\",\"Names\":[\"/cli\"],\"State\":\"${state}\"}]"
+}
+
+test "a_backup_whose_process_died_does_not_keep_its_container" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_orphan")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let sock = "${dir}/sock"
+        std.sys.Fs.make_dir_all("${dir}/.ddd/resume")?
+        scope {
+            let docker = fork { provide { std.sys.Unix.Live } { play_docker(dir) } }
+            wait_for_docker(dir)
+            // Nobody has the lock, but a DDD that knows none is at work.
+            put(dir, "status", "exited")
+            put(dir, ".ddd/resume/c1", "stop")
+            put(dir, "list", left_workers("cli", "running"))
+            assert ddd.orchestrator.resume_late(sock, dir, "me", "c1") is .None && docker_file(dir, "status") == "exited"
+            assert ddd.orchestrator.hold_container(sock, dir, "me", "c1", "web", "", 0u64).1.contains("still running")
+            // Its container has ended, or it was a process in the one of this DDD: its worker goes first.
+            for (owner, state) in [("cli", "exited"), ("me", "running")] {
+                put(dir, "status", "exited")
+                put(dir, ".ddd/resume/c1", "stop")
+                put(dir, "list", left_workers(owner, state))
+                let before = asked_for(dir, "DELETE /containers/old1")
+                let (lock, why, note) = ddd.orchestrator.hold_container(sock, dir, "me", "c1", "web", "", 0u64)
+                assert why == "" && note == "" && docker_file(dir, "status") == "running" && !has("${dir}/.ddd/resume/c1")
+                assert asked_for(dir, "DELETE /containers/old1") == before + 1u64 && asked_for(dir, "DELETE /containers/old2") == 0u64
+                ddd.restore.end_turn(lock)
+            }
+            // The server does not wait for the next backup.
+            put(dir, "status", "paused")
+            put(dir, ".ddd/resume/c1", "pause")
+            assert (ddd.orchestrator.resume_late(sock, dir, "me", "c1") ?? ("", "none")) == ("web", "") && docker_file(dir, "status") == "running"
+            end_docker(dir)
+            std.tasks.Task.join_ok(move docker)
+        }
+    }
+}
+
+test "nothing_is_made_up_for_without_the_drive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_no_drive")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("${dir}/b")?
+        let b = "${dir}/b"
+        let ctx = ddd.server.ServerContext {
+            sock_path: "${dir}/sock", backup_dir: b.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: b.clone(), expect_marker: true },
+            auth: ddd.auth.AuthConfig { enabled: false, password_enabled: false, password: "", api_token: "", readonly_token: "", signing_key: [], session_ttl_secs: 0u64 },
+            zone: ddd.zones.Zone.utc(), zone_error: "", place: ddd.offsite.place_of("", "", "", "", "", "", ""),
+        }
+        let owed = ddd.hooks.Owed { container_id: "c1", name: "web", command: "app on" }
+        let state = ddd.state.AppState.empty()
+        state.expect_marker = true
+        state.owed = [owed.clone()].to_vec()
+        let st = std.sync.Shared.new_mutex(move state)
+        let todo = ddd.server.ToDo.new()
+        scope {
+            let docker = fork { provide { std.sys.Unix.Live } { play_docker(dir) } }
+            wait_for_docker(dir)
+            put(dir, "status", "running")
+            ddd.server.make_up_once(ctx, st, mut todo)
+            assert asked_for(dir, "POST /exec/e1/start") == 0u64 && !has("${b}/.ddd")
+
+            // With the drive the command turns up again, and runs. It cannot be started yet, so it is open in memory.
+            put(dir, "status", "exited")
+            let _ = try { std.sys.Fs.make_dir_all("${b}/.ddd/hooks")? } catch { _ => () }
+            put(b, ddd.mount_guard.MARKER, "")
+            put(b, ".ddd/hooks/c1", std.json.encode(owed))
+            ddd.server.make_up_once(ctx, st, mut todo)
+            assert asked_for(dir, "POST /exec/e1/start") == 0u64 && has("${b}/.ddd/hooks/c1")
+
+            // The drive goes away, and the container comes up.
+            let _ = try { std.sys.Fs.rename(b, "${dir}/away")? } catch { _ => () }
+            let _ = try { std.sys.Fs.make_dir_all(b)? } catch { _ => () }
+            put(dir, "status", "running")
+            std.sys.Clock.sleep(std.time.millis(5100i64))
+            ddd.server.make_up_once(ctx, st, mut todo)
+            assert asked_for(dir, "POST /exec/e1/start") == 0u64 && !has("${b}/.ddd")
+
+            let _ = try { std.sys.Fs.remove_tree(b)? } catch { _ => () }
+            let _ = try { std.sys.Fs.rename("${dir}/away", b)? } catch { _ => () }
+            ddd.server.make_up_once(ctx, st, mut todo)
+            assert asked_for(dir, "POST /exec/e1/start") == 1u64 && !has("${b}/.ddd/hooks/c1")
+            ddd.server.make_up_once(ctx, st, mut todo)
+            assert asked_for(dir, "POST /exec/e1/start") == 1u64
+            end_docker(dir)
+            std.tasks.Task.join_ok(move docker)
+        }
+        std.sync.Shared.release_mutex(move st)
+    }
+}
+
+test "each_container_that_is_down_has_its_own_pace" {
+    let down = [ddd.server.Down { id: "old", since: 1000u64, next: 9000u64 }, ddd.server.Down { id: "back", since: 1000u64, next: 9000u64 }].to_vec()
+    assert ddd.server.due_to_resume(mut down, ["old", "new"].to_vec(), 8900u64) == ["new"].to_vec()
+    assert down.len() == 1u64 && down[0u64].id == "old"
+    assert ddd.server.due_to_resume(mut down, ["old", "new"].to_vec(), 9000u64) == ["old", "new"].to_vec()
+    // The clock was put back.
+    assert ddd.server.due_to_resume(mut down, ["old"].to_vec(), 100u64) == ["old"].to_vec()
+}
+
+test "a_job_of_many_tells_what_happened_after_a_backup" {
+    let good = ddd.server.container_item("a", ddd.orchestrator.ContainerBackupResult { ok: true, container_name: "a", status: "complete", archive_name: "a_1.tar.gz" })
+    let stack = ddd.orchestrator.StackBackupResult { ok: true, stack_name: "blog", containers: [], status: "partial", archive_name: "stack_blog_1.tar", after_error: "'web' could not be resumed", warnings: ["web: 'web' could not be resumed", "db: 1 item(s) are missing"].to_vec() }
+    let (status, error) = ddd.server.job_outcome([good, ddd.server.stack_item("blog", stack)].to_vec())
+    assert status == "partial" && error.contains("missing") && error.contains("could not be resumed")
+    assert ddd.server.worth_retrying([ddd.server.stack_item("blog", stack)].to_vec(), []).1.contains("could not be resumed")
+    // Said once is enough.
+    stack.warnings = ["web: 'web' could not be resumed"].to_vec()
+    assert ddd.server.job_outcome([ddd.server.stack_item("blog", stack)].to_vec()).1.split("could not").len() == 2u64
 }
 
 test "only_labelled_containers_are_workers" {

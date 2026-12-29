@@ -819,6 +819,153 @@ pub fn secret_values(env: Vec<str>, image: str, container: str) -> Vec<str> {
     found
 }
 
+/// Text that a program printed, without passwords: those in addresses, those after a word such as `password=`, and with
+/// the environment of the program also those in there, wherever they stand.
+pub fn scrub_text(text: str, env: Vec<str>) -> str {
+    let out = text.clone()
+    let known = Vec.new<str>()
+    for item in env {
+        let (name, value) = try { let p = item.split_once("=")?; (p.before.clone(), p.after.clone()) } catch { _ => continue }
+        if !is_secret_env(name, value) { continue }
+        // Of a key with many lines each one is a secret. An address is one because of the password in it.
+        for line in value.split("\n") { known.push(line.trim()) }
+        let (user, password) = login_in(value)
+        known.push(if password.is_empty() { user } else { password })
+    }
+    known.sort_by { (a: str, b: str) -> std.Ordering => b.len().cmp(a.len()) }
+    // A short one would tear ordinary words apart, so it goes only where it stands alone.
+    for k in known { if k.len() >= 6u64 { out = std.text.replace(out, k, HIDDEN) } else if k.len() >= 3u64 && may_be_secret(k) { out = hide_alone(out, k) } }
+    let lines = Vec.new<str>()
+    for line in out.split("\n") {
+        let words = Vec.new<str>()
+        for w in line.split(" ") {
+            words.push(hide_logins(w))
+        }
+        lines.push(std.text.join(words, " "))
+    }
+    hide_settings(std.text.join(lines, "\n"))
+}
+
+fn is_word_byte(c: u8) -> bool { (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8 }
+
+/// Take a secret out of a text wherever it is not a part of a longer word or number.
+fn hide_alone(text: str, secret: str) -> str {
+    let w: [u8] = text
+    let k: [u8] = secret
+    if k.len() == 0u64 || !text.contains(secret) { return text.clone() }
+    let b = std.bytes.Bytes.with_capacity(w.len() + 16u64)
+    let i: u64 = 0u64
+    while i < w.len() {
+        let end = i + k.len()
+        let whole = end <= w.len() && (i == 0u64 || !is_word_byte(w[i - 1u64])) && (end == w.len() || !is_word_byte(w[end]))
+        if whole { for j in 0u64..k.len() { if w[i + j] != k[j] { whole = false; break } } }
+        if whole { b.push_str(HIDDEN); i = end } else { b.push_byte(w[i]); i = i + 1u64 }
+    }
+    try { b.to_str()? } catch { _ => HIDDEN.clone() }
+}
+
+/// Does a name and a "=" begin here, as in the second half of `host=db;user=app`?
+fn begins_setting(b: [u8], from: u64) -> bool {
+    let i = from
+    while i < b.len() && (is_word_byte(b[i]) || b[i] == 45u8 || b[i] == 46u8) { i = i + 1u64 }
+    i > from && i < b.len() && b[i] == 61u8
+}
+
+/// Where the value ends that begins at `from`. One in quotes ends with them. A separator can be a part of a password, so
+/// it only counts as one with another setting or nothing behind it.
+fn value_end(b: [u8], from: u64) -> u64 {
+    // Text inside of JSON has a backslash before its quotes.
+    let q = if from < b.len() && b[from] == 92u8 { from + 1u64 } else { from }
+    if q < b.len() && (b[q] == 34u8 || b[q] == 39u8) {
+        for i in (q + 1u64)..b.len() {
+            if b[i] == b[q] && (i + 1u64 == b.len() || !is_word_byte(b[i + 1u64])) { return i + 1u64 }
+            if b[i] == 10u8 { break }
+        }
+    }
+    for i in from..b.len() {
+        let c = b[i]
+        if c <= 32u8 || (i > q && (c == 34u8 || c == 39u8) && (i + 1u64 == b.len() || !is_word_byte(b[i + 1u64]))) { return i }
+        if (c == 59u8 || c == 38u8 || c == 44u8) && (i + 1u64 == b.len() || b[i + 1u64] <= 32u8 || begins_setting(b, i + 1u64)) { return i }
+    }
+    b.len()
+}
+
+/// Every `password=value` in a text without the value, also in the middle of a connection string or an address.
+fn hide_settings(text: str) -> str {
+    let t: [u8] = text
+    let b = std.bytes.Bytes.with_capacity(t.len() + 16u64)
+    let i: u64 = 0u64
+    let name_at: u64 = 0u64
+    while i < t.len() {
+        let c = t[i]
+        b.push_byte(c)
+        i = i + 1u64
+        if c == 61u8 {
+            let name = try { std.text.from_utf8_slice(t[name_at..(i - 1u64)])? } catch { _ => "" }
+            let end = value_end(t, i)
+            let value = try { std.text.from_utf8_slice(t[i..end])? } catch { _ => "" }
+            if is_secret_option(name) && may_be_secret(value) {
+                b.push_str(HIDDEN)
+                i = end
+            }
+        }
+        if !(is_word_byte(c) || c == 45u8 || c == 46u8) { name_at = i }
+    }
+    try { b.to_str()? } catch { _ => HIDDEN.clone() }
+}
+
+/// Where an address in `b` that begins at `from`, behind its "://", ends its user and password: the place of the last "@"
+/// before its path.
+fn login_end(b: [u8], from: u64) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in from..b.len() {
+        let c = b[i]
+        if c <= 32u8 || c == 47u8 || c == 63u8 || c == 35u8 || c == 34u8 || c == 39u8 || c == 60u8 || c == 62u8 { break }
+        if c == 64u8 { at = .Some(i) }
+    }
+    at
+}
+
+/// The user and the password in the first address that has them.
+fn login_in(text: str) -> (str, str) {
+    let rest = text.clone()
+    while true {
+        let after = try { rest.split_once("://")?.after.clone() } catch { _ => return ("", "") }
+        let b: [u8] = after
+        if login_end(b, 0u64) is .Some(end) {
+            let v: view str = after[0u64..end]
+            let login = v.to_owned()
+            return try { let p = login.split_once(":")?; (p.before.clone(), p.after.clone()) } catch { _ => (login, "") }
+        }
+        rest = after
+    }
+    ("", "")
+}
+
+/// `postgres://app:secret@db/x` without the user and the password. A user alone is no secret, except for the web, where
+/// it is a token.
+fn hide_logins(word: str) -> str {
+    if !word.contains("://") || !word.contains("@") { return word.clone() }
+    let web = ascii_lower(word).contains("http://") || ascii_lower(word).contains("https://")
+    let w: [u8] = word
+    let b = std.bytes.Bytes.with_capacity(w.len() + 16u64)
+    let i: u64 = 0u64
+    while i < w.len() {
+        b.push_byte(w[i])
+        i = i + 1u64
+        if i < 3u64 || w[i - 1u64] != 47u8 || w[i - 2u64] != 47u8 || w[i - 3u64] != 58u8 { continue }
+        if login_end(w, i) is .Some(end) {
+            let colon = false
+            for k in i..end { if w[k] == 58u8 && k + 1u64 < end { colon = true } }
+            if colon || (web && end > i) {
+                b.push_str(HIDDEN)
+                i = end
+            }
+        }
+    }
+    try { b.to_str()? } catch { _ => HIDDEN.clone() }
+}
+
 pub fn scrub_labels(labels_json: str) -> str {
     let v = try { std.json.Value.parse(labels_json)? } catch { _ => return labels_json.clone() }
     let b = std.bytes.Bytes.new()
