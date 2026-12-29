@@ -6267,6 +6267,7 @@ test "logs_are_told_without_secrets" {
         ("password s3cretpw is wrong", "password ${gone} is wrong"),
         ("pin 4711 and port 14711", "pin ${gone} and port 14711"),
         ("key abcdefgh\nijklmnop", "key ${gone}\n${gone}"),
+        ("bad pin 4711\nexiting", "bad pin ${gone}\nexiting"), ("pin [4711]\t{4711}\r\n4711.", "pin [${gone}]\t{${gone}}\r\n${gone}."), ("a4711 4711b x_4711", "a4711 4711b x_4711"),
         ("shop is up", "shop is up"),
     ] { assert ddd.golden_record.scrub_text(said, env) == told }
     // What no environment tells
@@ -6276,6 +6277,12 @@ test "logs_are_told_without_secrets" {
         ("url=\"https://token@git.example/x\"", "url=\"https://${gone}@git.example/x\""),
         ("dsn host=db password=abc user=me", "dsn host=db password=${gone} user=me"),
         ("amqp://guest@mq and http://host/a@b", "amqp://guest@mq and http://host/a@b"),
+        ("host=db;password=hunter22;user=app", "host=db;password=${gone};user=app"), ("dsn=host=db,password=hunter22", "dsn=host=db,password=${gone}"),
+        ("GET https://api.example/hook?foo=1&api_key=sk_live_12345 failed", "GET https://api.example/hook?foo=1&api_key=${gone} failed"),
+        ("api_key=abc&foo=1\tPassword=x\nTOKEN=y", "api_key=${gone}&foo=1\tPassword=${gone}\nTOKEN=${gone}"), ("Server=db; User Id=me; Password=a,b;c; Pooling=1", "Server=db; User Id=me; Password=${gone}; Pooling=1"),
+        ("password='two words' user=me", "password=${gone} user=me"), ("{\"dsn\":\"password=abc\"}", "{\"dsn\":\"password=${gone}\"}"), ("password= and password=", "password= and password="),
+        ("password=a,b user=me", "password=${gone} user=me"), ("password=a;b user=me", "password=${gone} user=me"), ("password=it's'mine now", "password=${gone} now"),
+        ("{\"msg\":\"password=\\\"two words\\\" user=me\"}", "{\"msg\":\"password=${gone} user=me\"}"), ("password=\"open end", "password=${gone} end"),
         ("a://b://c", "a://b://c"), ("", ""), ("://", "://"), ("ünï http://ü:ü@h", "ünï http://${gone}@h"),
     ] { assert ddd.golden_record.scrub_text(said, []) == told }
     let j = ddd.state.JobRecord { id: "a", kind: "drill", target: "web", status: "failed", error: "stopped: mysql://u:pw@db", result_json: "{}" }
@@ -6299,4 +6306,8 @@ test "logs_are_told_without_secrets" {
             std.tasks.Task.join_ok(move docker)
         }
     }
+}
+
+fn left_workers(owner: str, state: str) -> str {
+    "[{\"Id\":\"old1\",\"Names\":[\"/ddd-worker-bk-web-1\"],\"State\":\"running\",\"Labels\":{\"ddd.target\":\"web\",\"ddd.owner\":\"${owner}\"}},{\"Id\":\"old2\",\"Names\":[\"/ddd-worker-bk-db-1\"],\"State\":\"running\",\"Labels\":{\"ddd.target\":\"db\",\"ddd.owner\":\"${owner}\"}},{\"Id\":\"cli\",\"Names\":[\"/cli\"],\"State\":\"${state}\"}]"
 }
