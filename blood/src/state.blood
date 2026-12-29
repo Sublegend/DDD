@@ -1420,6 +1420,9 @@ fn drop_index(backup_dir: str, filename: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.remove_tree("${backup_dir}/.ddd/index/${filename}")? } catch { std.sys.IoError { .. } => () }
 }
 
+/// How far ahead of the clock the time of a backup may be, before it counts as one that was wrong.
+const AHEAD_SECS: u64 = 86400u64
+
 /// What a round of deleting old backups did.
 pub struct Pruned {
     deleted: Vec<str>,
@@ -1429,7 +1432,7 @@ pub struct Pruned {
 /// Delete what a job no longer keeps of one container or stack. Backups made by hand or by another job are never
 /// deleted, and neither is a full one while a small one builds on it: it goes in a later round. Nothing is deleted while
 /// it is not known what has to stay. A backup that is damaged, or builds on a damaged one, counts as incomplete, so it
-/// never takes the place of a good one.
+/// never takes the place of a good one. `just_made` is the archive that this round follows: it stays whatever its name says.
 pub fn apply_retention(
     backup_dir: str,
     target_kind: str,
@@ -1437,6 +1440,8 @@ pub fn apply_retention(
     keep: Keep,
     zone: ddd.zones.Zone,
     schedule_id: str,
+    now_s: u64,
+    just_made: str = "",
 ) -> Pruned needs { std.sys.Fs } {
     let out = Pruned { deleted: [], kept_all: "" }
     if keep.is_all() { return out }
@@ -1454,13 +1459,15 @@ pub fn apply_retention(
         let scope = try { scopes.get_str(item.filename)? } catch { _ => "" }
         // Nothing is known about it, so it is left alone.
         if scope.is_empty() { continue }
+        // From a time when the clock was wrong. It stays, but takes the place of none that was made since.
+        if item.modified_epoch > now_s + AHEAD_SECS { continue }
         let damaged = failed_check(backup_dir, item.filename, checks) || (!item.base.is_empty() && failed_check(backup_dir, item.base, checks))
         backups.push((item.modified_epoch, scope != "partial" && !damaged))
         mine.push(item.clone())
     }
     let stays = keeps(backups, keep, zone)
     for i in 0u64..mine.len() {
-        if stays[i] { continue }
+        if stays[i] || mine[i].filename == just_made { continue }
         // A small backup is newer than its full one, so it has already had its turn.
         let needed = false
         for n in mine[i].needed_by { if !out.deleted.contains(n) { needed = true } }

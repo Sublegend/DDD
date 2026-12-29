@@ -252,16 +252,16 @@ test "retention_counts_only_complete_full_backups" {
         assert ddd.state.save_job_titles(root, titles)
         assert (try { ddd.state.load_job_titles(root).get_str("app_1000.tar.gz")? == "Nightly" } catch { _ => false })
         assert !(try { ddd.state.load_job_titles(root).get_str("deleted_long_ago.tar.gz")?; true } catch { _ => false })
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "another").deleted.is_empty()
+        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "another", 1900000000u64).deleted.is_empty()
         assert !(try { ddd.state.load_scopes(root).get_str("deleted_long_ago.tar.gz")?; true } catch { _ => false })
 
         // Two full ones stay (7, 4). Partials newer than those stay (9, 8, but at most two); older ones go.
-        let deleted = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(2u64), ddd.zones.Zone.utc(), "sch").deleted
+        let deleted = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(2u64), ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted
         assert deleted.len() == 4u64
         for n in ["0", "1", "2", "5"] { assert deleted.contains("app_100${n}.tar.gz") }
 
         // Failing for a while must never eat the last good backup.
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch").deleted.len() == 2u64
+        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.len() == 2u64
         assert std.sys.Fs.exists("${root}/app_1007.tar.gz")?
         assert std.sys.Fs.exists("${root}/app_1003.tar.gz")?
     }
@@ -1747,12 +1747,12 @@ test "a_damaged_backup_never_takes_the_place_of_a_good_one" {
         for n in all { checks.insert(n.clone(), ddd.state.check_note(n != "app_200.tar.gz", ddd.state.check_stamp(root, n))) }
         assert ddd.state.save_checks(root, checks)
         let two = ddd.state.Keep.newest(2u64)
-        assert ddd.state.apply_retention(root, "container", "app", two, ddd.zones.Zone.utc(), "sch").deleted.is_empty()
+        assert ddd.state.apply_retention(root, "container", "app", two, ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.is_empty()
         assert std.sys.Fs.exists("${root}/app_100.tar.gz")?
         // Good ones do take the place of all of them.
         for n in ["app_500.tar.gz", "app_600.tar.gz"] { all.push(n.clone()) }
         retention_folder(root, all)?
-        assert ddd.state.apply_retention(root, "container", "app", two, ddd.zones.Zone.utc(), "sch").deleted.len() == 4u64
+        assert ddd.state.apply_retention(root, "container", "app", two, ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.len() == 4u64
         assert std.sys.Fs.exists("${root}/app_500.tar.gz")? && std.sys.Fs.exists("${root}/app_600.tar.gz")?
         // A full one that is damaged itself does not count either, and one that was replaced since is not damaged.
         checks = Map.new<str, str>()
@@ -1760,6 +1760,27 @@ test "a_damaged_backup_never_takes_the_place_of_a_good_one" {
         assert ddd.state.save_checks(root, checks) && keep_one(root).deleted.is_empty()
         std.sys.write_text("${root}/app_600.tar.gz", "a good one")?
         assert keep_one(root).deleted == ["app_500.tar.gz"].to_vec()
+    }
+}
+
+test "backups_from_a_wrong_clock_never_push_out_new_ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_wrong_clock")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let now: u64 = 1800000000u64
+        let rule = ddd.state.Keep.newest(2u64)
+        rule.daily = 1u64
+        // Two were made while the clock was a year ahead, the others since.
+        retention_folder(root, ["app_1831000000.tar.gz", "app_1831000100.tar.gz", "app_1799999000.tar.gz", "app_1799999500.tar.gz", "app_1800000000.tar.gz"].to_vec())?
+        assert round_after(root, rule, now, "app_1800000000.tar.gz") == ["app_1799999000.tar.gz"].to_vec()
+        for n in ["1831000000", "1831000100", "1799999500", "1800000000"] { assert std.sys.Fs.exists("${root}/app_${n}.tar.gz")? }
+
+        // An hour ahead is within what counts, so the new one sorts behind them. It stays nevertheless.
+        retention_folder(root, ["app_1800003600.tar.gz", "app_1800003700.tar.gz", "app_1800000000.tar.gz"].to_vec())?
+        assert !round_after(root, rule, now, "app_1800000000.tar.gz").contains("app_1800000000.tar.gz")
+        assert std.sys.Fs.exists("${root}/app_1800000000.tar.gz")?
+        assert round_after(root, rule, now, "") == ["app_1800000000.tar.gz"].to_vec()
     }
 }
 
@@ -1776,7 +1797,9 @@ fn retention_folder(root: str, names: Vec<str>) needs { std.sys.Fs, std.os.Libc,
     assert ddd.state.save_scopes(root, scopes) && ddd.state.save_made_by(root, made)
 }
 
-fn keep_one(root: str) -> ddd.state.Pruned needs { std.sys.Fs } { ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch") }
+fn round_after(root: str, rule: ddd.state.Keep, now: u64, made: str) -> Vec<str> needs { std.sys.Fs } { ddd.state.apply_retention(root, "container", "app", rule, ddd.zones.Zone.utc(), "sch", now, made).deleted }
+
+fn keep_one(root: str) -> ddd.state.Pruned needs { std.sys.Fs } { ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch", 1900000000u64) }
 
 /// A golden record for the restore tests: one service on two networks with settings that need care.
 fn careful_record() -> str {
@@ -3133,10 +3156,10 @@ test "a_full_backup_stays_while_small_ones_build_on_it" {
         assert items[0u64].base == "app_200.tar.gz" && items[1u64].needed_by[0u64] == "app_250~200.tar.gz"
 
         // Only the newest weekly one is to be kept, but the older one is still needed.
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly").deleted.is_empty()
-        let gone = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "daily").deleted
+        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly", 1900000000u64).deleted.is_empty()
+        let gone = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "daily", 1900000000u64).deleted
         assert gone.len() == 1u64 && gone[0u64] == "app_150~100.tar.gz"
-        let gone2 = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly").deleted
+        let gone2 = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly", 1900000000u64).deleted
         assert gone2.len() == 1u64 && gone2[0u64] == "app_100.tar.gz"
 
         let no = ddd.state.delete_backup(root, "app_200.tar.gz", false)
@@ -3560,7 +3583,7 @@ test "the_newest_backup_stays_when_two_are_of_one_second" {
                 std.sys.Clock.sleep(std.time.millis(20i64))
             }
             assert ddd.state.save_scopes(root, scopes)
-            assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "").deleted == [order[0u64].clone()].to_vec()
+            assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "", 1900000000u64).deleted == [order[0u64].clone()].to_vec()
         }
     }
 }

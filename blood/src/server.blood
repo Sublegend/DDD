@@ -3343,7 +3343,7 @@ fn run_backup(
         let end_s = ddd.posix.now_epoch_secs()
         state_record_archive(st_shared, ctx.backup_dir, res.archive, res.status, res.scope, schedule_id)
         if !keep.is_all() && !res.archive.is_empty() {
-            let pruned = ddd.state.apply_retention(ctx.backup_dir, item.kind, item.name, keep, ctx.zone, schedule_id)
+            let pruned = ddd.state.apply_retention(ctx.backup_dir, item.kind, item.name, keep, ctx.zone, schedule_id, end_s, res.archive)
             if !pruned.kept_all.is_empty() { state_record_audit(st_shared, ctx.backup_dir, "retention", "ddd", item.name, false, "No old backups were deleted. ${pruned.kept_all}", end_s) }
             let gone = pruned.deleted.clone()
             std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.forget(gone) }
