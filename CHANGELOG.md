@@ -2,6 +2,47 @@
 
 Release notes for DDD. [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes each `## vX.Y.Z` section directly to GitHub Releases when its tag is pushed.
 
+## v0.1.3
+
+### Data-safety and reliability hardening
+
+This release fixes a broad set of restore, backup-consistency, retention, container-lifecycle and offsite edge cases across the codebase. Updating is strongly recommended for anyone running v0.1.x.
+
+### Behaviour changes to know
+
+- **`mode: "compose"` no longer overwrites non-empty volumes by default:** Pass `replace_volumes: true` (`--replace-volumes` in the CLI) to overwrite existing volumes with data, and remove or rename a colliding container (even if stopped) when targeting the original name. (#16)
+- **Incomplete backups require explicit opt-in for in-place restore:** Archives with missed/unreadable files now surface the count in pre-flight and require `allow_incomplete: true` (`--allow-incomplete`, or the wizard checkbox) before replacing existing data. (#16)
+- **Standalone MongoDB and MyISAM/Aria consistency:** In `auto` mode, standalone MongoDB now briefly stops for a consistent file copy (keeping `mongodump` as an extra), and MySQL/MariaDB dumps lock writes when non-transactional MyISAM/Aria user tables are present. (#14)
+
+### Fixed
+
+#### Restore safety & crash recovery
+- **Deferred recovery guards:** An interrupted restore is no longer rolled back over volumes or folders that an app has written to since; recovery waits when a target drive is not mounted yet, and handles lost Docker replies without dropping recovery notes. (#17)
+- **Durability before deleting old data:** Restored files are flushed to disk (`syncfs`) before old files are removed, and `atomic_write_text` now syncs the parent directory after rename. (#17)
+- **Worker cleanup boundaries:** Startup cleanup now requires DDD's `ddd.worker=true` label in addition to the `ddd-worker-*` name prefix, and dump volumes require a non-empty owner. (#17)
+- **Folders, excluded files & case collisions:** Excluded folders containing non-UTF-8 child names come back whole without starting the app on missing files; host folders are re-checked right before unpacking and fail closed when their state is unknown; case-only filename collisions on case-insensitive drives stop cleanly instead of silently overwriting; failed `if_one_fails: keep` services clear deleted shared volumes so subsequent services recreate them properly. (#16)
+
+#### Backup integrity & databases
+- **Unreadable files & single-file SQLite WAL:** Files or mounts whose `lstat` fails (stale NFS, dead FUSE, I/O error, overlong paths) are now counted as missed (`partial`) instead of "deleted while running". Single-file SQLite bind mounts in WAL mode warn and mark `partial` when a `-wal` file exists outside the mount. (#14)
+- **Database dumps & settings:** Partial single-database fallback dumps (e.g., when superuser credentials are unavailable) now warn and stop the server for a consistent file copy instead of claiming a full-server dump. Extra user files in database data folders (such as PostgreSQL TLS certificates and `conf.d/`) are preserved across incremental backups and dump restores, while nested mounts inside `$PGDATA` are left alone. (#14)
+- **Quiesce verification:** Containers are inspected before release to verify they actually stayed stopped or paused throughout the copy, and `restarting` containers are stopped instead of treated as idle. (#14)
+
+#### Container lifecycle, retention & offsite
+- **Never leave containers wedged:** Failed container resumes and unstarted post-hooks are marked `partial`, send alerts, and keep retrying in the background until Docker accepts them. Explicit `stop` mode on `--rm` (`AutoRemove`) containers downgrades to `pause` with a warning, concurrent backups of the same container are serialized, and `?sync=1` / `?wait=true` / MCP backups now run through the job queue so graceful DDD shutdown resumes containers. (#15)
+- **Secret redaction in failure logs:** Container secret environment values and URL credentials are scrubbed before failure logs are stored, notified, or returned by read-only APIs. (#15)
+- **Damaged backups & retention:** Incrementals no longer build on a full backup that failed its check (starting a fresh full backup instead), and retention ignores damaged chains, skips pruning while a restore/drill runs, and protects newly created backups from future-dated archives. (#13)
+- **Offsite & state resilience:** Local-only (`offsite: false`) archives stay local even if their job is deleted; mirrored deletion and config-snapshot pruning only touch copies owned by this DDD; WebDAV 413/507 and oversized S3 uploads no longer wedge the queue or spam false "works again" alerts; unreadable or corrupt state/settings files fail closed and are preserved as `.damaged` instead of being treated as empty. (#13)
+
+### Toolchain
+
+- Upgraded Blood compiler and TLS dependencies to **Blood `0.0.26`**. (#12)
+
+### How to update
+
+With Compose: `docker compose pull && docker compose up -d`. With `docker run`, see [Updating DDD](https://github.com/Sublegend/DDD/blob/v0.1.3/docs/getting-started.md#updating-ddd). Backups, jobs and settings stay.
+
+DDD is written in Blood, an early pre-alpha language. See the [known limits](https://github.com/Sublegend/DDD/blob/v0.1.3/docs/known-limits.md).
+
 ## v0.1.2
 
 ### Moving incremental backups is easy now
