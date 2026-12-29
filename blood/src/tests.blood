@@ -6118,3 +6118,10 @@ test "what_is_written_reaches_the_disk" {
         assert !ddd.state.atomic_write_text("${root}/none/note.json", "one")
     }
 }
+
+test "without_an_id_of_its_own_all_workers_count" {
+    let worker: fn(str, str) -> std.json.Value = { state, owner => try { std.json.Value.parse("{\"Names\":[\"/ddd-worker-rs-web-1\"],\"State\":\"${state}\",\"Labels\":{\"ddd.worker\":\"true\",\"ddd.owner\":\"${owner}\"}}")? } catch { _ => std.json.Value.Null } }
+    assert ddd.docker_api.works_for_another(worker("running", "other"), "me") && !ddd.docker_api.works_for_another(worker("running", "me"), "me")
+    // DDD does not know its own id, and neither did the one that made it.
+    for owner in ["", "other"] { assert ddd.docker_api.works_for_another(worker("running", owner), "") && !ddd.docker_api.works_for_another(worker("exited", owner), "") }
+}

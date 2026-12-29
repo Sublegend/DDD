@@ -1319,15 +1319,20 @@ pub fn is_worker_volume(v: view std.json.Value) -> bool {
 }
 
 /// Does a worker run that is not one of `own`? Right after its command was killed, Docker still says that this one runs.
-/// One that has ended harms nobody, and it can stay for as long as the container of its command runs.
+/// One that has ended harms nobody, and it can stay for as long as the container of its command runs. Without an id of its
+/// own, DDD does not know whose they are, so all of them count.
 pub fn others_have_workers(sock_path: str, own: str) -> bool needs { std.sys.Net } {
     let all = try { get_json(sock_path, "/containers/json?all=1")? } catch { _ => return true }
     for i in 0u64..all.len() {
         let .Some(c) = all.at_view(i) else { continue }
-        let has_ended = ["exited", "dead", "created"].to_vec().contains(get_jstr(c, "State"))
-        if is_worker(c) && !has_ended && owner_of(c) != own { return true }
+        if works_for_another(c, own) { return true }
     }
     false
+}
+
+pub fn works_for_another(c: view std.json.Value, own: str) -> bool {
+    let has_ended = ["exited", "dead", "created"].to_vec().contains(get_jstr(c, "State"))
+    is_worker(c) && !has_ended && (own.is_empty() || owner_of(c) != own)
 }
 
 /// Remove any orphaned `ddd-worker-*` containers. Returns how many. `own`: the id of the container DDD runs in, at its

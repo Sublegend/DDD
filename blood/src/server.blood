@@ -1010,7 +1010,8 @@ fn put_right(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_di
 /// The part of it that is about restores.
 fn end_restores(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_dir: str, old: Vec<str>) -> Option<Vec<(str, bool, str, str)>> needs { std.sys.Fs, std.sys.Net, ddd.crypt.Keys } {
     // A command that was killed leaves its worker running. That one still writes, and has the volumes in use.
-    let _ = ddd.docker_api.cleanup_orphans(sock_path, "")
+    // Without an id of its own, DDD cannot tell its other workers from left-overs, and waits until all have ended.
+    if !self_cfg.self_container_id.is_empty() { let _ = ddd.docker_api.cleanup_orphans(sock_path, "") }
     if ddd.docker_api.others_have_workers(sock_path, self_cfg.self_container_id) { return .None }
     ddd.docker_api.delete_unfinished(old)
     // Older versions of DDD hold only this lock while they restore. The next restore ends the older ones.

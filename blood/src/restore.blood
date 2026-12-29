@@ -673,9 +673,10 @@ pub fn end_older(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, lock:
     let dir = "${self_cfg.backup_dir}/.ddd/restoring"
     // Without a lock, one of them may be under way at this moment.
     let mine = is_locked(lock)
+    // Without an id of its own, DDD cannot tell its other workers from left-overs, so it waits for all of them.
+    if mine && self_cfg.self_container_id.is_empty() { mine = !ddd.docker_api.others_have_workers(sock_path, "") }
     let any = try { !std.sys.Fs.list(dir)?.is_empty() } catch { _ => false }
     // Whoever began it may be gone, and their worker still at it.
-    // Without an id of its own, DDD cannot tell its other workers from left-overs.
     if mine && any && !self_cfg.self_container_id.is_empty() { let _ = ddd.docker_api.cleanup_orphans(sock_path, "") }
     let ended = if mine { end_interrupted(sock_path, self_cfg) } else { [] }
     for (ok, _, what) in ended { if ok { said.push(what.clone()) } }
