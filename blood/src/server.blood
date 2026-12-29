@@ -980,7 +980,8 @@ fn recover(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_dir:
     let done: Option<Vec<(str, bool, str, str)>> = if alone { put_right(sock_path, self_cfg, backup_dir, old) } else { .None }
     let said = Vec.new<(str, bool, str, str)>()
     if done is .Some(lines) {
-        said = lines
+        said = new_lines(lines, mut st.notes_said)
+        st.notes_due = if st.notes_said.is_empty() { 0u64 } else { ddd.posix.now_epoch_secs() + NOTES_AGAIN_S }
         st.owed = ddd.hooks.left_over(backup_dir)
     } else {
         st.put_off = .Some(old)
@@ -999,34 +1000,71 @@ fn recover(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_dir:
 /// a worker of someone else is still there, and has the volumes in use, so this has to be done again a little later.
 fn put_right(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_dir: str, old: Vec<str>) -> Option<Vec<(str, bool, str, str)>> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
     let said = Vec.new<(str, bool, str, str)>()
+    let .Some(ended) = end_restores(sock_path, self_cfg, backup_dir, old) else { return .None }
+    for line in ddd.orchestrator.resume_interrupted(sock_path, backup_dir) { said.push(("backup", !line.starts_with("Could not"), "", "${line} (left over from an interrupted backup)")) }
+    for l in ended { said.push(l.clone()) }
+    ddd.orchestrator.clear_cancel(backup_dir, "")
+    .Some(said)
+}
+
+/// The part of it that is about restores.
+fn end_restores(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_dir: str, old: Vec<str>) -> Option<Vec<(str, bool, str, str)>> needs { std.sys.Fs, std.sys.Net, ddd.crypt.Keys } {
     // A command that was killed leaves its worker running. That one still writes, and has the volumes in use.
-    let _ = ddd.docker_api.cleanup_orphans(sock_path, "")
+    // Without an id of its own, DDD cannot tell its other workers from left-overs, and waits until all have ended.
+    if !self_cfg.self_container_id.is_empty() { let _ = ddd.docker_api.cleanup_orphans(sock_path, "") }
     if ddd.docker_api.others_have_workers(sock_path, self_cfg.self_container_id) { return .None }
     ddd.docker_api.delete_unfinished(old)
     // Older versions of DDD hold only this lock while they restore. The next restore ends the older ones.
     let (free, lock) = ddd.restore.turn_if_free(backup_dir)
     let ended = if free { ddd.restore.end_interrupted(sock_path, self_cfg) } else { [] }
     ddd.restore.end_turn(lock)
-    for line in ddd.orchestrator.resume_interrupted(sock_path, backup_dir) { said.push(("backup", !line.starts_with("Could not"), "", "${line} (left over from an interrupted backup)")) }
+    let said = Vec.new<(str, bool, str, str)>()
     for (ok, target, detail) in ended { said.push(("restore", ok, target.clone(), detail.clone())) }
-    ddd.orchestrator.clear_cancel(backup_dir, "")
     .Some(said)
 }
 
-/// What a start had to put off, as soon as nobody works in the backup folder any more.
+/// A restore that cannot be ended yet is looked at again this often, in seconds. Each time starts workers.
+const NOTES_AGAIN_S: u64 = 300u64
+
+/// Restores that wait are tried again and again, but the log says it once. Returns what is new.
+pub fn new_lines(said: Vec<(str, bool, str, str)>, mut before: Vec<str>) -> Vec<(str, bool, str, str)> {
+    let out = Vec.new<(str, bool, str, str)>()
+    let now = Vec.new<str>()
+    for l in said {
+        let waits = l.0 == "restore" && !l.1
+        if waits { now.push(l.3.clone()) }
+        if !waits || !before.contains(l.3) { out.push(l.clone()) }
+    }
+    before = now
+    out
+}
+
+/// What a start had to put off, as soon as nobody works in the backup folder any more. The same for a restore that was
+/// cut off while DDD ran, such as one of a command: the sooner it is undone, the less anyone has built on it.
 fn catch_up(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
-    let waiting = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<Vec<str>> => st.put_off.clone() }
-    let .Some(old) = waiting else { return }
+    let now_s = ddd.posix.now_epoch_secs()
+    let (waiting, due) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Option<Vec<str>>, bool) =>
+        // The clock can be set back.
+        (st.put_off.clone(), !st.not_loaded && (now_s >= st.notes_due || st.notes_due > now_s + NOTES_AGAIN_S))
+    }
+    if waiting is .None && !(due && ddd.restore.has_notes(ctx.backup_dir)) { return }
     if !folder_problem(ctx, st_shared).is_empty() { return }
     let (alone, work) = ddd.restore.turn_if_free(ctx.backup_dir, "work")
-    if alone {
-        let .Some(said) = put_right(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, old) else { ddd.restore.end_turn(work); return }
-        let owed = ddd.hooks.left_over(ctx.backup_dir)
-        std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
+    // Without locks nobody knows whether the restore of a note is still under way.
+    if alone && (!(waiting is .None) || ddd.restore.is_locked(work)) {
+        let first = !(waiting is .None)
+        // Everything else was put right at the start.
+        let done = if waiting is .Some(old) { put_right(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, old) } else { end_restores(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, []) }
+        let .Some(said) = done else { ddd.restore.end_turn(work); return }
+        let owed = if first { ddd.hooks.left_over(ctx.backup_dir) } else { [] }
+        let news = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<(str, bool, str, str)> =>
             st.put_off = .None
-            st.owed = owed.clone()
+            if first { st.owed = owed.clone() }
+            let news = new_lines(said, mut st.notes_said)
+            st.notes_due = if st.notes_said.is_empty() { 0u64 } else { ddd.posix.now_epoch_secs() + NOTES_AGAIN_S }
+            news
         }
-        for (action, ok, target, detail) in said { state_record_audit(st_shared, ctx.backup_dir, action, "ddd", target, ok, detail, ddd.posix.now_epoch_secs()) }
+        for (action, ok, target, detail) in news { state_record_audit(st_shared, ctx.backup_dir, action, "ddd", target, ok, detail, ddd.posix.now_epoch_secs()) }
     }
     ddd.restore.end_turn(work)
 }
