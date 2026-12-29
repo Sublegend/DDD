@@ -3,7 +3,7 @@
 # DDD Documentation
 
 > [!WARNING]
-> **Blood Pre-Alpha Notice:** DDD `v0.1` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.25`), an **early pre-alpha** compiler and runtime that is **not yet certified or production-hardened**. Its cryptography and outbound `https://` (`tls`) package are unaudited (TLS 1.3 only). Test your restores and read [Known Limits & Caveats](known-limits.md) before relying on DDD for critical workloads.
+> **Blood Pre-Alpha Notice:** DDD `v0.1` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.26`), an **early pre-alpha** compiler and runtime that is **not yet certified or production-hardened**. Its cryptography and outbound `https://` (`tls`) package are unaudited (TLS 1.3 only). Test your restores and read [Known Limits & Caveats](known-limits.md) before relying on DDD for critical workloads.
 
 ## Guides
 
@@ -15,7 +15,7 @@
 6. **[CLI, REST API & MCP Integration](cli-and-mcp.md)** — Command-line reference, `--json` & exit codes, Bearer tokens, synchronous REST (`?wait=true`), `/llms.txt`, and MCP over HTTP or stdio.
 7. **[Monitoring, Checks & Metrics](monitoring.md)** — Notifications, heartbeats, `/api/health`, monthly archive verification, isolated automated restore drills, and Prometheus `/metrics` with alert examples.
 8. **[Known Limits & Caveats](known-limits.md)** — Tested environments, platform/filesystem/DB limits, and security boundaries.
-9. **[Architecture & Building from Source](building.md)** — Compiling with Blood `0.0.25` (`amd64` and `arm64`), multi-arch Docker images, module overview, unit tests, and Docker-in-Docker drill suites.
+9. **[Architecture & Building from Source](building.md)** — Compiling with Blood `0.0.26` (`amd64` and `arm64`), multi-arch Docker images, module overview, unit tests, and Docker-in-Docker drill suites.
 
 ---
 

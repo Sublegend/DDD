@@ -1,14 +1,14 @@
 # Contributing to DDD
 
-Thank you for your interest in contributing to DDD! DDD is written in pure **[Blood](https://github.com/anomalyco/blood) (`0.0.25`)** and packaged as a single static musl binary inside a `FROM scratch` Docker image.
+Thank you for your interest in contributing to DDD! DDD is written in pure **[Blood](https://github.com/anomalyco/blood) (`0.0.26`)** and packaged as a single static musl binary inside a `FROM scratch` Docker image.
 
 > [!NOTE]
-> **Maintenance & Toolchain Note:** DDD is an AI-driven hobby project and is not actively maintained on a fixed schedule — pull requests and forks are very welcome, though review times are best-effort. Blood `0.0.25` is an **early pre-alpha** language/compiler; check [Architecture & Building from Source](docs/building.md) for toolchain setup details before submitting PRs.
+> **Maintenance & Toolchain Note:** DDD is an AI-driven hobby project and is not actively maintained on a fixed schedule — pull requests and forks are very welcome, though review times are best-effort. Blood `0.0.26` is an **early pre-alpha** language/compiler; check [Architecture & Building from Source](docs/building.md) for toolchain setup details before submitting PRs.
 
 ## Prerequisites
 
 - **Linux** (WSL2 works well — `blood/build.sh` builds on native Linux ext4)
-- **Blood `0.0.25`** compiler (`blood toolchain install 0.0.25`); `blood/build.sh` downloads and SHA-256-verifies the pinned Debian musl sysroot (`amd64` / `arm64`) automatically
+- **Blood `0.0.26`** compiler (`blood toolchain install 0.0.26`); `blood/build.sh` downloads and SHA-256-verifies the pinned Debian musl sysroot (`amd64` / `arm64`) automatically
 - **clang**, **ld.lld**, **git**, **curl**, **tar** (with `xz`)
 - **Docker** (with BuildKit, for building the `FROM scratch` image and running end-to-end drills)
 - **Python 3.10+** (for the external Docker-in-Docker drill harnesses in `blood/drill/`)
