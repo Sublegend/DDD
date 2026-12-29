@@ -6125,3 +6125,25 @@ test "without_an_id_of_its_own_all_workers_count" {
     // DDD does not know its own id, and neither did the one that made it.
     for owner in ["", "other"] { assert ddd.docker_api.works_for_another(worker("running", owner), "") && !ddd.docker_api.works_for_another(worker("exited", owner), "") }
 }
+
+test "old_files_that_did_not_reach_the_disk_are_not_back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_unsynced")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/conf")?
+        std.sys.write_text("${root}/conf/app.conf", "old")?
+        let job = ddd.worker.RestoreJobSpec { archive_path: "${root}/none.tar.gz", targets: [ddd.tar_gzip.ExtractTarget { arc_prefix: "", dest_dir: "${root}/conf/app.conf", single_file: true }] }
+        let good = restore_with(root, job)
+        assert !good.ok && !good.stuck
+        // Files can be renamed in there, but the folder cannot be opened, so nobody can say what is on the disk.
+        let was = ddd.posix.stat_meta_ids("${root}/conf")
+        assert ddd.posix.apply_metadata("${root}/conf", was.uid, was.gid, 192u32, 0u64, false)
+        assert !ddd.posix.sync_dir_fs("${root}/conf")
+        let bad = restore_with(root, job)
+        let _ = ddd.posix.apply_metadata("${root}/conf", was.uid, was.gid, was.mode, 0u64, false)
+        // They are in their place, but the note has to stay.
+        assert !bad.ok && bad.stuck && bad.error.contains("could not be written to the disk")
+        assert std.sys.Fs.read_text("${root}/conf/app.conf")? == "old"
+    }
+}
