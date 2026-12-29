@@ -208,9 +208,13 @@ fn archive_note(path: str) -> Option<ArchiveNote> needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => .None }
 }
 
-/// The newest full backup of a container or stack that left an index and is still the file it was.
+/// The newest full backup of a container or stack that left an index, is still the file it was and has not failed a check.
 pub fn find_base(backup_dir: str, kind: str, name: str) -> Base needs { std.sys.Fs, ddd.crypt.Keys } {
     let none = Base { archive: "", dir: "", why: "There was no full backup to build on yet, so this is one" }
+    let checks = match ddd.state.read_checks(backup_dir) { .Ok(c) => c.clone(), .Err(_) => {
+        none.why = "It is not known whether the last full backup passed its check, so this is a new full one"
+        return none
+    } }
     let items = ddd.orchestrator.list_backup_archives(backup_dir)
     for i in items.clone() {
         if i.kind != kind || i.target_name != name || !i.base.is_empty() || time_in_name(i.filename).is_empty() { continue }
@@ -218,6 +222,11 @@ pub fn find_base(backup_dir: str, kind: str, name: str) -> Base needs { std.sys.
         let noted = try { std.json.decode<ArchiveNote>(std.sys.Fs.read_text("${dir}/archive.json")?)? } catch { _ => continue }
         let now = match archive_note(i.path) { .Some(n) => move n, .None => continue }
         if now.size != noted.size || now.modified_ns != noted.modified_ns { continue }
+        // A new one that builds on it would pass its own check and still be of no use.
+        if ddd.state.failed_check(backup_dir, i.filename, checks) {
+            none.why = "The last full backup failed its check, so this is a new full one"
+            continue
+        }
         if ddd.posix.is_sealed_name(i.filename) != ddd.crypt.Keys.is_on() {
             none.why = if ddd.crypt.Keys.is_on() { "The last full backup is not encrypted, so this is a new full one" } else { "The last full backup is encrypted and DDD has no key any more, so this is a new full one" }
             return none

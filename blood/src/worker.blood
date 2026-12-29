@@ -13,7 +13,7 @@ pub struct MountSpec {
     leave_out: Vec<str> = [], // patterns of files and folders that stay out
     untouched: str = "", // a folder that patterns do not apply to, "." for the whole mount
     dumped: str = "",    // the data folder of a database that is in the backup as a dump, "." for the whole mount
-    dumped_keep: Vec<str> = [], // the only files of it that are copied
+    dumped_engine: str = "",    // which one: its own files stay out, and what people put there is copied
 }
 
 @derive(std.Json)
@@ -36,7 +36,8 @@ pub struct BackupJobSpec {
     ddd_version: str = "",
     compression_level: u8 = 6u8,
     freeze: str = "",     // SQLite files: "" are safe already | "ask" to pause the container for them | "report" them
-    freeze_dir: str = "",
+    freeze_dir: str = "", // where the worker and DDD leave notes for each other while the container is held
+    held: bool = false,   // the container stands still for all of the copy: ask at the end whether it really did
     index_path: str = "",      // where to note the files of a full backup
     base_archive: str = "",    // the full backup that already holds the files that did not change
     base_member: str = "",     // the archive inside it, when it is a stack bundle
@@ -44,6 +45,7 @@ pub struct BackupJobSpec {
     base_image: str = "",      // whose archive in there has the image
     base_index: str = "",
     base_started_ns: i64 = 0i64,
+    dump_in_part: bool = false, // the database dump has one database, not all of the server
     seal_header: str = "",     // the beginning of an encrypted archive; its key comes in a variable
     mounts: Vec<MountSpec>,
     host_files: Vec<HostFileCopySpec>,
@@ -81,6 +83,7 @@ pub struct BackupWorkerOutput {
     sqlite_frozen: bool = false,
     frozen_ms: u64 = 0u64,
     freeze_error: str = "",
+    held_error: str = "", // why the files are not of one moment, although the container was to stand still
     started_ns: i64 = 0i64,
     indexed: bool = false,
     base_files: u64 = 0u64, // listed, but only in the full backup this one builds on
@@ -106,6 +109,10 @@ pub struct RestoreJobSpec {
     hold: Vec<str> = [], // folders whose old contents stay set aside until a second job with `finish` or `undo`
     loading: str = "",   // one of these: when it held anything, make an empty folder in it for a database to fill
     only_move: bool = false, // with `finish`: put the new in its place, but keep the old
+    look: bool = false,  // change nothing; say what is in the places of a restore that was cut off
+    since: i64 = 0i64,   // with `look`: when a restore was last seen at work there, in nanoseconds since 1970
+    after: u64 = 0u64,   // with `undo` and `look`: old contents with a smaller number are not from this restore
+    note: str = "",      // the note of this restore, see `HalfDone`
     finish: Vec<Aside> = [], // unpack nothing; the restore worked, so these old contents can go
 }
 
@@ -127,6 +134,16 @@ pub struct RestoreWorkerOutput {
     loading: bool = false, // the folder for the database was made
     stuck: bool = false,   // it failed, and not all old contents could be put back
     kept_in: Vec<Aside> = [], // folders with files the backup left out, which could not be brought back from there
+    seen: Vec<Seen> = [],  // the answer to `look`
+}
+
+/// What is in a place that a restore was filling when it was cut off.
+@derive(std.Json)
+pub struct Seen {
+    place: str,
+    old: bool = false,   // old contents are set aside there
+    empty: bool = false, // there is nothing beside them
+    newer: bool = false, // something beside them was written after the restore was cut off
 }
 
 /// The lines of `checksums.sha256`. They wait in a file next to the archive: with a million files they are 100 MB, and
@@ -177,6 +194,7 @@ fn io_thread_cap(override_threads: u64) -> u64 {
 /// One directory entry, inspected and, when small, already read and hashed.
 struct Loaded {
     found: bool,
+    unreadable: str, // it may well be there, but cannot be inspected: why
     kind: std.sys.FileKind,
     uid: u32,
     gid: u32,
@@ -211,9 +229,25 @@ fn read_small_file(path: str, mut into: std.bytes.Bytes) -> bool needs { std.sys
     }
 }
 
+/// Does this error say that there is nothing at the path? Any other one, such as that of a network drive that is gone,
+/// says nothing about the file.
+fn is_nothing(code: i32) -> bool { code == 2i32 || code == 20i32 }
+
+/// What people can do something about, from an error of the system.
+pub fn why_unreadable(code: i32) -> str {
+    if code == 13i32 || code == 1i32 { "DDD has no right to" }
+    else if code == 5i32 { "the disk reports an error" }
+    else if code == 36i32 { "its path is too long" }
+    else if code == 40i32 { "too many links lead to it" }
+    else if code == 107i32 || code == 103i32 { "its drive is not connected any more" }
+    else if code == 116i32 { "its network drive has changed" }
+    else { "error ${code}" }
+}
+
 fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Loaded needs { std.sys.Fs, std.os.Libc } {
     let out = Loaded {
         found: false,
+        unreadable: "",
         kind: std.sys.FileKind.Other,
         uid: 0u32,
         gid: 0u32,
@@ -226,7 +260,12 @@ fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Load
         stamp: ddd.changes.Stamp { ino: 0u64, size: 0u64, mtime: 0i64, ctime: 0i64 },
         in_base: false,
     }
-    let raw = try { std.os.lstat(path)? } catch { _ => return out }
+    let raw = try { std.os.lstat(path)? } catch {
+        e => {
+            if !is_nothing(e.code) { out.unreadable = why_unreadable(e.code) }
+            return out
+        }
+    }
     let st = std.sys.stat_meta(raw)
     out.found = true
     out.kind = st.kind
@@ -273,8 +312,11 @@ fn add_note(mut warnings: Vec<str>, msg: str) {
     if warnings.len() < 50u64 { warnings.push(msg.clone()) }
 }
 
-fn is_present(path: str) -> bool needs { std.sys.Fs } {
-    try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false }
+/// Is something there? What cannot be inspected counts as there, so nobody takes it for deleted.
+pub fn is_present(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch {
+        std.sys.IoError { kind, .. } => !(kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir)
+    }
 }
 
 fn push_jstr(mut b: std.bytes.Bytes, s: str) {
@@ -373,16 +415,21 @@ fn looks_like_sqlite(name: str, all: Vec<str>) -> bool {
     false
 }
 
-pub fn is_sqlite(path: str) -> bool needs { std.sys.Fs } {
+pub fn is_sqlite(path: str) -> bool needs { std.sys.Fs } { !(sqlite_wal(path) is .None) }
+
+/// Whether a database keeps what is new in a file of its own, `-wal`. None: the file is no SQLite database.
+pub fn sqlite_wal(path: str) -> Option<bool> needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
-        if !(std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.File) { return false }
-        let b = std.bytes.Bytes.with_capacity(16u64)
-        while b.len() < 16u64 { if std.sys.Fs.read_some_max(fd, mut b, 16u64 - b.len())? == 0u64 { return false } }
-        b.view_of()[0u64..15u64] == std.bytes.of_str("SQLite format 3").view_of() && b.view_of()[15u64] == 0u8
+        if !(std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.File) { return .None }
+        let b = std.bytes.Bytes.with_capacity(20u64)
+        while b.len() < 20u64 { if std.sys.Fs.read_some_max(fd, mut b, 20u64 - b.len())? == 0u64 { break } }
+        if b.len() < 16u64 || b.view_of()[0u64..15u64] != std.bytes.of_str("SQLite format 3").view_of() || b.view_of()[15u64] != 0u8 { return .None }
+        // The versions of the format that are needed to write and to read it: 1 with a journal, 2 with a WAL.
+        .Some(b.len() == 20u64 && (b.view_of()[18u64] == 2u8 || b.view_of()[19u64] == 2u8))
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => .None
     }
 }
 
@@ -454,20 +501,61 @@ struct FreezeResult {
     found: Vec<str>,
     ms: u64,
     error: str,
+    told: Option<Verdict>, // what DDD saw while the container was paused
 }
 
-fn signal(job: BackupJobSpec, name: str) needs { std.sys.Fs } {
+/// What the worker cannot see: how the container was while its files were copied, and what is in it beside its mounts.
+@derive(std.Json)
+pub struct Verdict {
+    why: str = "",        // empty: it stood still all the time
+    beside: Vec<str> = [], // of the SQLite databases asked about, those with a WAL
+    beside_checked: bool = true, // false: DDD gave up before it was asked about any
+}
+
+/// Leave a note for DDD. It appears with everything in it.
+fn signal(job: BackupJobSpec, name: str, about: Vec<str>) needs { std.sys.Fs } {
+    let path = "${job.freeze_dir}/${name}"
     let _ = try {
-        let fd = std.sys.Fs.open("${job.freeze_dir}/${name}", std.sys.OpenHow.Truncate)?
-        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.make_dir_all(job.freeze_dir)?
+        std.sys.write_text("${path}.new", std.json.encode(about))?
+        std.sys.Fs.rename("${path}.new", path)?
     } catch { std.sys.IoError { .. } => () }
+}
+
+/// Say that the copy is done, and have DDD look at the container before it goes on.
+fn ask_verdict(job: BackupJobSpec, name: str) -> Verdict needs { std.sys.Fs, std.sys.Clock } {
+    signal(job, name, lone_wal(job))
+    for _ in 0u64..12000u64 {
+        let v: Option<Verdict> = try { .Some(std.json.decode<Verdict>(std.sys.Fs.read_text("${job.freeze_dir}/${name}.verdict")?)?) } catch { _ => .None }
+        if v is .Some(x) {
+            let told = x.clone()
+            if !told.beside_checked { told.beside = lone_wal(job) }
+            return told
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    Verdict { why: "nobody could tell whether it stood still", beside: lone_wal(job) }
+}
+
+/// SQLite databases that are mounted as a single file and use a WAL. SQLite puts it beside the file, which is in the
+/// container and not in the mount. By their paths in the container.
+pub fn lone_wal(job: BackupJobSpec) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for m in job.mounts {
+        if m.kind != "volume" && m.kind != "bind" { continue }
+        if !(sqlite_wal(m.source_dir) is .Some(true)) { continue }
+        // Another mount can have it, but copied at the same moment only when nothing ran.
+        let elsewhere = false
+        for o in job.mounts { if job.held && (o.kind == "volume" || o.kind == "bind") && ddd.posix.is_within("${m.container_path}-wal", o.container_path) { elsewhere = true } }
+        if !elsewhere { out.push(m.container_path.clone()) }
+    }
+    out
 }
 
 /// Find the SQLite databases, have the container paused, and copy them aside.
 fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let r = FreezeResult { frozen: Frozen { dbs: [], files: [] }, found: [], ms: 0u64, error: "" }
+    let r = FreezeResult { frozen: Frozen { dbs: [], files: [] }, found: [], ms: 0u64, error: "", told: .None }
     if job.freeze.is_empty() { return r }
-    let _ = try { std.sys.Fs.make_dir_all(job.freeze_dir)? } catch { std.sys.IoError { .. } => () }
     let disk = Vec.new<(str, str, str)>()
     for m in job.mounts {
         if m.kind != "volume" && m.kind != "bind" { continue }
@@ -478,10 +566,10 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         }
     }
     if disk.is_empty() || job.freeze != "ask" {
-        signal(job, "done")
+        signal(job, "done", [])
         return r
     }
-    signal(job, "ask")
+    signal(job, "ask", [])
     let answer = ""
     for _ in 0u64..12000u64 {
         answer = try { std.sys.Fs.read_text("${job.freeze_dir}/go")? } catch { _ => "" }
@@ -490,7 +578,7 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
     }
     if answer != "ok" {
         r.error = if answer.is_empty() { "no answer" } else { answer }
-        signal(job, "done")
+        signal(job, "done", [])
         return r
     }
     let t0 = std.perf.now_ns()
@@ -502,7 +590,12 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         defer ddd.posix.close_dir(pinned)
         let path = "${ddd.posix.via(pinned)}/${ddd.golden_record.split_posix_parent_and_name(if rel.is_empty() { source.clone() } else { "/${rel}" }).1}"
         for end in ["", "-wal", "-shm", "-journal"] {
-            let raw = try { std.os.lstat("${path}${end}")? } catch { _ => continue }
+            let raw = try { std.os.lstat("${path}${end}")? } catch {
+                e => {
+                    if !is_nothing(e.code) { r.error = "${arc}${end} could not be inspected: ${why_unreadable(e.code)}" }
+                    continue
+                }
+            }
             if !(std.sys.stat_meta(raw).kind is std.sys.FileKind.File) { continue }
             let copy = "${job.freeze_dir}/${r.frozen.files.len()}"
             if !copy_aside("${path}${end}", copy, mut buf) { r.error = "${arc}${end} could not be copied aside" }
@@ -514,7 +607,10 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         if !r.error.is_empty() { break }
     }
     r.ms = (std.perf.now_ns() - t0) / 1000000u64
-    signal(job, "done")
+    // Copies from before and after somebody else let it go on do not fit together either.
+    let told = ask_verdict(job, "done")
+    if r.error.is_empty() { r.error = told.why.clone() }
+    r.told = .Some(move told)
     if !r.error.is_empty() { r.frozen = Frozen { dbs: [], files: [] } }
     r
 }
@@ -535,6 +631,18 @@ fn belongs_to_kept(m: MountSpec, inside: str, name: str, names: Vec<str>) -> boo
         if names.contains(db.to_owned()) && !stays_out(m, db_inside.to_owned(), false) { return true }
     }
     false
+}
+
+/// Does this entry of a data folder belong to the database server, whose dump has what is in it?
+fn is_of_server(engine: str, e: std.sys.DirEntry, here: str) -> bool needs { std.sys.Fs } {
+    if ddd.databases.is_server_file(engine, e.name) { return true }
+    // Only MySQL has a folder for each database.
+    if engine == "postgres" || !(kind_of(e, here) is std.sys.FileKind.Dir) { return false }
+    // One that cannot be read is not passed over: the copy of it will say so.
+    let inside = Vec.new<str>()
+    let listing = try { std.sys.Fs.list_lossless("${here}/${e.name}")? } catch { std.sys.IoError { .. } => return false }
+    for x in listing.entries { inside.push(x.name.clone()) }
+    listing.invalid.is_empty() && ddd.databases.is_server_folder(engine, inside)
 }
 
 /// Archive a mount. A source that is not there is an error: an archive without it would pass for a good backup.
@@ -564,6 +672,10 @@ fn walk_and_archive(
         }
         archive_one_file(mut writer, disk_dir, arc_prefix, root.mode, root.uid, root.gid, mut checksums, mut warnings, mut misses, mut io_buf, mut stats)?
         return stats
+    }
+    if !root.unreadable.is_empty() {
+        warnings.push("${arc_prefix} cannot be read: ${root.unreadable}")
+        fail std.sys.io_of(5i32, "${arc_prefix}: ${root.unreadable}")
     }
     if !(root.kind is std.sys.FileKind.Dir) {
         warnings.push("Mount source is not a file or folder: ${arc_prefix}")
@@ -603,7 +715,7 @@ fn walk_and_archive(
         if !m.leave_out.is_empty() { for e in listing.entries { there.push(e.name.clone()) } }
         let to_check = !m.leave_out.is_empty() && !ddd.patterns.is_log_database(there)
         for e in listing.entries {
-            if dumped && !m.dumped_keep.contains(e.name) { continue }
+            if dumped && is_of_server(m.dumped_engine, e, here) { continue }
             if to_check {
                 let inside = if below.is_empty() { e.name.clone() } else { "${folder}/${e.name}" }
                 let is_folder = kind_of(e, here) is std.sys.FileKind.Dir
@@ -637,7 +749,9 @@ fn walk_and_archive(
                     if m.skip.contains(own.to_owned()) { continue }
                 }
                 if !e.found {
-                    if is_present(child_disk) {
+                    if !e.unreadable.is_empty() {
+                        note_missed(mut misses, mut warnings, child_arc, "${child_arc} cannot be inspected: ${e.unreadable}")
+                    } else if is_present(child_disk) {
                         note_missed(mut misses, mut warnings, child_arc, "${child_arc} cannot be inspected")
                     } else {
                         add_note(mut warnings, "Deleted while the backup ran: ${child_arc}")
@@ -707,6 +821,7 @@ fn build_manifest_json(
     base_files: u64,
     base_bytes: u64,
     left_out: u64,
+    held_error: str,
 ) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(4096u64)
     b.push_str("{\n  \"manifest_version\": \"2.1.0\",\n  \"ddd_version\": ")
@@ -723,7 +838,7 @@ fn build_manifest_json(
     // A backup that leaves something out is not a full one.
     push_jstr(mut b, if job.backup_scope.is_empty() || job.backup_scope == "full" { if left_out > 0u64 { "custom" } else { "full" } } else { job.backup_scope.clone() })
     b.push_str(",\n  \"consistency\": ")
-    push_jstr(mut b, job.consistency)
+    push_jstr(mut b, if held_error.is_empty() { job.consistency.clone() } else { "live" })
     b.push_str(",\n  \"sqlite_files\": ")
     b.push_u64(sqlite.found.len())
     b.push_str(",\n  \"sqlite_frozen\": ")
@@ -744,6 +859,7 @@ fn build_manifest_json(
     let by_dump = false
     for m in job.mounts { if !m.dumped.is_empty() { by_dump = true } }
     if by_dump { b.push_str(",\n  \"database_by_dump\": true") }
+    if job.dump_in_part { b.push_str(",\n  \"database_dump_in_part\": true") }
     if left_out > 0u64 {
         let used = Vec.new<str>()
         for m in job.mounts { for p in m.leave_out { if !used.contains(p) { used.push(p.clone()) } } }
@@ -859,6 +975,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
     let orig_env = ""
     let misses = Misses { count: 0u64 }
     let ice = freeze_sqlite(job, mut io_buf)
+    let held_error = ""
 
     let write_err = ""
     let write_ok = try {
@@ -873,6 +990,10 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
         // 2. Add any batched host files (docker-compose.yml, .env)
         for hf in job.host_files {
             let e = load_entry(hf.source_path, "", .None)
+            if !e.unreadable.is_empty() {
+                note_missed(mut misses, mut warnings, hf.arc_name, "${hf.arc_name} is missing, because the file beside the stack cannot be inspected: ${e.unreadable}")
+                continue
+            }
             if !(e.kind is std.sys.FileKind.File) {
                 // A stack without a .env file is normal.
                 if hf.role != "env" { add_note(mut warnings, "The original compose file was not found next to the stack; the generated one is used instead") }
@@ -918,6 +1039,14 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
             })
         }
 
+        // Everything of the container is copied. Whether it stood still all the time decides what this backup is worth.
+        let told: Option<Verdict> = if job.held { .Some(ask_verdict(job, "copied")) } else { ice.told.clone() }
+        if job.held { if told is .Some(v) { held_error = v.why.clone() } }
+        for path in match told { .Some(v) => v.beside.clone(), .None => lone_wal(job) } {
+            let (folder, name) = ddd.golden_record.split_posix_parent_and_name(path)
+            note_missed(mut misses, mut warnings, "${path}-wal", "${path} is an SQLite database that is mounted as a single file. What was written to it last can be in ${name}-wal, which is outside of the mount and not in the backup. Mount the folder ${folder} instead of the file")
+        }
+
         // 4. Emit checksums.sha256
         checksums.flush()?
         let listed = writer.add_file_stream_and_hash(checksums.path, "checksums.sha256", 420u32, 0u32, 0u32, mut io_buf)?
@@ -939,6 +1068,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
             base_files,
             base_bytes,
             left_out,
+            held_error,
         )
         let _ = writer.add_bytes_and_hash("backup_manifest.json", mf_buf.view_of(), 420u32, now_s)?
         total_files = total_files + 1u64
@@ -1011,6 +1141,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
         sqlite_files: ice.found.len(),
         sqlite_names: std.text.join(first_few(ice.found, 5u64), ", "),
         sqlite_frozen: !ice.frozen.dbs.is_empty(),
+        held_error: held_error,
         frozen_ms: ice.ms,
         freeze_error: ice.error,
         walk_and_read_ms: non_comp_ms,
@@ -1078,8 +1209,132 @@ fn delete_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
+/// The error when undoing would cost what somebody wrote after the restore was cut off. ECANCELED
+const NEWER: i32 = 125i32
+
+/// A restore gives its marks a new time every few seconds. What changed this much later is not its work.
+const SETTLED_NS: i64 = 60000000000i64
+
+/// When the restore that set these old contents aside was last seen at work, by the clock of the disk they are on.
+fn mark_of(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.lstat(path)?
+    // The time of an old file is the one it had before.
+    if s.kind is std.sys.FileKind.Dir && s.modified.ns > s.changed.ns { s.modified.ns } else { s.changed.ns }
+}
+
+fn is_mark(name: str) -> bool { is_aside(name) || name.starts_with(FILE_OLD) || name.starts_with(FILE_NONE) }
+
+/// Is there a file that changed after `mark`? No program can choose the change time. Folders do not count: theirs changes
+/// with what is deleted in them, also by an undo that was cut off.
+pub fn has_newer(dir: str, mark: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let todo = [dir.clone()].to_vec()
+    while !todo.is_empty() {
+        let at = try { todo.pop()? } catch { _ => break }
+        for e in std.sys.Fs.list_lossless(at)?.entries {
+            if is_mark(e.name) { continue }
+            let s = std.sys.Fs.lstat("${at}/${e.name}")?
+            if s.kind is std.sys.FileKind.Dir { todo.push("${at}/${e.name}") } else if s.changed.ns > mark + SETTLED_NS { return true }
+        }
+    }
+    false
+}
+
+/// The number in the name of a folder with old contents. It counts from the start of the computer.
+fn number_of(name: str) -> u64 {
+    for p in [ASIDE_MOVING, ASIDE_PREVIOUS] { if name.starts_with(p) { let n: view str = name[p.len()..name.len()]; return std.text.parse_u64(n) ?? 0u64 } }
+    0u64
+}
+
+/// Look at a place without changing it. `since`: as in the job.
+fn look_at(t: ddd.tar_gzip.ExtractTarget, since: i64, after: u64) -> Seen needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Seen { place: t.dest_dir.clone() }
+    let mark = since
+    if t.single_file {
+        for what in [FILE_OLD, FILE_NONE] {
+            if !is_present(beside(t.dest_dir, what)) { continue }
+            out.old = true
+            let m = mark_of(beside(t.dest_dir, what))?
+            if m > mark { mark = m }
+        }
+        out.empty = !is_present(t.dest_dir)
+        out.newer = !out.empty && std.sys.Fs.lstat(t.dest_dir)?.changed.ns > mark + SETTLED_NS
+        return out
+    }
+    let names = names_in(t.dest_dir)?
+    out.empty = true
+    for n in names {
+        if !is_aside(n) { out.empty = false; continue }
+        if !(n.starts_with(ASIDE_MOVING) || n.starts_with(ASIDE_PREVIOUS)) || number_of(n) < after || !is_folder_at("${t.dest_dir}/${n}") { continue }
+        out.old = true
+        let m = mark_of("${t.dest_dir}/${n}")?
+        if m > mark { mark = m }
+        // These go back among the others, and none of them may be replaced.
+        if n.starts_with(ASIDE_MOVING) { for o in names_in("${t.dest_dir}/${n}")? { out.newer = out.newer || (o != KEEP_LIST && names.contains(o)) } }
+    }
+    out.newer = out.newer || has_newer(t.dest_dir, mark)?
+    out
+}
+
+/// Put back what earlier restores left in these places. This comes before the note says that this one began: when it is
+/// refused, undoing this restore must not do it after all. Returns an error text.
+fn clear_earlier(targets: Vec<ddd.tar_gzip.ExtractTarget>) -> str needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } {
+    for t in targets {
+        if t.single_file {
+            let _ = try { recover_file(t.dest_dir, true)? } catch { std.sys.IoError { kind, .. } => return not_set_aside(kind, "file for ${t.arc_prefix}", FILE_OLD) }
+        } else if (t.replace_existing || t.mark_empty) && is_present(t.dest_dir) {
+            let _ = try { recover(t.dest_dir, true)? } catch { std.sys.IoError { kind, .. } => return not_set_aside(kind, "contents of ${t.arc_prefix}", ASIDE_PREVIOUS) }
+        }
+    }
+    ""
+}
+
+/// Note what is about to be set aside, before anything is touched. After a power cut, a folder that is empty then is not
+/// the one that was filled: its drive is missing.
+fn begin_note(job: RestoreJobSpec) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, ddd.posix.PosixPerm } {
+    if job.note.is_empty() { return true }
+    let known: Option<ddd.restore.HalfDone> = try { .Some(std.json.decode<ddd.restore.HalfDone>(std.sys.Fs.read_text(job.note)?)?) } catch { _ => .None }
+    let .Some(n) = known else { return false }
+    n.begun = true
+    for t in job.targets {
+        let holds = if t.single_file { is_present(t.dest_dir) } else { t.replace_existing && (try { !names_in(t.dest_dir)?.is_empty() } catch { std.sys.IoError { .. } => true }) }
+        if holds { n.had.push(t.dest_dir.clone()) }
+    }
+    rewrite_note(job.note, n)
+}
+
+/// The note keeps its owner and mode.
+fn rewrite_note(path: str, n: ddd.restore.HalfDone) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, ddd.posix.PosixPerm } {
+    let was = ddd.posix.stat_meta_ids(path)
+    if !ddd.state.atomic_write_text(path, std.json.encode(n)) { return false }
+    let _ = ddd.posix.apply_metadata(path, was.uid, was.gid, was.mode, ddd.posix.now_epoch_secs(), false)
+    true
+}
+
+/// Note that nothing old waits in this place any more. Only then can it be empty although its drive is there.
+fn note_ended(path: str, place: str) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, ddd.posix.PosixPerm } {
+    let known: Option<ddd.restore.HalfDone> = try { .Some(std.json.decode<ddd.restore.HalfDone>(std.sys.Fs.read_text(path)?)?) } catch { _ => .None }
+    let .Some(n) = known else { return }
+    n.ended.push(place.clone())
+    let _ = rewrite_note(path, n)
+}
+
+/// Everything in this place is on the disk. One that the archive had nothing for may not exist.
+fn is_on_disk(path: str) -> bool needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let at = path.clone()
+    while !is_folder_at(at) {
+        if at.is_empty() || at == "/" { return false }
+        at = ddd.posix.parent_dir(at)
+    }
+    ddd.posix.sync_dir_fs(at)
+}
+
+/// The folder that these old contents are in.
+fn place_on_disk(a: Aside) -> str { if a.name == FILE_OLD { ddd.posix.parent_dir(a.dir) } else { a.dir.clone() } }
+
 fn move_back(dir: str, moving: str) needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
     if is_present("${dir}/${moving}/${KEEP_LIST}") { delete_path("${dir}/${moving}/${KEEP_LIST}")? }
+    // The restore put nothing beside them yet, so this is somebody else's.
+    for n in names_in("${dir}/${moving}")? { if is_present("${dir}/${n}") { fail std.sys.io_of(NEWER, dir) } }
     for n in names_in("${dir}/${moving}")? { std.sys.Fs.rename("${dir}/${moving}/${n}", "${dir}/${n}")? }
     copy_owner("${dir}/${moving}", dir)
     std.sys.Fs.remove_tree("${dir}/${moving}")?
@@ -1100,7 +1355,7 @@ fn beside(path: str, what: str) -> str {
 }
 
 fn set_aside_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let _ = recover_file(path)?
+    let _ = recover_file(path, true)?
     if !is_present(path) {
         std.sys.Fs.close_quiet(std.sys.Fs.open(beside(path, FILE_NONE), std.sys.OpenHow.CreateNew)?)
     } else {
@@ -1109,9 +1364,13 @@ fn set_aside_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-/// Returns whether an old file was put back.
-fn recover_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Returns whether an old file was put back. `careful`: not when the one in its place changed since then.
+fn recover_file(path: str, careful: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let back = is_present(beside(path, FILE_OLD))
+    if careful {
+        let s = look_at(ddd.tar_gzip.ExtractTarget { arc_prefix: "", dest_dir: path.clone(), single_file: true }, 0i64, 0u64)?
+        if s.old && s.newer { fail std.sys.io_of(NEWER, path) }
+    }
     if back { std.sys.Fs.rename(beside(path, FILE_OLD), path)? }
     if is_present(beside(path, FILE_NONE)) {
         if !back && is_present(path) { std.sys.Fs.remove(path)? }
@@ -1120,14 +1379,16 @@ fn recover_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError 
     back
 }
 
-/// Finish what a killed restore left. Returns whether old contents were put back.
-fn recover(dir: str) -> bool needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
+/// Finish what a killed restore left. Returns whether old contents were put back. `careful`: not when something beside
+/// them changed since then. `after`: as in the job.
+fn recover(dir: str, careful: bool, after: u64 = 0u64) -> bool needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
     let back = false
     for n in names_in(dir)? {
         // Anything else may be gone by now: putting old files back deletes what is beside them.
         if !(n.starts_with(ASIDE_TRASH) || n.starts_with(ASIDE_KEEPING) || n.starts_with(ASIDE_MOVING) || n.starts_with(ASIDE_PREVIOUS)) { continue }
         // The application can put anything here. A link with such a name would lead into other folders.
         if !(std.sys.Fs.lstat("${dir}/${n}")?.kind is std.sys.FileKind.Dir) { continue }
+        if (n.starts_with(ASIDE_MOVING) || n.starts_with(ASIDE_PREVIOUS)) && number_of(n) < after { continue }
         if n.starts_with(ASIDE_TRASH) { std.sys.Fs.remove_tree("${dir}/${n}")? }
         if n.starts_with(ASIDE_KEEPING) { std.sys.Fs.remove_tree("${dir}/${bring_over(dir, n)?}")? }
         if n.starts_with(ASIDE_MOVING) {
@@ -1135,6 +1396,7 @@ fn recover(dir: str) -> bool needs { std.sys.Clock, std.os.Libc, ddd.posix.Posix
             back = true
         }
         if n.starts_with(ASIDE_PREVIOUS) {
+            if careful && has_newer(dir, mark_of("${dir}/${n}")?)? { fail std.sys.io_of(NEWER, dir) }
             let had = !names_in("${dir}/${n}")?.is_empty()
             put_back(dir, n)?
             back = back || had
@@ -1151,7 +1413,7 @@ pub fn is_aside(rel: str) -> bool {
 /// Returns the name of the folder that now holds the old contents, empty when there were none. Either all of them are in
 /// it, or none. `mark_empty`: when there were none, an empty folder says so.
 pub fn set_aside(dir: str, mark_empty: bool = false) -> str needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
-    let _ = recover(dir)?
+    let _ = recover(dir, true)?
     let old = names_in(dir)?
     if old.is_empty() && !mark_empty { return "" }
     let id = std.perf.now_ns()
@@ -1248,6 +1510,12 @@ pub fn kept_of(t: ddd.tar_gzip.ExtractTarget, old: str) -> Vec<Kept> needs { std
     out
 }
 
+/// Why a place that was empty when the restore was planned may not be filled now.
+fn no_longer_vacant(targets: Vec<ddd.tar_gzip.ExtractTarget>) -> str needs { std.sys.Fs } {
+    for t in targets { if t.vacant && !is_vacant(t) { return "Files have appeared where ${t.arc_prefix} goes since that was checked, so nothing was changed. Look at them, then restore again" } }
+    ""
+}
+
 /// Returns whether anything is to stay.
 fn note_kept(t: ddd.tar_gzip.ExtractTarget, old: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     // The application can have put anything there.
@@ -1257,6 +1525,12 @@ fn note_kept(t: ddd.tar_gzip.ExtractTarget, old: str) -> bool needs { std.sys.Fs
     std.sys.Fs.close_quiet(std.sys.Fs.open("${old}/${KEEP_LIST}", std.sys.OpenHow.CreateNew)?)
     if !ddd.orchestrator.write_file("${old}/${KEEP_LIST}", std.json.encode(kept)) { fail std.sys.io_of(28i32, old) }
     true
+}
+
+fn not_set_aside(kind: std.sys.IoKind, what: str, where: str) -> str {
+    let is_newer = match kind { .Other { code } => code == NEWER, _ => false }
+    if !is_newer { return "The old ${what} could not be set aside" }
+    "An earlier restore was cut off, and what is there now changed after that: the ${what}. Older ones are still beside it, under a name that begins with ${where}. Keep one of the two, delete or move the other, and restore again"
 }
 
 fn is_folder_at(path: str) -> bool needs { std.sys.Fs } {
@@ -1338,6 +1612,8 @@ fn bring_over(dir: str, keeping: str) -> str needs { std.sys.Clock, std.os.Libc,
         }
         if open { merge("${old}/${k.path}", "${dir}/${k.path}", k.as_is)? }
     }
+    // The rest is deleted next.
+    if !ddd.posix.sync_dir_fs(dir) { fail std.sys.io_of(5i32, dir) }
     let gone = std.text.replace(keeping, ASIDE_KEEPING, ASIDE_TRASH)
     std.sys.Fs.rename(old, "${dir}/${gone}")?
     gone
@@ -1591,19 +1867,30 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
         }
     }
 
+    if job.look {
+        let out = RestoreWorkerOutput { ok: true, checksum_mismatches: [], missing_checksums: [] }
+        for t in job.targets {
+            let s = try { look_at(t, job.since, job.after)? } catch { std.sys.IoError { .. } => { out.ok = false; break } }
+            out.seen.push(s)
+        }
+        return out
+    }
+
     if job.undo {
         let out = RestoreWorkerOutput { ok: true, checksum_mismatches: [], missing_checksums: [] }
         // The last one first: it may lie in a folder that was set aside before it.
         for i in 0u64..job.targets.len() {
             let t = job.targets[job.targets.len() - 1u64 - i]
             if !t.replace_existing && !t.mark_empty && !t.single_file { continue }
-            let back = try { if t.single_file { recover_file(t.dest_dir)? } else { recover(t.dest_dir)? } } catch {
+            let back = try { if t.single_file { recover_file(t.dest_dir, false)? } else { recover(t.dest_dir, false, job.after)? } } catch {
                 std.sys.IoError { .. } => {
                     out.ok = false
                     false
                 }
             }
             if back { out.extracted_files += 1u64 }
+            // Nothing says after this that there was something to undo.
+            if !is_on_disk(t.dest_dir) { out.ok = false }
         }
         return out
     }
@@ -1620,6 +1907,13 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
             }
             if !out.ok { return out }
         }
+        for a in job.finish {
+            if is_on_disk(place_on_disk(a)) { continue }
+            out.ok = false
+            out.error = "The restored files could not be written to the disk"
+            return out
+        }
+        if !job.note.is_empty() { ddd.posix.touch(job.note) }
         if job.only_move { return out }
         for a in job.finish {
             let left = try { drop_old(a)? } catch {
@@ -1628,10 +1922,11 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
                     let kept = still_kept_in(a)
                     out.error = if kept.is_empty() { "'${a.name}' could not be removed" } else { "What the backup had left out could not be brought back from '${kept}'" }
                     if !kept.is_empty() { out.kept_in.push(Aside { dir: a.dir.clone(), name: kept, keeps: true }) }
-                    ""
+                    continue
                 }
             }
             if !left.is_empty() { out.warnings.push(left) }
+            if !job.note.is_empty() && is_on_disk(place_on_disk(a)) { note_ended(job.note, a.dir) }
         }
         return out
     }
@@ -1661,25 +1956,24 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
 
     let warnings = Vec.new<str>()
     let asides = Vec.new<Aside>()
-    let problem = ""
     // Getting an image can take minutes, and somebody may have begun to use the folder meanwhile.
-    for t in job.targets {
-        if problem.is_empty() && t.vacant && !is_vacant(t) { problem = "Files have appeared where ${t.arc_prefix} goes since that was checked, so nothing was changed. Look at them, then restore again" }
-    }
+    let problem = no_longer_vacant(job.targets)
+    // Old files that wait after this are from this restore.
+    if problem.is_empty() { problem = clear_earlier(job.targets) }
+    // An old file that this brought back is one that nobody agreed to replace.
+    if problem.is_empty() { problem = no_longer_vacant(job.targets) }
+    if problem.is_empty() && !begin_note(job) { problem = "The note about this restore could not be written, so nothing was changed. Is the backup folder writable?" }
     for t in job.targets {
         if !problem.is_empty() { break }
         let nothing = t.mark_empty && !t.replace_existing && (try { names_in(t.dest_dir)?.is_empty() } catch { std.sys.IoError { .. } => false })
         if t.single_file {
-            let done = try { set_aside_file(t.dest_dir)?; true } catch { std.sys.IoError { .. } => false }
-            if !done {
-                problem = "The old file for ${t.arc_prefix} could not be set aside"
-                break
-            }
+            problem = try { set_aside_file(t.dest_dir)?; "" } catch { std.sys.IoError { kind, .. } => not_set_aside(kind, "file for ${t.arc_prefix}", FILE_OLD) }
+            if !problem.is_empty() { break }
             asides.push(Aside { dir: t.dest_dir.clone(), name: FILE_OLD.clone() })
         } else if t.replace_existing || nothing {
             let name = try { set_aside(t.dest_dir, t.mark_empty)? } catch {
-                std.sys.IoError { .. } => {
-                    problem = "The old contents of ${t.arc_prefix} could not be set aside"
+                std.sys.IoError { kind, .. } => {
+                    problem = not_set_aside(kind, "contents of ${t.arc_prefix}", ASIDE_PREVIOUS)
                     break
                 }
             }
@@ -1703,19 +1997,23 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
         if !made { problem = "The folder ${t.make} for ${t.arc_prefix} could not be made" }
     }
 
+    let pulse = Vec.new<str>()
+    if !job.note.is_empty() { pulse.push(job.note.clone()) }
+    for a in asides { if a.name != FILE_OLD { pulse.push("${a.dir}/${a.name}") } }
+
     // The unchanged files first: the newer archive then sets owner, mode and time of every folder.
     let from_base: u64 = 0u64
     let from_base_bytes: u64 = 0u64
     let from_base_verified: u64 = 0u64
     if problem.is_empty() && !wanted.is_empty() {
-        let b = ddd.tar_gzip.read_base(ddd.tar_gzip.whole(job.base_path), base_sha, wanted, targets.clone(), job.apply_permissions)
+        let b = ddd.tar_gzip.read_base(ddd.tar_gzip.whole(job.base_path), base_sha, wanted, targets.clone(), job.apply_permissions, pulse)
         if !b.ok { problem = "The full backup could not be used: ${b.error}" }
         from_base = b.extracted_files
         from_base_bytes = b.extracted_bytes
         from_base_verified = wanted.len()
         for w in b.warnings { warnings.push(w.clone()) }
     }
-    let scan = if problem.is_empty() { ddd.tar_gzip.scan_or_extract_archive(job.archive_path, move targets, false, job.apply_permissions) } else { ddd.tar_gzip.scan_failure(problem) }
+    let scan = if problem.is_empty() { ddd.tar_gzip.scan_or_extract_archive(job.archive_path, move targets, false, job.apply_permissions, pulse) } else { ddd.tar_gzip.scan_failure(problem) }
     if job.base_path.is_empty() && scan.base_files > 0u64 && problem.is_empty() { problem = "The archive needs the full backup ${scan.base_archive}" }
     if !problem.is_empty() {
         scan.ok = false
@@ -1738,6 +2036,13 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
             scan.error = "The folder for the database could not be made"
         }
     }
+    // Before anybody hears that the new files are there: the old ones are deleted then.
+    for t in job.targets {
+        if !final_ok { break }
+        if is_on_disk(if t.single_file { ddd.posix.parent_dir(t.dest_dir) } else { t.dest_dir.clone() }) { continue }
+        final_ok = false
+        scan.error = "The restored files for ${t.arc_prefix} could not be written to the disk"
+    }
     if !final_ok { asides.reverse() }
     let kept_in = Vec.new<Aside>()
     let stuck = false
@@ -1752,9 +2057,11 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
             } }
             if !left.is_empty() { warnings.push(left) }
         } else {
-            let _ = try { if a.name == FILE_OLD { let _ = recover_file(a.dir)? } else { put_back(a.dir, a.name)? } } catch {
-                std.sys.IoError { .. } => { stuck = true; scan.error = "${scan.error}. The old files could not be put back; they are in ${a.name}${if a.name == FILE_OLD { "* beside the file" } else { " inside the volume" }}" }
+            let _ = try { if a.name == FILE_OLD { let _ = recover_file(a.dir, false)? } else { put_back(a.dir, a.name)? } } catch {
+                std.sys.IoError { .. } => { stuck = true; scan.error = "${scan.error}. The old files could not be put back; they are in ${a.name}${if a.name == FILE_OLD { "* beside the file" } else { " inside the volume" }}"; continue }
             }
+            // The note goes when nothing is stuck, and a power cut could still bring the half-restored files back.
+            if !is_on_disk(place_on_disk(a)) { stuck = true; scan.error = "${scan.error}. The old files were put back, but could not be written to the disk" }
         }
     }
     for w in scan.warnings { warnings.push(w.clone()) }

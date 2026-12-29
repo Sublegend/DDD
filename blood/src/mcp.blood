@@ -464,6 +464,25 @@ fn run_answer(ran: Result<ddd.state.JobRecord, str>) -> (bool, str) {
     match ran { .Ok(job) => ddd.server.tool_answer(job.id, .Some(job.clone())), .Err(e) => (false, error_json(e)) }
 }
 
+/// Back up in this process, for a tool that no server runs.
+fn back_up_here(ctx: McpContext, item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, service_options: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    if item.kind == "stack" {
+        let res = ddd.orchestrator.backup_stack_with_service_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, item.containers, opts, service_options)
+        record_mcp_backup(ctx, "stack_backup", item.name, ddd.server.stack_item(item.name, res))
+        return (res.ok, std.json.encode(res))
+    }
+    let res = ddd.orchestrator.backup_container_with_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, opts)
+    record_mcp_backup(ctx, "backup", item.name, ddd.server.container_item(item.name, res))
+    (res.ok, std.json.encode(res))
+}
+
+/// What the audit log says about a backup, from its answer.
+fn backup_note(body: str) -> str {
+    let v = try { std.json.Value.parse(body)? } catch { _ => return "" }
+    let scope = get_jstr(v, "backup_scope")
+    if scope.is_empty() { get_jstr(v, "error") } else { "scope=${scope} archive=${get_jstr(v, "archive_name")}" }
+}
+
 /// One request to a process of its own, which changes the jobs on disk.
 pub fn handle_mcp_jsonrpc(raw_json: str, ctx: McpContext) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     handle_mcp_request(
@@ -472,6 +491,7 @@ pub fn handle_mcp_jsonrpc(raw_json: str, ctx: McpContext) -> Option<str> needs {
         { (c: ddd.state.JobChange) -> (bool, bool) => ddd.state.change_jobs_on_disk(ctx.backup_dir, c) },
         { (c: ddd.state.SettingsChange) -> str => ddd.state.change_container_settings(ctx.backup_dir, c) },
         { (sid: str) -> (bool, str) => run_answer(ddd.server.run_schedule_here(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, ctx.place, ddd.zones.Zone.utc(), sid, ctx.actor)) },
+        { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, service_options: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => back_up_here(ctx, item, opts, service_options) },
     )
 }
 
@@ -479,13 +499,15 @@ pub fn handle_mcp_jsonrpc(raw_json: str, ctx: McpContext) -> Option<str> needs {
 /// Returns `Option<str>`: `.None` for notifications (no response required), `.Some(json)` for requests.
 /// The server keeps the jobs in memory, so `change_jobs` is for whoever holds them. It answers whether anything changed
 /// and whether that is saved. `change_settings` answers with an error text. `run_schedule` starts a job, waits for its end
-/// and answers whether it is complete, and what to tell.
+/// and answers whether it is complete, and what to tell. `run_backup` does the same for one container or stack, and leaves
+/// its traces in the catalog and the history.
 pub fn handle_mcp_request(
     raw_json: str,
     ctx: McpContext,
     change_jobs: |ddd.state.JobChange| -> (bool, bool),
     change_settings: |ddd.state.SettingsChange| -> str,
     run_schedule: |str| -> (bool, str),
+    run_backup: |ddd.server.BackupItem, ddd.orchestrator.BackupOptions, Vec<ddd.orchestrator.ServiceBackupOptions>| -> (bool, str),
 ) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     let val = try { std.json.Value.parse(raw_json)? } catch {
         _ => return .Some(rpc_error("null", -32700i64, "Parse error: invalid JSON"))
@@ -704,10 +726,9 @@ pub fn handle_mcp_request(
             return .Some(tool_result_text(resp_id, "{\"ok\":false,\"error\":\"Missing container\"}", true))
         }
         let opts = parse_mcp_backup_options(args, ddd.state.load_settings(ctx.backup_dir).default_compression_level)
-        let res = ddd.orchestrator.backup_container_with_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, cname, opts)
-        record_mcp_backup(ctx, "backup", cname, ddd.server.container_item(cname, res))
-        record_mcp_audit(ctx, tool_name, cname, res.ok, "scope=${res.backup_scope} archive=${res.archive_name}")
-        return .Some(tool_result_text(resp_id, std.json.encode(res), !res.ok))
+        let (ok, body) = run_backup(ddd.server.BackupItem { kind: "container", name: cname.clone(), containers: [] }, opts, [])
+        record_mcp_audit(ctx, tool_name, cname, ok, backup_note(body))
+        return .Some(tool_result_text(resp_id, body, !ok))
     }
 
     if tool_name == "ddd_backup_stack" {
@@ -725,10 +746,9 @@ pub fn handle_mcp_request(
         let opts = parse_mcp_backup_options(args, ddd.state.load_settings(ctx.backup_dir).default_compression_level)
         let (service_options, svc_err) = ddd.server.parse_service_options(args, containers, opts)
         if !svc_err.is_empty() { return .Some(tool_result_text(resp_id, error_json(svc_err), true)) }
-        let res = ddd.orchestrator.backup_stack_with_service_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, stack, containers, opts, service_options)
-        record_mcp_backup(ctx, "stack_backup", stack, ddd.server.stack_item(stack, res))
-        record_mcp_audit(ctx, tool_name, stack, res.ok, "scope=${res.backup_scope} archive=${res.archive_name}")
-        return .Some(tool_result_text(resp_id, std.json.encode(res), !res.ok))
+        let (ok, body) = run_backup(ddd.server.BackupItem { kind: "stack", name: stack.clone(), containers: containers }, opts, service_options)
+        record_mcp_audit(ctx, tool_name, stack, ok, backup_note(body))
+        return .Some(tool_result_text(resp_id, body, !ok))
     }
 
     if tool_name == "ddd_restore_sandbox" {
@@ -1015,6 +1035,7 @@ pub fn run_mcp_stdio(
             { (c: ddd.state.JobChange) -> (bool, bool) => ddd.state.ask_for_change(backup_dir, c, ddd.state.PATIENCE) },
             { (c: ddd.state.SettingsChange) -> str => ddd.state.change_container_settings(backup_dir, c) },
             { (sid: str) -> (bool, str) => run_answer(ddd.server.run_schedule_beside(sock_path, ctx.self_cfg, backup_dir, ctx.place, zone, sid, ctx.actor)) },
+            { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, service_options: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => back_up_here(ctx, item, opts, service_options) },
         )
         if answer is .Some(resp) {
             let one_line = strip_newlines(resp)

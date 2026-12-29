@@ -35,7 +35,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 
 - **No block-level deduplication:** Incremental backups are file-level, and stack bundles keep each service's archive self-contained. DDD is built for Docker app stacks, configs, and databases — for 500 GB media libraries or deep retention of large mutating binary blobs, pair it with a block-deduplicating tool such as Restic or Kopia.
 - **Incremental dependencies:** An incremental archive (`name_T2~T1.tar.gz`) cannot be restored without its base full archive (`name_T1.tar.gz`). Copy both when moving hosts manually, or use **Download**, which packs them into one file.
-- **Retention scope:** Job retention rules only prune archives created by that same job; manual backups and older pre-job archives stay until you delete them.
+- **Retention scope:** Job retention rules only prune archives created by that same job; manual backups and older pre-job archives stay until you delete them. Archives dated more than a day in the future (from a wrong clock) also stay until that date has passed. Nothing is pruned while a restore or restore drill is running.
 - **Shared stack volumes:** Copied once per referencing service in a stack bundle so any individual service can be restored standalone; unpacked only once on full-stack restore.
 - **Time zone rules:** Built-in tzdata reflects 2026 rules (custom POSIX `TZ` strings also work; Morocco/Western Sahara Ramadan shifts are omitted).
 - **Notification retries:** Queued notification/heartbeat retries in memory are lost on container restart.
@@ -45,7 +45,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 
 - **In-place container removal:** In-place restore requires the old container to be removed first — DDD does not delete it automatically.
 - **Disk space during stack rollback:** Replacing an existing stack holds old and new data for all services simultaneously until commit. If disk space is limited, use `--if-one-fails keep` to restore services one by one. (On Docker older than v26, failed dump loads into an existing database volume do not roll back automatically.)
-- **Interrupted restores:** If DDD stops mid-restore, it rolls back or completes the restore on next startup; if a running container still uses the files, DDD logs which container to stop.
+- **Interrupted restores:** If DDD stops mid-restore, it rolls back or completes the restore on next startup, or within minutes while it is running; if a running container still uses the files, DDD logs which container to stop. If a container has used the volumes or folders since then, or their drive is not mounted, DDD changes nothing: it keeps both the older and the newer files, and the log says how to choose.
 - **Custom volume drivers:** Restored as ordinary Docker volumes unless you pre-create the custom volume beforehand (DDD prints the scrubbed `docker volume create` command).
 - **Sandbox clones:** Host bind mounts and CIFS/NFS network drives become ordinary Docker volumes (unless you specify a folder), and MAC addresses are freshly assigned. (For stopped containers, Docker does not expose MAC addresses during backup.)
 - **Browsing large archives:** Opening an archive's file tree for the first time scans the whole archive (then caches the listing under `/backups/.ddd/browse/`), and downloading a single file briefly requires temp space in `/backups`.
@@ -54,7 +54,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 
 - **S3 testing status:** End-to-end backup + bring-back is tested with **MinIO**. AWS S3, Backblaze B2, and Wasabi completed TLS handshakes without full storage tests; Cloudflare R2 is untested. Test a full upload and bring-back before relying on any provider.
 - **WebDAV testing status:** Tested with **Apache 2.4** (`https://`) and **Nextcloud 35** (`http://`). Hetzner Storage Box, Synology, and others are untested. Only HTTP Basic auth is supported (not Digest). Interrupted WebDAV uploads restart from zero, and reverse proxies may reject large uploads.
-- **Uploads:** Run one at a time with no bandwidth cap. Offsite config snapshots accumulate until pruned (keeping newest 50 when **Mirror local retention** is enabled). Archives deleted by external bucket rules will be re-uploaded while they still exist locally.
+- **Uploads:** Run one at a time with no bandwidth cap. Offsite config snapshots accumulate until pruned (keeping the newest 50 made by this DDD when **Mirror local retention** is enabled; snapshots uploaded by v0.1.2 and older are never pruned). Archives deleted by external bucket rules will be re-uploaded while they still exist locally. If DDD is killed in the moment between finishing a backup of a local-only job and recording it, that one archive is treated like a manual backup and is copied offsite.
 - **No SFTP:** Not supported (Blood has no SSH library yet).
 
 ## Security & Concurrency

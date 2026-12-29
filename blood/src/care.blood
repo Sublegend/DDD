@@ -142,7 +142,7 @@ pub fn drill_problems(done: Vec<ddd.state.DrillRecord>, skip: Vec<str>, there: V
     let out = Vec.new<str>()
     for d in done {
         if d.ok || is_skipped(d.kind, d.target, skip) || !there.contains("${d.kind}:${d.target}") { continue }
-        out.push("The last restore test of '${d.target}' failed: ${ddd.posix.clip(d.message, 300u64)}")
+        out.push("The last restore test of '${d.target}' failed: ${ddd.posix.clip(ddd.golden_record.scrub_text(d.message, []), 300u64)}")
     }
     out
 }
@@ -173,7 +173,7 @@ pub fn own_ones(all: view std.json.Value, key: str, own: str, states: Vec<(str, 
 pub fn clear_drill(sock_path: str, own: str) -> Vec<str> needs { std.sys.Net } {
     let .Some(states) = ddd.docker_api.states_of_all(sock_path) else { return [] }
     for id in labelled(sock_path, "/containers/json?all=1", "", "Id", own, states) { ddd.docker_api.remove_helper(sock_path, id) }
-    for v in labelled(sock_path, "/volumes", "Volumes", "Name", own, states) { ddd.docker_api.remove_volume(sock_path, v) }
+    for v in labelled(sock_path, "/volumes", "Volumes", "Name", own, states) { let _ = ddd.docker_api.remove_volume(sock_path, v) }
     for n in labelled(sock_path, "/networks", "", "Id", own, states) {
         let _ = try { let _ = ddd.docker_api.delete_req(sock_path, "/networks/${ddd.docker_api.url_encode_segment(n)}")? } catch { _ => () }
     }

@@ -2364,7 +2364,7 @@ function renderBackup() {
   const hasState = it.active.some(isRunning) && scope !== 'config_only';
   let curQ = null;
   if (hasState) {
-    const still = it.active.filter(c => isRunning(c) && c.db_type && !(DUMPS.includes(c.db_type) && !bk.off.has(c.name + ' db')));
+    const still = it.active.filter(c => isRunning(c) && c.db_type && !(DUMPS.includes(c.db_type) && c.db_type !== 'mongodb' && !bk.off.has(c.name + ' db')));
     const how = still.map(c => `${esc(c.name)} (${esc(dbName(c.db_type))}) is ${c.db_type === 'redis' ? 'paused' : 'stopped'} during copy.`).join(' ');
     const qOpts = [
       ...(bk.own ? [['', 'Per-container setting', 'Use saved settings; auto for the rest.']] : []),

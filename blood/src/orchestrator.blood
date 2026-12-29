@@ -259,7 +259,7 @@ pub struct ContainerBackupResult {
     base_bytes: u64 = 0u64,
     left_out: u64 = 0u64,   // files and folders that patterns kept out
     verified: bool = false, // re-read after writing, every checksum matched
-    after_error: str = "",  // the user's command after the backup went wrong; the archive is not affected
+    after_error: str = "",  // the container was not resumed, or the user's command after the backup went wrong; the archive is not affected
     warnings: Vec<str> = [],
 }
 
@@ -367,7 +367,7 @@ pub fn discover_containers(
                         _ => ()
                     }
                 }
-                if cname.starts_with("ddd-worker-") {
+                if ddd.docker_api.is_worker(c) {
                     i = i + 1u64
                     continue
                 }
@@ -571,6 +571,10 @@ from() { [ -n "$1" ] && printf %s "$1" || { [ -n "$2" ] && cat "$2"; }; }
 root=$(from "${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" "${MYSQL_ROOT_PASSWORD_FILE:-$MARIADB_ROOT_PASSWORD_FILE}")
 client=mysql; command -v mariadb >/dev/null 2>&1 && client=mariadb
 host=
+# Only tables of these kinds can be read as they were at one moment while others write. The rest has to be locked.
+all_innodb() {
+  [ "$("$client" $host -u "$user" -N -B -e "select count(*) from information_schema.tables where table_type = 'BASE TABLE' and engine is not null and lower(engine) not in ('innodb', 'rocksdb', 'tokudb') and lower(table_schema) not in ('mysql', 'sys', 'information_schema', 'performance_schema')" 2>/dev/null)" = 0 ]
+}
 can() { MYSQL_PWD="$2" "$client" $host -u "$1" -e 'select 1' >/dev/null 2>&1; }
 # Some images, such as LinuxServer's, let root in from inside the container without the password, and only without.
 # Try the local Unix socket first, then fall back to 127.0.0.1 when a server uses a non-default socket or TCP only.
@@ -581,8 +585,9 @@ for h in "" "-h 127.0.0.1"; do
 done
 if [ -n "$open$root" ] || [ -n "$MYSQL_ALLOW_EMPTY_PASSWORD$MARIADB_ALLOW_EMPTY_ROOT_PASSWORD" ]; then
   [ -n "$open" ] || host=
-  MYSQL_PWD="$root"; export MYSQL_PWD
-  exec "$dump" $host -u root --single-transaction --quick --routines --events --triggers --flush-privileges --all-databases
+  MYSQL_PWD="$root"; export MYSQL_PWD; user=root
+  how=--single-transaction; all_innodb || how=--lock-all-tables
+  exec "$dump" $host -u root $how --quick --routines --events --triggers --flush-privileges --all-databases
 fi
 user=$(from "${MYSQL_USER:-$MARIADB_USER}" "${MYSQL_USER_FILE:-$MARIADB_USER_FILE}")
 pw=$(from "${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" "${MYSQL_PASSWORD_FILE:-$MARIADB_PASSWORD_FILE}")
@@ -590,11 +595,20 @@ host=; for h in "" "-h 127.0.0.1"; do host="$h"; can "${user:-root}" "$pw" && br
 [ -n "$host" ] && ! can "${user:-root}" "$pw" && host=
 MYSQL_PWD="$pw"; export MYSQL_PWD
 echo 'ddd: not the whole server' >&2
-exec "$dump" $host -u "${user:-root}" --single-transaction --quick --triggers --no-tablespaces --databases "$(from "${MYSQL_DATABASE:-$MARIADB_DATABASE}" "${MYSQL_DATABASE_FILE:-$MARIADB_DATABASE_FILE}")"
+user="${user:-root}"; db=$(from "${MYSQL_DATABASE:-$MARIADB_DATABASE}" "${MYSQL_DATABASE_FILE:-$MARIADB_DATABASE_FILE}")
+# What this login may do shows without any data. A real dump that fails halfway could not be begun again.
+may() { "$dump" $host -u "$user" --no-data --no-create-info --skip-triggers --no-tablespaces "$@" --databases "$db" >/dev/null 2>&1; }
+how=--single-transaction
+if ! all_innodb; then
+  if may --lock-tables; then how=--lock-tables; else echo 'ddd: not of one moment' >&2; fi
+fi
+more=
+for o in --routines --events; do if may --single-transaction $o; then more="$more $o"; else echo "ddd: without $o" >&2; fi; done
+exec "$dump" $host -u "$user" $how --quick --triggers$more --no-tablespaces --databases "$db"
 "#
 
 // Exit code 98: a server is here, but a dump of it could not be loaded again as it was.
-const MONGO_DUMP_SCRIPT: str = r#"
+pub const MONGO_DUMP_SCRIPT: str = r#"
 command -v mongod >/dev/null 2>&1 || exit 97
 command -v mongodump >/dev/null 2>&1 || exit 98
 for p in /proc/[0-9]*/cmdline; do
@@ -602,6 +616,9 @@ for p in /proc/[0-9]*/cmdline; do
 done
 grep -qsE '^ *(replSetName|clusterRole):' /etc/mongod.conf /etc/mongo/*.conf && exit 98
 from() { [ -n "$1" ] && printf %s "$1" || { [ -n "$2" ] && cat "$2"; }; }
+# It reads one collection after the other. Only a replica set has the log that would bring them to the same moment, and
+# a lock on writes would hold up mongodump as well, as soon as an application waits to write.
+echo 'ddd: not of one moment' >&2
 user=$(from "$MONGO_INITDB_ROOT_USERNAME" "$MONGO_INITDB_ROOT_USERNAME_FILE")
 [ -n "$user" ] || exec mongodump --quiet --archive
 from "$MONGO_INITDB_ROOT_PASSWORD" "$MONGO_INITDB_ROOT_PASSWORD_FILE" | mongodump --quiet --archive -u "$user" --authenticationDatabase admin
@@ -632,9 +649,28 @@ pub struct DumpResult {
     error: str,
     note: str,
     whole: bool, // every database with its users, not only the one that this login can see
+    one_moment: bool, // everything in it is from the same moment
 }
 
-const PART_OF_IT: str = "ddd: not the whole server";
+/// Can this dump stand for the files of the database, so that the server can go on while these are copied?
+pub fn is_enough(d: DumpResult) -> bool { !d.file.is_empty() && d.whole && d.one_moment }
+
+const NO_DUMP: DumpResult = DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false, one_moment: false }
+
+// The scripts say these on stderr.
+const PART_OF_IT: str = "ddd: not the whole server"
+const NOT_ONE_MOMENT: str = "ddd: not of one moment"
+
+/// A dump that worked, with what the script said about it.
+pub fn dump_made(engine: str, file: str, bytes: u64, said: str) -> DumpResult {
+    let whole = !said.contains(PART_OF_IT)
+    let missing = Vec.new<str>()
+    for (o, what) in [("routines", "stored procedures and functions"), ("events", "events")] { if said.contains("ddd: without --${o}") { missing.push(what.clone()) } }
+    let note = if whole { "" } else {
+        "The dump of ${ddd.databases.title(engine)} has only the one database that DDD has a login for${if missing.is_empty() { "" } else { ", without its ${std.text.join(missing, " and ")}" }}. Other databases and all users are only in the files of the server. For a dump of everything, give the container the password of its administrator"
+    }
+    DumpResult { file: file.clone(), bytes: bytes, error: "", note: note, whole: whole, one_moment: !said.contains(NOT_ONE_MOMENT) }
+}
 
 fn dump_database_to_file(
     sock_path: str,
@@ -656,23 +692,23 @@ fn dump_database_to_file(
         filename = "${base}.sql"
         cmd = ["sqlite3", "-readonly", db.db_path.clone(), ".dump"].to_vec()
     } else {
-        return DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+        return NO_DUMP.clone()
     }
 
     let out_path = "${db_dir}/${filename}"
     let res = ddd.docker_api.exec_to_file(sock_path, container_id, cmd, out_path, cancel)
     if res.exit_code == 0i64 && res.bytes > 0u64 {
-        return DumpResult { file: filename, bytes: res.bytes, error: "", note: "", whole: !res.stderr.contains(PART_OF_IT) }
+        return dump_made(db.db_type, filename, res.bytes, res.stderr)
     }
     let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => () }
     if res.exit_code == 97i64 || res.exit_code == 98i64 {
-        return DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+        return NO_DUMP.clone()
     }
     if db.db_type == "sqlite" {
         // The database is a file in one of the mounts, so it is in the backup either way.
-        return DumpResult { file: "", bytes: 0u64, error: "", note: "No extra SQL dump of ${db.db_path}: sqlite3 could not run in the container", whole: false }
+        return DumpResult { file: "", bytes: 0u64, error: "", note: "No extra SQL dump of ${db.db_path}: sqlite3 could not run in the container", whole: false, one_moment: false }
     }
-    DumpResult { file: "", bytes: 0u64, error: "Database dump failed (exit ${res.exit_code}): ${res.stderr.trim()}", note: "", whole: false }
+    DumpResult { file: "", bytes: 0u64, error: "Database dump failed (exit ${res.exit_code}): ${res.stderr.trim()}", note: "", whole: false, one_moment: false }
 }
 
 /// A mount of a worker container. Unlike `Binds`, Docker refuses a bind whose source does not exist instead of
@@ -779,17 +815,56 @@ fn quiesce_marker(backup_dir: str, container_id: str) -> str {
     "${backup_dir}/.ddd/resume/${container_id}"
 }
 
-/// Returns an error text, empty when the container is now quiet.
-fn quiesce_container(sock_path: str, backup_dir: str, container_id: str, how: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let marker = quiesce_marker(backup_dir, container_id)
-    let _ = try { std.sys.Fs.make_dir_all("${backup_dir}/.ddd/resume")? } catch { _ => () }
-    let marked = try {
-        let fd = std.sys.Fs.open(marker, std.sys.OpenHow.CreateNew)?
+/// Write a new marker file. When it cannot be written completely, nothing of it stays: half of one would hold up every
+/// later backup, and mean something else to the next start.
+pub fn make_marker(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made = false
+    let bad: Option<std.sys.IoError> = .None
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+        made = true
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, std.bytes.of_str(how).view_of())?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-        ""
     } catch {
+        e => { bad = .Some(e) }
+    }
+    if bad is .Some(e) {
+        if made { let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () } }
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+}
+
+/// Put another text into a marker, or leave it as it was. The new one is written beside the folder of the markers, where
+/// nobody takes it for one of them.
+pub fn replace_marker(backup_dir: str, path: str, content: str) -> bool needs { std.sys.Fs } {
+    let tmp = "${backup_dir}/.ddd/marker_${try { path.rsplit_once("/")?.after.clone() } catch { _ => "" }}_${std.perf.now_ns()}.tmp"
+    // When this fails, it leaves nothing of its own, and what is there belongs to somebody else.
+    if !(try { make_marker(tmp, content)?; true } catch { std.sys.IoError { .. } => false }) { return false }
+    try { std.sys.Fs.rename(tmp, path)?; true } catch {
+        std.sys.IoError { .. } => { let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }; false }
+    }
+}
+
+/// The text of a marker, empty when it is damaged. None: there is none, or it cannot be read now.
+fn marker_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(try { std.text.from_utf8_slice(raw)? } catch { _ => "" })
+}
+
+/// What a marker says: "pause" or "stop", and the name of the container once its backup is over and could not resume it.
+/// Without a name a backup may still be at work. Both are empty for a marker that was cut off while it was written.
+pub fn read_marker(text: str) -> (str, str) {
+    let lines = text.trim().split("\n")
+    let how = lines[0u64].trim()
+    if how != "pause" && how != "stop" { return ("", "") }
+    (how, if lines.len() > 1u64 { lines[1u64].trim() } else { "" })
+}
+
+/// Returns an error text, empty when the container is now quiet.
+pub fn quiesce_container(sock_path: str, backup_dir: str, container_id: str, name: str, how: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let _ = try { std.sys.Fs.make_dir_all("${backup_dir}/.ddd/resume")? } catch { _ => () }
+    let marked = try { make_marker(quiesce_marker(backup_dir, container_id), how)?; "" } catch {
         e => if e.kind is std.sys.IoKind.Exists { "another backup is holding it" } else { "the backup folder is not writable" }
     }
     if !marked.is_empty() { return marked }
@@ -798,49 +873,297 @@ fn quiesce_container(sock_path: str, backup_dir: str, container_id: str, how: st
     } else {
         ddd.docker_api.stop_container(sock_path, container_id, 30u64)
     }
-    if !err.is_empty() {
-        let _ = release_container(sock_path, backup_dir, container_id, how)
+    if err.is_empty() { return "" }
+    // Docker may have done it all the same.
+    let left = release_container(sock_path, backup_dir, container_id, name, how)
+    if left.is_empty() || ddd.docker_api.is_missing(err) { err } else { "${err}. ${not_resumed(name, left)}" }
+}
+
+/// Resume a container. When Docker does not do it, the marker stays and says that it is up to `resume_late` now.
+pub fn release_container(sock_path: str, backup_dir: str, container_id: str, name: str, how: str, tries: u64 = 5u64) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let err = ddd.docker_api.resume_container(sock_path, container_id, how, tries)
+    let marker = quiesce_marker(backup_dir, container_id)
+    if err.is_empty() || ddd.docker_api.is_missing(err) {
+        let _ = try { std.sys.Fs.remove(marker)? } catch { _ => () }
+    } else {
+        let _ = replace_marker(backup_dir, marker, "${how}\n${if name.is_empty() { container_id } else { name }}")
     }
     err
 }
 
-fn release_container(sock_path: str, backup_dir: str, container_id: str, how: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let err = ddd.docker_api.resume_container(sock_path, container_id, how)
-    if err.is_empty() {
-        let _ = try { std.sys.Fs.remove(quiesce_marker(backup_dir, container_id))? } catch { _ => () }
-    }
-    err
+/// What to tell when a container did not come back after its backup.
+pub fn not_resumed(name: str, err: str) -> str {
+    if ddd.docker_api.is_missing(err) { return "'${name}' was stopped for the backup and is gone now: Docker has no such container any more. Create it again, or restore it from a backup" }
+    "'${name}' could not be resumed after the backup, please start it: ${err}. The DDD server keeps trying"
 }
+
+/// What became of what an earlier backup had left.
+enum Left {
+    Nothing,
+    Busy, // it is not over yet
+    Tried { name: str, err: str }, // `err` is empty when the container runs again
+}
+
+/// End what is left of a backup of this container whose process has died. False: somebody else is at work with it, maybe
+/// an older version of DDD, which knows no locks. `own`: the container DDD runs in. A process in there is dead when
+/// nobody holds the lock.
+fn end_left_worker(sock_path: str, own: str, name: str) -> bool needs { std.sys.Net } {
+    let all = try { ddd.docker_api.get_json(sock_path, "/containers/json?all=1")? } catch { _ => return false }
+    if !(all is std.json.Value.List { .. }) { return false }
+    let states = Vec.new<(str, str)>()
+    for i in 0u64..all.len() { if all.at_view(i) is .Some(c) { states.push((get_jstr(c, "Id"), get_jstr(c, "State"))) } }
+    let old = Vec.new<str>()
+    for i in 0u64..all.len() {
+        let .Some(c) = all.at_view(i) else { continue }
+        let called = match c.get_view("Names") { .Some(n) => match n.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }, .None => "" }
+        let target = match c.get_view("Labels") { .Some(l) => get_jstr(l, "ddd.target"), .None => "" }
+        if !ddd.docker_api.is_worker(c) || !called.starts_with("/ddd-worker-bk-") || target != name { continue }
+        if ddd.docker_api.is_owner_at_work(ddd.docker_api.owner_of(c), own, states) { return false }
+        old.push(get_jstr(c, "Id"))
+    }
+    // Before the container runs again: what it would copy from then on is worth nothing.
+    for id in old { ddd.docker_api.remove_helper(sock_path, id) }
+    true
+}
+
+/// Put right what an earlier backup of this container has left, once. The caller has its lock; `sure` says whether that
+/// means anything here.
+fn mend_left(sock_path: str, backup_dir: str, own: str, container_id: str, sure: bool) -> Left needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let marker = quiesce_marker(backup_dir, container_id)
+    let .Some(text) = marker_text(marker) else { return Left.Nothing }
+    let (how, late) = read_marker(text)
+    if how.is_empty() {
+        // Nobody is writing it now, so it stays unfinished and would only be in the way.
+        if sure { let _ = try { std.sys.Fs.remove(marker)? } catch { std.sys.IoError { .. } => () } }
+        return Left.Nothing
+    }
+    let name = late
+    if name.is_empty() {
+        // Its backup is still at work, unless the lock tells that its process has died.
+        if !sure { return Left.Busy }
+        let info = try { ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(container_id)}/json")? } catch { _ => return Left.Busy }
+        name = std.text.replace(get_jstr(info, "Name"), "/", "")
+        if name.is_empty() { name = container_id.clone() }
+        if !end_left_worker(sock_path, own, name) { return Left.Busy }
+    }
+    Left.Tried { name: name.clone(), err: release_container(sock_path, backup_dir, container_id, name, how, 1u64) }
+}
+
+/// The containers that a backup has paused or stopped, or could not resume.
+pub fn held_containers(backup_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for e in try { std.sys.Fs.list("${backup_dir}/.ddd/resume")? } catch { _ => return out } { out.push(e.name.clone()) }
+    out
+}
+
+/// Try once more to resume a container that a backup could not, or did not live to. Returns its name and why it is still
+/// not back, empty when it is. None: a backup is working with it, or somebody else has done it.
+pub fn resume_late(sock_path: str, backup_dir: str, own: str, container_id: str) -> Option<(str, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let (free, sure, lock) = try_container(backup_dir, container_id)
+    defer ddd.restore.end_turn(lock)
+    if !free { return .None }
+    match mend_left(sock_path, backup_dir, own, container_id, sure) { Left.Tried { name, err } => .Some((name, err)), _ => .None }
+}
+
+// ---------------------------------------------------------------- one backup of a container at a time
+
+/// Longer than the backup of a container that is stopped for it should ever take.
+const LONGEST_WAIT_S: u64 = 21600u64
+
+/// Take the lock of a container without waiting. Returns whether it is free, whether that is certain, and the lock, to be
+/// given to `ddd.restore.end_turn`. Some network drives know no locks: then it counts as free, but that is not certain.
+fn try_container(backup_dir: str, container_id: str) -> (bool, bool, i32) needs { std.sys.Fs } {
+    let dir = "${backup_dir}/.ddd/locks"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${container_id}.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return (true, false, -1i32) }
+    let fd = std.os.from_raw(raw)
+    let (free, sure) = try { std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?; (true, true) } catch { e => if e.kind is std.sys.IoKind.WouldBlock { (false, true) } else { (true, false) } }
+    if !free { std.sys.Fs.close_quiet(move fd); return (false, true, -1i32) }
+    (free, sure, std.os.into_raw(move fd))
+}
+
+/// Does nobody work with this container, for certain?
+pub fn is_left(backup_dir: str, container_id: str) -> bool needs { std.sys.Fs } {
+    let (free, sure, lock) = try_container(backup_dir, container_id)
+    ddd.restore.end_turn(lock)
+    free && sure
+}
+
+pub fn container_if_free(backup_dir: str, container_id: str) -> (bool, i32) needs { std.sys.Fs } {
+    let (free, _, lock) = try_container(backup_dir, container_id)
+    (free, lock)
+}
+
+/// Wait until no other backup works with this container. A second one would see it stopped or paused, take that for its
+/// usual state, and copy its files while the first one lets it run again. Returns the lock, why there can be no backup,
+/// and what to mention in it.
+pub fn hold_container(sock_path: str, backup_dir: str, own: str, container_id: str, name: str, job_id: str, longest_s: u64 = LONGEST_WAIT_S) -> (i32, str, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let until = std.perf.now_ns() + longest_s * 1000000000u64
+    while true {
+        if is_cancelled(backup_dir, job_id) { return (-1i32, CANCELLED, "") }
+        let (free, sure, lock) = try_container(backup_dir, container_id)
+        if free {
+            match mend_left(sock_path, backup_dir, own, container_id, sure) {
+                Left.Nothing => return (lock, "", ""),
+                Left.Tried { err, .. } => return (lock, "", if err.is_empty() { "" } else { "'${name}' could not be resumed after an earlier backup and was not running during this one: ${err}" }),
+                Left.Busy => (),
+            }
+        }
+        ddd.restore.end_turn(lock)
+        if std.perf.now_ns() >= until { return (-1i32, "Another backup of '${name}' is still running, so this one was not made", "") }
+        std.sys.Clock.sleep(std.time.millis(250i64))
+    }
+    (-1i32, "", "")
+}
+
+fn id_of(sock_path: str, container_ref: str) -> str needs { std.sys.Net } {
+    try { get_jstr(ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(container_ref)}/json")?, "Id") } catch { _ => "" }
+}
+
+/// What to do with a container during its backup, when somebody has chosen it, and what to tell them about that. Docker
+/// deletes a container that was started with --rm as soon as it stops.
+pub fn allowed_mode(asked: str, auto_remove: bool, name: str) -> (str, str) {
+    if asked != "stop" || !auto_remove { return (asked.clone(), "") }
+    ("pause", "'${name}' was paused and not stopped for the backup: it was started with --rm, so Docker would delete it when it stops")
+}
+
+/// Two sentences as one text; either can be empty.
+fn also(a: str, b: str) -> str { if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "${a}. ${b}" } }
 
 fn is_there(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
+/// How a container is, as far as a backup cares.
+pub struct Seen {
+    known: bool, // Docker answered
+    there: bool,
+    running: bool, // also when it is paused, or waits for its next start after a crash
+    paused: bool,
+    started_at: str,
+}
+
+pub fn seen_in(answer: view std.json.Value) -> Seen {
+    match answer.get_view("State") {
+        .Some(st) => Seen {
+            known: true,
+            there: true,
+            running: ddd.golden_record.get_bool_field(st, "Running", false) || ddd.golden_record.get_bool_field(st, "Restarting", false),
+            paused: ddd.golden_record.get_bool_field(st, "Paused", false),
+            started_at: get_jstr(st, "StartedAt"),
+        },
+        // Docker answers for a missing container as well, with a message.
+        .None => Seen { known: get_jstr(answer, "message").contains("No such container"), there: false, running: false, paused: false, started_at: "" },
+    }
+}
+
+/// One failed call says nothing: Docker can be busy for a moment.
+fn look_at(sock_path: str, container_id: str) -> Seen needs { std.sys.Net, std.sys.Clock } {
+    let s = Seen { known: false, there: false, running: false, paused: false, started_at: "" }
+    for _ in 0u64..5u64 {
+        s = try { seen_in(ddd.docker_api.get_json(sock_path, "/containers/${container_id}/json")?) } catch { _ => s }
+        if s.known { return s }
+        std.sys.Clock.sleep(std.time.millis(200i64))
+    }
+    s
+}
+
+/// Did somebody else, such as Compose, Watchtower or a person, let a container go on that was to stand still? Empty when
+/// it is as it was.
+pub fn moved_on(before: Seen, now: Seen, paused: bool) -> str {
+    if !before.known || !now.known { return "Docker could not say whether it stood still" }
+    if !before.there || !now.there { return "it was removed" }
+    if now.started_at != before.started_at { return "it was started again" }
+    // It can have moved on before the first look as well.
+    if paused { return if before.paused && now.paused { "" } else { "it was unpaused" } }
+    if before.running || now.running { "it was started" } else { "" }
+}
+
+/// The worker has written that its copy is done. Look at the container before anything is changed, and answer.
+fn give_verdict(sock_path: str, container_id: str, dir: str, name: str, before: Seen, paused: bool, trouble: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let v = ddd.worker.Verdict { why: if trouble.is_empty() { moved_on(before, look_at(sock_path, container_id), paused) } else { trouble.clone() } }
+    let asked: Option<Vec<str>> = try { .Some(std.json.decode<Vec<str>>(std.sys.Fs.read_text("${dir}/${name}")?)?) } catch { _ => .None }
+    match asked {
+        .Some(paths) => for path in paths { if ddd.docker_api.has_filled_file(sock_path, container_id, "${path}-wal") { v.beside.push(path.clone()) } }
+        .None => { v.beside_checked = false }
+    }
+    leave_note("${dir}/${name}.verdict", std.json.encode(v))
+}
+
+/// Leave a note for the worker, who looks for it all the time. It appears with everything in it.
+fn leave_note(path: str, text: str) needs { std.sys.Fs } {
+    if !write_file("${path}.new", text) { return }
+    let _ = try { std.sys.Fs.rename("${path}.new", path)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Does the worker still run? None: Docker did not answer.
+fn is_working(sock_path: str, worker_id: str) -> Option<bool> needs { std.sys.Net } {
+    try {
+        let v = ddd.docker_api.get_json(sock_path, "/containers/${worker_id}/json")?
+        match v.get_view("State") { .Some(st) => .Some(get_jstr(st, "Status") == "running"), .None => if seen_in(v).known { .Some(false) } else { .None } }
+    } catch { _ => .None }
+}
+
+/// So many calls in a row, one or more seconds in all, may go wrong before a container is let go on without the worker's word.
+const LOST_AFTER: u64 = 25u64
+const LOST: str = "DDD could not reach Docker any more and let it go on early"
+
+/// Wait until everything of a container that stands still is copied, and tell the worker whether it did all the time.
+fn hold_until_copied(sock_path: str, container_id: str, worker_id: str, dir: str, before: Seen, paused: bool) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let turn: u64 = 0u64
+    let failed: u64 = 0u64
+    let trouble = ""
+    while !is_there("${dir}/copied") {
+        turn = turn + 1u64
+        if turn % 20u64 == 0u64 {
+            match is_working(sock_path, worker_id) {
+                .Some(true) => { failed = 0u64 }
+                .Some(false) => return
+                .None => { failed = failed + 1u64 }
+            }
+            if failed >= LOST_AFTER { trouble = LOST; break }
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    give_verdict(sock_path, container_id, dir, "copied", before, paused, trouble)
+}
+
 /// The worker looks for SQLite files. If it finds some, it asks for the container to be paused, copies them aside, and
 /// says when it is done; the long rest of the backup then runs beside the working container. Returns an error text only
 /// when the container could not be resumed.
-fn freeze_on_request(sock_path: str, backup_dir: str, container_id: str, worker_id: str, dir: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn freeze_on_request(sock_path: str, backup_dir: str, container_id: str, name: str, worker_id: str, dir: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let frozen = false
     let asked = false
     let turn: u64 = 0u64
+    let failed: u64 = 0u64
+    let trouble = ""
+    let before = Seen { known: false, there: false, running: false, paused: false, started_at: "" }
     while true {
         if is_there("${dir}/done") { break }
         if !asked && is_there("${dir}/ask") {
             asked = true
-            let err = quiesce_container(sock_path, backup_dir, container_id, "pause")
+            let err = quiesce_container(sock_path, backup_dir, container_id, name, "pause")
             frozen = err.is_empty()
-            let _ = write_file("${dir}/go", if frozen { "ok" } else { "no ${err}" })
+            if frozen { before = look_at(sock_path, container_id) }
+            leave_note("${dir}/go", if frozen { "ok" } else { "no ${err}" })
         }
         turn = turn + 1u64
         if turn % 20u64 == 0u64 {
             // A worker that is gone will never say that it is done.
-            let v = try { ddd.docker_api.get_json(sock_path, "/containers/${worker_id}/json")? } catch { _ => break }
-            let alive = match v.get_view("State") { .Some(st) => get_jstr(st, "Status") == "running", .None => false }
-            if !alive { break }
+            match is_working(sock_path, worker_id) {
+                .Some(true) => { failed = 0u64 }
+                .Some(false) => break
+                .None => { failed = failed + 1u64 }
+            }
+            if failed >= LOST_AFTER { trouble = LOST; break }
         }
         std.sys.Clock.sleep(std.time.millis(10i64))
     }
-    if frozen { release_container(sock_path, backup_dir, container_id, "pause") } else { "" }
+    // It must not ask when nobody listens any more.
+    if !asked && !trouble.is_empty() { leave_note("${dir}/go", "no DDD could not reach Docker") }
+    if !frozen { return "" }
+    give_verdict(sock_path, container_id, dir, "done", before, true, trouble)
+    release_container(sock_path, backup_dir, container_id, name, "pause")
 }
 
 /// Take a name for a new archive, unless it is in use or somebody is writing to it. The claim is the `.tmp` file that
@@ -890,9 +1213,17 @@ pub fn resume_interrupted(sock_path: str, backup_dir: str) -> Vec<str> needs { s
     let done = Vec.new<str>()
     let entries = try { std.sys.Fs.list("${backup_dir}/.ddd/resume")? } catch { _ => return done }
     for e in entries {
-        let how = try { std.sys.Fs.read_text(quiesce_marker(backup_dir, e.name))? } catch { _ => continue }
-        let err = release_container(sock_path, backup_dir, e.name, if how == "pause" { "pause" } else { "stop" })
-        done.push(if err.is_empty() { "Resumed ${e.name}" } else { "Could not resume ${e.name}: ${err}" })
+        let .Some(text) = marker_text(quiesce_marker(backup_dir, e.name)) else { continue }
+        let (how, late) = read_marker(text)
+        if how.is_empty() {
+            // Nothing was paused or stopped yet when this was cut off. Its container may be down because somebody wants it so.
+            let _ = try { std.sys.Fs.remove(quiesce_marker(backup_dir, e.name))? } catch { std.sys.IoError { .. } => () }
+            done.push("Removed an unfinished note about ${e.name}, and left that container as it is")
+            continue
+        }
+        let name = if late.is_empty() { e.name.clone() } else { late }
+        let err = release_container(sock_path, backup_dir, e.name, name, how)
+        done.push(if err.is_empty() { "Resumed ${name}" } else { "Could not resume ${name}: ${err}" })
     }
     done
 }
@@ -1006,9 +1337,11 @@ pub fn backup_container_with_options(
     let list_dir = if asked.claim_dir.is_empty() { "${self_cfg.backup_dir}/.staging_lists_${std.perf.now_ns()}" } else { "${asked.claim_dir}/lists" }
     let owed = ddd.hooks.Owed {}
     let after_error = ""
-    let r = make_backup(sock_path, self_cfg, output_dir, container_ref, asked, index_dir, list_dir, mut owed, mut after_error)
+    let held = -1i32
+    let r = make_backup(sock_path, self_cfg, output_dir, container_ref, asked, index_dir, list_dir, mut owed, mut after_error, mut held)
     // Whatever made the backup end early, the container gets its second command.
-    if !owed.container_id.is_empty() { after_error = ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed) }
+    if !owed.container_id.is_empty() { after_error = also(after_error, ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed)) }
+    ddd.restore.end_turn(held)
     if !after_error.is_empty() {
         r.after_error = after_error.clone()
         if r.ok { r.warnings.push(after_error) } else { r.error = "${r.error}. ${after_error}" }
@@ -1037,11 +1370,10 @@ fn make_backup(
     list_dir: str,
     mut owed: ddd.hooks.Owed,
     mut after_error: str,
+    mut turn: i32, // the lock of the container, until it goes on as before
 ) -> ContainerBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     let t_total_0 = std.perf.now_ns()
     let opts = asked.clone()
-    let epoch = ddd.posix.now_epoch_secs()
-    let ts_iso = ddd.posix.now_iso_utc()
     let eff_scope = if opts.scope.is_empty() { "full" } else { opts.scope.clone() }
     let eff_secrets = if eff_scope == "data_only" { false } else { opts.include_secrets }
 
@@ -1053,21 +1385,45 @@ fn make_backup(
     let changes = opts.style == "changes"
     if !["", "full", "changes"].to_vec().contains(opts.style) { return backup_failed(container_ref, eff_scope, [], t_total_0, "Invalid style '${opts.style}': use full or changes") }
     if changes && !whole { return backup_failed(container_ref, eff_scope, [], t_total_0, "Only a backup with the scope full can be limited to what changed") }
+    // Without them the commands of the user would not run, and the backup would hold what it should not.
+    let own = match ddd.state.read_container_settings(self_cfg.backup_dir) { .Ok(v) => v.clone(), .Err(u) => return backup_failed(container_ref, eff_scope, [], t_total_0, "The settings for its backup are not known. ${u.why}") }
+
+    // Before anybody looks at the state of the container
+    let late_note = ""
+    let target = id_of(sock_path, container_ref)
+    while !target.is_empty() {
+        let (lock, why, note) = hold_container(sock_path, self_cfg.backup_dir, self_cfg.self_container_id, target, container_ref, opts.job_id)
+        turn = lock
+        if !why.is_empty() { return backup_failed(container_ref, eff_scope, [], t_total_0, why) }
+        late_note = note
+        // Meanwhile an update may have put a new container in its place.
+        let now = id_of(sock_path, container_ref)
+        if now == target { break }
+        ddd.restore.end_turn(turn)
+        turn = -1i32
+        target = now
+    }
+    // Without its lock nobody may touch it.
+    let missing = "There is no container named '${container_ref}', or Docker did not answer"
+    if target.is_empty() { return backup_failed(container_ref, eff_scope, [], t_total_0, missing) }
+    let epoch = ddd.posix.now_epoch_secs()
+    let ts_iso = ddd.posix.now_iso_utc()
+    // Waiting for the lock can take hours, and they can have changed since.
+    own = match ddd.state.read_container_settings(self_cfg.backup_dir) { .Ok(v) => v.clone(), .Err(u) => return backup_failed(container_ref, eff_scope, [], t_total_0, "The settings for its backup are not known. ${u.why}") }
     let ext = try {
-        ddd.golden_record.extract_golden_record_with_options(sock_path, container_ref, ts_iso, eff_secrets)?
+        ddd.golden_record.extract_golden_record_with_options(sock_path, target, ts_iso, eff_secrets)?
     } catch {
         _ => {
             return ContainerBackupResult {
                 ok: false,
                 container_name: container_ref.clone(),
                 backup_scope: eff_scope,
-                error: "There is no container named '${container_ref}', or Docker did not answer",
+                error: missing,
                 total_wall_ms: (std.perf.now_ns() - t_total_0) / 1000000u64,
             }
         }
     }
 
-    let own = ddd.state.load_container_settings(self_cfg.backup_dir)
     opts = with_own_settings(asked, own, ext.name, ext.stack_name)
     // The files of a database server only work together, and some of its logs are data.
     let leave_out = ddd.patterns.of_container(opts.leave_out, ext.name)
@@ -1079,6 +1435,7 @@ fn make_backup(
     }
 
     let warnings = Vec.new<str>()
+    if !late_note.is_empty() { warnings.push(late_note) }
     let base = ddd.changes.Base { archive: opts.base.clone(), dir: opts.base_dir.clone(), why: "" }
     if changes && opts.claim_dir.is_empty() {
         base = ddd.changes.find_base(self_cfg.backup_dir, "container", ext.name)
@@ -1108,9 +1465,14 @@ fn make_backup(
     }
 
     let running = ext.state_status == "running"
+    // It crashed and waits for its next start. Nothing can be run in it, but it can write again at any moment.
+    let restarting = ext.state_status == "restarting"
 
     // The user's own command. A container that is not running needs none, and one whose settings alone are saved neither.
     for s in own {
+        if restarting && s.target == "container:${ext.name}" && !(s.pre_exec.is_empty() && s.post_exec.is_empty()) && eff_scope != "config_only" {
+            warnings.push("The commands before and after the backup were not run, because '${ext.name}' keeps restarting")
+        }
         if s.target != "container:${ext.name}" || (s.pre_exec.is_empty() && s.post_exec.is_empty()) || !running || eff_scope == "config_only" { continue }
         let (o, bad) = ddd.hooks.before(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, s, cancel_mark(self_cfg.backup_dir, opts.job_id))
         owed = o
@@ -1124,10 +1486,10 @@ fn make_backup(
     let dump = if eff_scope != "config_only" && opts.include_db_dump && running {
         dump_database_to_file(sock_path, ext.container_id, ext.db, db_dir, cancel_mark(self_cfg.backup_dir, opts.job_id))
     } else {
-        DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+        NO_DUMP.clone()
     }
     // The files of a database change all the time. In a small backup a complete dump stands for them.
-    let dumped: Option<(u64, str)> = if small && dump.whole && ddd.databases.has_dump_tool(ext.db.db_type) { ddd.databases.data_place(ext.db.db_type, ext.env, ext.mounts) } else { .None }
+    let dumped: Option<(u64, str)> = if small && is_enough(dump) && ddd.databases.has_dump_tool(ext.db.db_type) { ddd.databases.data_place(ext.db.db_type, ext.env, ext.mounts) } else { .None }
     if !eff_secrets {
         // Only of a backup that is meant to bring the container back
         let note = if eff_scope == "data_only" { "" } else { missing_note(ext.golden_record_json) }
@@ -1205,7 +1567,7 @@ fn make_backup(
             leave_out: if is_db && db_place is .None { [] } else { leave_out.clone() },
             untouched: match db_place { .Some(p) => ddd.databases.place_from(ext.mounts, p, i), .None => "" },
             dumped: match dumped { .Some(p) => ddd.databases.place_from(ext.mounts, p, i), .None => "" },
-            dumped_keep: if dumped is .Some(_) { ddd.databases.settings_files(ext.db.db_type) } else { [] },
+            dumped_engine: if dumped is .Some(_) { ext.db.db_type.clone() } else { "" },
         })
         expected_roots.push(root)
     }
@@ -1255,19 +1617,24 @@ fn make_backup(
         }
     }
 
-    // How to get a sound copy of the files. A database without a dump is stopped while its files are copied. Redis is
+    // How to get a sound copy of the files. A database is stopped while its files are copied, unless a dump has all of it. Redis is
     // only paused: stopping one that keeps everything in memory would empty it. Everything else keeps running, and only
     // freezes for the moment its SQLite files are copied.
     let is_self = ext.container_id == self_cfg.self_container_id
     let decide = opts.quiesce_mode.is_empty() || opts.quiesce_mode == "auto"
-    let unsafe_db = !ext.db.db_type.is_empty() && ext.db.db_type != "sqlite" && dump.file.is_empty()
-    let quiesce = if eff_scope == "config_only" || !running || !has_data || opts.quiesce_mode == "live" {
+    let unsafe_db = !ext.db.db_type.is_empty() && ext.db.db_type != "sqlite" && !is_enough(dump)
+    let (chosen, chosen_note) = allowed_mode(opts.quiesce_mode, ext.auto_remove, ext.name)
+    let quiesce = if eff_scope == "config_only" || !(running || restarting) || !has_data || opts.quiesce_mode == "live" {
         ""
     } else if is_self {
         if !decide { warnings.push("DDD cannot pause itself; its own files were copied while it ran") }
         ""
+    } else if restarting {
+        // Docker does not pause it in this state, and stopping it interrupts nothing.
+        "stop"
     } else if !decide {
-        opts.quiesce_mode.clone()
+        if !chosen_note.is_empty() { warnings.push(chosen_note.clone()) }
+        chosen.clone()
     } else if !unsafe_db {
         ""
     } else if ext.db.db_type == "redis" || ext.auto_remove {
@@ -1278,14 +1645,18 @@ fn make_backup(
     let db_name = "${ddd.databases.title(ext.db.db_type)} ${ext.db.version}".trim()
     let db_method = ""
     if !ext.db.db_type.is_empty() {
-        db_method = if !dump.file.is_empty() {
+        db_method = if is_enough(dump) {
             if dumped is .Some(_) { "${db_name}: dump" } else { "${db_name}: dump and files" }
         } else if !has_data {
-            "${db_name}: not copied"
+            if dump.file.is_empty() { "${db_name}: not copied" } else { "${db_name}: dump" }
         } else {
-            "${db_name}: files, copied ${if quiesce == "stop" { "while it was stopped" } else if quiesce == "pause" { "while it was paused" } else if !running { "while it was not running" } else { "while it ran" }}"
+            "${db_name}: files, copied ${if quiesce == "stop" { "while it was stopped" } else if quiesce == "pause" { "while it was paused" } else if !running && !restarting { "while it was not running" } else { "while it ran" }}"
         }
-        if unsafe_db && has_data && running && quiesce.is_empty() {
+        if has_data && !dump.file.is_empty() && !is_enough(dump) { db_method = "${db_method}; also a dump of ${if dump.whole { "all databases, not all from the same moment" } else { "one database" }}" }
+        if !dump.file.is_empty() && !dump.one_moment && quiesce.is_empty() {
+            warnings.push("The dump of ${db_name} was read while the server went on, one table or collection after the other, so what is in it may not be from the same moment")
+        }
+        if unsafe_db && has_data && (running || restarting) && quiesce.is_empty() {
             warnings.push("The files of ${db_name} were copied while it ran and may be damaged. Let DDD decide what happens during the backup, or choose Pause or Stop")
         }
     }
@@ -1295,13 +1666,15 @@ fn make_backup(
         let res = try { ddd.docker_api.exec_run_as(sock_path, ext.container_id, ["sh", "-c", script_text(REDIS_SAVE_SCRIPT), "sh", pw].to_vec(), "", 900000i32)?.exit_code } catch { _ => -1i64 }
         if res != 0i64 { warnings.push("Redis could not be asked to save first, so the backup has what it last saved by itself") }
     }
-    let freeze = if !quiesce.is_empty() || !running || !has_data || eff_scope == "config_only" { "" } else if decide && !is_self { "ask" } else { "report" }
+    let freeze = if !quiesce.is_empty() || !(running || restarting) || !has_data || eff_scope == "config_only" { "" } else if decide && !is_self { "ask" } else { "report" }
 
     let seal = ddd.crypt.Keys.seal()
     if seal.header.is_empty() && ddd.crypt.Keys.is_on() {
         let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
         return backup_failed(ext.name, eff_scope, warnings, t_total_0, "The backup could not be encrypted, so none was made: no random numbers are available")
     }
+    // Files that belong together are copied while nothing writes to them. Whoever else controls the container may not know.
+    let held = has_data && eff_scope != "config_only" && (!quiesce.is_empty() || !(running || restarting))
     let end = if seal.header.is_empty() { ".tar.gz" } else { ".tar.gz.age" }
     let ending = if small && opts.claim_dir.is_empty() { "~${ddd.changes.time_in_name(base.archive)}${end}" } else { end.clone() }
     let archive_name = "${ext.name}_${free_second(output_dir, "${ext.name}_", epoch, ending)}${ending}"
@@ -1315,12 +1688,14 @@ fn make_backup(
         backup_timestamp: ts_iso,
         stack_name: ext.stack_name.clone(),
         service_name: if ext.compose_service.is_empty() { ext.name.clone() } else { ext.compose_service.clone() },
-        consistency: if quiesce == "pause" { "paused" } else if quiesce == "stop" || !running { "stopped" } else { "live" },
+        consistency: if quiesce == "pause" { "paused" } else if quiesce == "stop" || !(running || restarting) { "stopped" } else { "live" },
         backup_scope: eff_scope.clone(),
         ddd_version: ddd.version.VERSION.clone(),
         compression_level: opts.compression_level,
         freeze: freeze.clone(),
         freeze_dir: "${staging_dir}/freeze",
+        held: held,
+        dump_in_part: !dump.file.is_empty() && !dump.whole && ext.db.db_type != "sqlite",
         index_path: if whole && !small { "${index_dir}/${ext.name}.idx" } else { "" },
         base_archive: if small { base.archive.clone() } else { "" },
         base_member: if small && !opts.claim_dir.is_empty() { ext.name.clone() } else { "" },
@@ -1334,6 +1709,8 @@ fn make_backup(
     }
 
     if whole && !small { let _ = try { std.sys.Fs.make_dir_all(index_dir)? } catch { std.sys.IoError { .. } => () } }
+    // DDD may have to leave a note before the worker leaves its first.
+    let _ = try { std.sys.Fs.make_dir_all("${staging_dir}/freeze")? } catch { std.sys.IoError { .. } => () }
     let job_path = "${staging_dir}/job.json"
     if !write_file(job_path, std.json.encode(job_spec)) {
         let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
@@ -1369,17 +1746,27 @@ fn make_backup(
     }
 
     if is_cancelled(self_cfg.backup_dir, opts.job_id) { quiesce = "" }
-    let quiet_err = if quiesce.is_empty() { "" } else { quiesce_container(sock_path, self_cfg.backup_dir, ext.container_id, quiesce) }
+    let quiet_err = if quiesce.is_empty() { "" } else { quiesce_container(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, quiesce) }
     if !quiet_err.is_empty() {
         let _ = try { ddd.docker_api.remove_container(sock_path, worker_id)? } catch { _ => () }
         let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
         return backup_failed(ext.name, eff_scope, warnings, t_total_0, "Could not ${quiesce} '${ext.name}' for the backup: ${quiet_err}")
     }
 
+    let still = quiesce == "pause" || ext.state_status == "paused"
+    let before = if held { look_at(sock_path, ext.container_id) } else { Seen { known: false, there: false, running: false, paused: false, started_at: "" } }
+
     let (started, start_err) = if is_cancelled(self_cfg.backup_dir, opts.job_id) { (false, CANCELLED) } else { ddd.docker_api.start_container_checked(sock_path, worker_id) }
     if started && freeze == "ask" {
-        let err = freeze_on_request(sock_path, self_cfg.backup_dir, ext.container_id, worker_id, "${staging_dir}/freeze")
-        if !err.is_empty() { warnings.push("'${ext.name}' could not be resumed after the backup, please start it: ${err}") }
+        let err = freeze_on_request(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, worker_id, "${staging_dir}/freeze")
+        if !err.is_empty() { after_error = also(after_error, not_resumed(ext.name, err)) }
+    }
+    if started && held { hold_until_copied(sock_path, ext.container_id, worker_id, "${staging_dir}/freeze", before, still) }
+
+    // Resume the container as soon as everything of it is copied
+    if !quiesce.is_empty() {
+        let err = release_container(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, quiesce)
+        if !err.is_empty() { after_error = also(after_error, not_resumed(ext.name, err)) }
     }
     let exit_code = if started {
         try { ddd.docker_api.wait_container(sock_path, worker_id)? } catch { _ => -1i64 }
@@ -1387,13 +1774,10 @@ fn make_backup(
         -1i64
     }
 
-    // Resume container immediately after worker finishes
-    if !quiesce.is_empty() {
-        let err = release_container(sock_path, self_cfg.backup_dir, ext.container_id, quiesce)
-        if !err.is_empty() { warnings.push("'${ext.name}' could not be resumed after the backup, please start it: ${err}") }
-    }
     // Everything is copied. The rest, such as reading the archive again, does not concern the container.
-    after_error = ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed)
+    after_error = also(after_error, ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed))
+    ddd.restore.end_turn(turn)
+    turn = -1i32
 
     let (w_out, w_err) = if started {
         try { ddd.docker_api.container_logs(sock_path, worker_id)? } catch { _ => ("", "") }
@@ -1436,13 +1820,18 @@ fn make_backup(
     if wo.left_out > 0u64 && eff_scope == "full" { eff_scope = "custom" }
     // Who chose a backup without a pause knows what that means. Who left it to DDD has to hear that it did not work.
     let in_use = freeze == "ask" && wo.sqlite_files > 0u64 && !wo.sqlite_frozen
-    let complete = dump.error.is_empty() && wo.files_missed == 0u64 && !image.failed && !in_use
+    let complete = dump.error.is_empty() && wo.files_missed == 0u64 && !image.failed && !in_use && wo.held_error.is_empty()
+    if !wo.held_error.is_empty() {
+        // The archive says "live" as well.
+        for how in ["paused", "stopped", "not running"] { db_method = std.text.replace(db_method, "while it was ${how}", "while it ran") }
+        warnings.push("'${ext.name}' was to stand still while its files were copied, but ${wo.held_error}. The files may not fit together. Make sure that nothing else, such as Compose, Watchtower or a script, starts it during a backup, and back it up again")
+    }
     if wo.sqlite_files > 0u64 {
         let what = "${wo.sqlite_files} SQLite database${if wo.sqlite_files == 1u64 { "" } else { "s" }}"
         if wo.sqlite_frozen {
             db_method = "${if db_method.is_empty() { "" } else { "${db_method}; " }}${what}: copied during a pause of ${wo.frozen_ms} ms"
         } else {
-            warnings.push("${what} copied while in use and may be damaged: ${wo.sqlite_names}. ${if freeze == "ask" { "'${ext.name}' could not be paused: ${wo.freeze_error}" } else { "Let DDD decide what happens during the backup, or choose Pause or Stop" }}")
+            warnings.push("${what} copied while in use and may be damaged: ${wo.sqlite_names}. ${if freeze == "ask" { "Pausing '${ext.name}' for them did not work: ${wo.freeze_error}" } else { "Let DDD decide what happens during the backup, or choose Pause or Stop" }}")
         }
     }
     if wo.files_missed > 0u64 { warnings.push("${wo.files_missed} item(s) are missing from this backup or incomplete") }

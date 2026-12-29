@@ -769,6 +769,159 @@ echo never
     dind("rm", "-f", "side-ddd", "drill-of-other", "other-ddd")
 
 
+def chaos_not_a_worker():
+    print("\n== Chaos 2i: A Container That Is Only Called Like a Worker ==", flush=True)
+    lab = ["--label", "com.docker.compose.project=ddd", "--label", "com.docker.compose.service=worker"]
+    dind("run", "-d", "--init", "--name", "ddd-worker-1", *lab, "-v", "/data", "alpine:3.19", "sleep", "infinity")
+    dind("volume", "create", "ddd-worker-dump-mine")
+    dind("run", "-d", "--name", "ddd-worker-rs-left-1", "--label", "ddd.worker=true", "--label", "ddd.owner=gone", "alpine:3.19", "sleep", "infinity")
+    dind("volume", "create", "--label", "ddd.owner=gone", "ddd-worker-dump-left")
+    dind("restart", "-t", "1", "ddd")
+    wait("ddd healthy", lambda: api("GET", "/api/health")[1].get("ok"))
+    names = dind("ps", "--format", "{{.Names}}").split()
+    vols = dind("volume", "ls", "-q").split()
+    check("a start leaves service 'worker' of a project 'ddd' alone, and removes a real worker", "ddd-worker-1" in names and "ddd-worker-rs-left-1" not in names, names)
+    check("the same for volumes", "ddd-worker-dump-mine" in vols and "ddd-worker-dump-left" not in vols, vols)
+    check("DDD shows that container", "ddd-worker-1" in json.dumps(api("GET", "/api/containers")[1]))
+    dind("rm", "-fv", "ddd-worker-1")
+    dind("volume", "rm", "ddd-worker-dump-mine")
+
+
+def chaos_used_since():
+    print("\n== Chaos 2j: Somebody Used the Files After a Restore Was Cut Off ==", flush=True)
+    healthy = lambda: wait("ddd healthy", lambda: api("GET", "/api/health")[1].get("ok"))
+    notes = lambda: on_backups("ls -A /b/.ddd/restoring 2>/dev/null || true").split()
+    said = lambda what: [json.loads(l) for l in read_meta_file("audit.jsonl").splitlines() if what in l and "was cut off when DDD stopped" in l]
+    in_vol = lambda vol, script: dind("run", "--rm", "-v", f"{vol}:/d", "alpine:3.19", "sh", "-c", script)
+    look = lambda vol: in_vol(vol, "cat /d/v; ls -A /d").split()
+    now = int(time.time())
+
+    def leave(num, target, **more):
+        """What a restore leaves that is cut off half way: old files set aside, new ones beside them, and a note."""
+        note = {"target": target, "archive": "x_1.tar.gz", "live": False, "binds": [f"{target}:/dst/vol_0:rw"], "folders": ["/dst/vol_0"], "created": [], "made": now,
+                "tracked": True, "begun": True, "had": ["/dst/vol_0"], **more}
+        return f"/b/.ddd/restoring/{num}.json", json.dumps(note)
+
+    def put(path, text):
+        # In one step, as DDD does: it may read the folder at any moment.
+        dind("run", "--rm", "-i", "-v", "ddd_backups:/b", "alpine:3.19", "sh", "-c", f"mkdir -p /b/.ddd/restoring; cat > /b/.ddd/n && mv /b/.ddd/n {path}", inp=text.encode())
+
+    dind("run", "-d", "--init", "--name", "since-bare", "-v", "since_bare:/d", "alpine:3.19", "sleep", "infinity")
+    dind("exec", "since-bare", "sh", "-c", "echo v1 > /d/v")
+    arc = wait_job(api("POST", "/api/backup/container", {"container": "since-bare", "scope": "full"})[1]["job_id"])["archive_name"]
+    dind("rm", "-f", "since-bare")
+    dind("stop", "-t", "1", "ddd")
+    for vol in ("since_ran", "since_gone", "since_quiet", "since_bare"):
+        in_vol(vol, "mkdir /d/.ddd-previous-7 && echo old > /d/.ddd-previous-7/v && echo half > /d/v")
+    # One is used by a container that is still there, one by a container that is gone, one by nobody. One has no note.
+    dind("run", "--name", "since-app", "-v", "since_ran:/d", "alpine:3.19", "sh", "-c", "echo precious > /d/v")
+    # DDD itself renews its marks for as long as it works. What changes a minute after the last one is not its work.
+    time.sleep(62)
+    in_vol("since_gone", "echo precious > /d/v")
+    in_vol("since_bare", "echo precious > /d/v")
+    mine = in_vol("since_new", "echo precious > /d/v; ls /d")
+    check("there is newer data", mine == "v" and look("since_gone")[0] == "precious")
+    for num, vol, more in ((7, "since_ran", {}), (6, "since_gone", {}), (5, "since_quiet", {}), (4, "since_new", {"folders": [], "had": [], "created": ["since_new"]})):
+        path, text = leave(num, vol, **more)
+        put(path, text)
+        on_backups(f"touch -d @{now} {path}")
+    on_host("sh", "-c", "rm -rf /srv/usb; mkdir -p /srv/usb_dir")
+    path, text = leave(3, "since_usb", binds=["/srv/usb/photos:/dst/vol_0:rw"])
+    put(path, text)
+    path, text = leave(2, "since_mount", binds=["/srv/usb_dir:/dst/vol_0:rw"])
+    put(path, text)
+    dind("start", "ddd")
+    healthy()
+    check("what nobody used is undone", look("since_quiet") == ["old", "v"], look("since_quiet"))
+    check("files stay that a container wrote", look("since_ran") == ["precious", ".ddd-previous-7", "v"] and "since-app" in said("since_ran")[-1]["detail"], (look("since_ran"), said("since_ran")))
+    check("also when that container is gone", look("since_gone") == ["precious", ".ddd-previous-7", "v"] and not said("since_gone")[-1]["ok"], (look("since_gone"), said("since_gone")))
+    check("a new volume that is in use stays", look("since_new") == ["precious", "v"], said("since_new"))
+    check("a folder whose drive is missing is waited for, and Docker makes none", not said("since_usb")[-1]["ok"] and on_host("sh", "-c", "ls -A /srv/usb 2>/dev/null || true") == "", said("since_usb"))
+    check("so is one that is empty although it held files", not said("since_mount")[-1]["ok"] and "empty" in said("since_mount")[-1]["detail"], said("since_mount"))
+    check("only those that wait keep a note", sorted(notes()) == ["2.json", "3.json", "6.json", "7.json"], notes())
+
+    # The next restore of anything else does not touch them either.
+    again = lambda: wait_job(api("POST", "/api/restore/execute", {"archive_filename": arc, "mode": "compose", "replace_volumes": True})[1]["job_id"])
+    done = again()
+    check("a restore does not bring old files back over newer ones, also without a note", done.get("status") == "failed" and ".ddd-previous-" in str(done) and look("since_bare") == ["precious", ".ddd-previous-7", "v"], (done, look("since_bare")))
+    check("and leaves the others as they are", look("since_ran")[0] == "precious" and look("since_gone")[0] == "precious" and len(notes()) == 4, notes())
+    in_vol("since_bare", "rm -r /d/.ddd-previous-7")
+    check("it works once the user has chosen", again().get("status") == "done" and look("since_bare") == ["v1", "v"], look("since_bare"))
+
+    # The user keeps the newer files of one and goes back to the older ones of the other. The drives come back.
+    in_vol("since_ran", "rm -r /d/.ddd-previous-7")
+    in_vol("since_gone", "rm /d/v")
+    on_host("sh", "-c", "mkdir -p /srv/usb/photos/.ddd-previous-7 /srv/usb_dir/.ddd-previous-7; echo old | tee /srv/usb/photos/.ddd-previous-7/v /srv/usb_dir/.ddd-previous-7/v; echo half | tee /srv/usb/photos/v /srv/usb_dir/v")
+    dind("restart", "-t", "1", "ddd")
+    healthy()
+    check("then nothing waits any more", not notes() and look("since_ran") == ["precious", "v"] and look("since_gone") == ["old", "v"], (notes(), look("since_ran"), look("since_gone")))
+    drives = on_host("sh", "-c", "cat /srv/usb/photos/v /srv/usb_dir/v; ls -A /srv/usb/photos /srv/usb_dir | grep -v :").split()
+    check("and the drives are as before", drives == ["old", "old", "v", "v"], drives)
+
+    # A command that is killed while DDD runs is not left for the next start.
+    in_vol("since_quiet", "mkdir /d/.ddd-previous-9 && mv /d/v /d/.ddd-previous-9/v && echo half > /d/v")
+    path, text = leave(8, "since_quiet", made=int(time.time()))
+    put(path, text)
+    try:
+        wait("the running DDD to undo it", lambda: not notes(), 30)
+    except Exception:
+        pass
+    check("a running DDD undoes a restore that was cut off, without a restart", not notes() and look("since_quiet") == ["old", "v"], (notes(), look("since_quiet")))
+    dind("rm", "since-app")
+    on_host("rm", "-rf", "/srv/usb", "/srv/usb_dir")
+
+
+def chaos_answer_lost():
+    print("\n== Chaos 2k: Docker's Answer Gets Lost ==", flush=True)
+    dind("run", "-d", "--init", "--name", "lost-app", "-v", "lost_vol:/d", "alpine:3.19", "sleep", "infinity")
+    dind("exec", "lost-app", "sh", "-c", "echo v1 > /d/v")
+    arc = wait_job(api("POST", "/api/backup/container", {"container": "lost-app", "scope": "full"})[1]["job_id"])["archive_name"]
+    dind("rm", "-f", "lost-app")
+    load_image("python:3-alpine")
+    # Stands between DDD and Docker. The first restore worker starts, and then its start or its end is not answered as it should be.
+    proxy = r"""
+import os, re, socket, sys, threading, time
+path, real, how = "/p/docker.sock", "/var/run/docker.sock", sys.argv[1]
+if os.path.exists(path): os.unlink(path)
+s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(64)
+left = [3 if how == "wait" else 1]
+def pump(a, b):
+    try:
+        while (d := a.recv(65536)): b.sendall(d)
+    except OSError: pass
+    try: b.shutdown(socket.SHUT_WR)
+    except OSError: pass
+def serve(c):
+    head = c.recv(65536); line = head.split(b"\r\n", 1)[0]
+    d = socket.socket(socket.AF_UNIX); d.connect(real); d.sendall(head)
+    if left[0] and (b"/" + how.encode() + b" ") in line:
+        i = re.search(rb"/containers/([0-9a-f]+)/", line).group(1)
+        q = socket.socket(socket.AF_UNIX); q.connect(real); q.sendall(b"GET /containers/" + i + b"/json HTTP/1.0\r\n\r\n")
+        text = b""
+        while (more := q.recv(65536)): text += more
+        if b"/ddd-worker-rs-" in text:
+            # The worker is at work after its start, and done when its end is known.
+            left[0] -= 1; got = d.recv(65536)
+            while how == "wait" and b"StatusCode" not in got: got += d.recv(65536)
+            time.sleep(1)
+            if how == "start": c.sendall(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n")
+            print("dropped", flush=True); c.close(); return
+    threading.Thread(target=pump, args=(c, d), daemon=True).start(); pump(d, c); c.close(); d.close()
+while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+"""
+    for how, status, want in (("wait", "done", ["v1", "v"]), ("start", "failed", ["v2", "v"])):
+        dind("run", "--rm", "-v", "lost_vol:/d", "alpine:3.19", "sh", "-c", "echo v2 > /d/v")
+        dind("rm", "-f", "proxy", check=False)
+        dind("run", "-d", "--name", "proxy", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "lost_sock:/p", "python:3-alpine", "python", "-c", proxy, how)
+        wait("the proxy", lambda: dind("run", "--rm", "-v", "lost_sock:/p", "alpine:3.19", "ls", "/p") == "docker.sock")
+        out = dind("run", "--rm", "-v", "lost_sock:/var/run", "-v", "ddd_backups:/backups", IMAGE, "restore", arc, "--mode", "compose", check=False)
+        lost = dind("logs", "proxy").count("dropped")
+        files = dind("run", "--rm", "-v", "lost_vol:/d", "alpine:3.19", "sh", "-c", "cat /d/v; ls -A /d").split()
+        left = on_backups("ls -A /b/.ddd/restoring")
+        check(f"when the answer to '{how}' is lost, the restore is {status} and nothing is left half done", lost and out.startswith("Restored") == (status == "done") and files == want and not left, (lost, out, files, left))
+    dind("rm", "-f", "proxy")
+
+
 def chaos_port_in_use():
     print("\n== Chaos 2c: Somebody Has the Port ==", flush=True)
     dind("run", "-d", "--name", "port-app", "-p", "9000:80", "-v", "port_vol:/data", "alpine:3.19", "sh", "-c", "echo v1 > /data/ver.txt; sleep infinity")
@@ -789,7 +942,7 @@ def chaos_port_in_use():
 
 
 def chaos_guarded_restores():
-    print("\n== Chaos 2i: Restores That Would Cost Something Ask First ==", flush=True)
+    print("\n== Chaos 2l: Restores That Would Cost Something Ask First ==", flush=True)
     sh_in = lambda vol, script: dind("run", "--rm", "-v", f"{vol}:/data", "alpine:3.19", "sh", "-c", script)
 
     def back_up(name, **more):
@@ -1019,6 +1172,100 @@ def chaos_drive_goes_away():
     check("what was cut off is cleaned up with the drive", not left, left)
 
 
+def when_stopped(name, then):
+    """Run a script inside the host as soon as a backup has stopped a container. Its worker holds still meanwhile."""
+    return on_host("sh", "-c", f"""
+n=0
+while [ $n -lt 1500 ]; do
+  if [ "$(docker inspect -f '{{{{.State.Status}}}}' {name})" = exited ]; then
+    pkill -STOP -f '[d]dd worker backup'
+    {then}
+    pkill -CONT -f '[d]dd worker backup'
+    echo hit; exit 0
+  fi
+  n=$((n+1)); sleep 0.02
+done
+echo never
+""", check=False)
+
+
+def chaos_container_lifecycle():
+    print("\n== Chaos 7: Containers That Do Not Come Back, Overlapping Backups and Secrets in Logs ==", flush=True)
+    start_ddd()
+    status = lambda name: dind("inspect", "-f", "{{.State.Status}}", name, check=False)
+    inside = lambda name, text: dind("exec", name, "sh", "-c", text, check=False)
+    fill = "dd if=/dev/urandom of=/data/big bs=1M count=500 2>/dev/null"
+    markers = lambda: on_backups("ls -A /b/.ddd/resume /b/.ddd/hooks 2>/dev/null | grep -v : | grep . || true")
+
+    # The port of a stopped container is taken before the backup can start it again.
+    dind("run", "-d", "--init", "--name", "life-app", "-p", "8099:80", "-v", "life_vol:/data", "alpine:3.19", "sh", "-c", "echo up >> /data/starts; sleep infinity")
+    inside("life-app", fill)
+    api("POST", "/api/container-settings", {"target": "container:life-app", "post_exec": "echo after >> /data/hook"})
+    _, sch = api("POST", "/api/schedules", {"id": "", "name": "Life", "target_kind": "container", "target_name": "life-app", "schedule": "24h", "quiesce_mode": "stop", "retries": 0})
+    sid = sch["schedule"]["id"]
+    _, run = api("POST", f"/api/schedules/{sid}/run")
+    hit = when_stopped("life-app", "docker run -d --name life-thief -p 8099:80 alpine:3.19 sleep infinity >/dev/null")
+    job = wait_job(run["job_id"], 120)
+    item = [s for s in api("GET", "/api/schedules")[1]["schedules"] if s["id"] == sid][0]
+    check("a container that cannot be resumed makes the job incomplete", hit == "hit" and item["last_status"] == "partial" and "could not be resumed" in item["last_error"], (hit, item, job))
+    check("health tells of it", not api("GET", "/api/health")[1].get("backups_ok", True) or api("GET", "/api/health")[1].get("problems"), api("GET", "/api/health")[1])
+    check("DDD remembers the container and its command", status("life-app") == "exited" and len(markers().split()) == 2, (status("life-app"), markers()))
+    dind("rm", "-f", "life-thief")
+    wait("DDD resumes life-app by itself", lambda: status("life-app") == "running", 90)
+    wait("the command it still owed", lambda: inside("life-app", "cat /data/hook") == "after", 90)
+    wait("nothing is owed any more", lambda: not markers(), 30)
+    check("a container comes back as soon as Docker can start it, and its command runs once", True)
+    api("DELETE", f"/api/schedules/{sid}")
+    api("POST", "/api/container-settings", {"target": "container:life-app", "post_exec": ""})
+
+    # Two backups of one container at once: each of them stops it, and none sees the work of the other.
+    before = len(inside("life-app", "cat /data/starts").split())
+    ids = [api("POST", "/api/backup/container", {"container": "life-app", "quiesce": "stop"})[1]["job_id"] for _ in range(2)]
+    done = [wait_job(i, 180) for i in ids]
+    after = len(inside("life-app", "cat /data/starts").split())
+    check("overlapping backups take turns", [d.get("status") for d in done] == ["done", "done"] and after == before + 2 and status("life-app") == "running", (done, before, after))
+
+    # Who waits for the answer has a job as well, so `docker stop` lets go of the container.
+    asker = threading.Thread(target=lambda: _quietly(lambda: api("POST", "/api/backup/container?sync=1", {"container": "life-app", "quiesce": "stop"})))
+    asker.start()
+    wait("the backup to stop life-app", lambda: status("life-app") == "exited", 30)
+    listed = [j["status"] for j in api("GET", "/api/jobs")[1]["jobs"] if j["target"] == "life-app"]
+    dind("stop", "ddd")
+    asker.join(30)
+    check("a backup somebody waits for is a job", "running" in listed, listed)
+    check("docker stop during such a backup lets the container run again", status("life-app") == "running", status("life-app"))
+
+    # A marker that was cut off while it was written says nothing about a container that somebody has stopped.
+    dind("stop", "-t", "1", "life-app")
+    cid = dind("inspect", "-f", "{{.Id}}", "life-app")
+    on_backups(f"mkdir -p /b/.ddd/resume; : > /b/.ddd/resume/{cid}")
+    start_ddd()
+    wait("the unfinished marker is gone", lambda: not markers(), 30)
+    check("an unfinished marker starts nothing", status("life-app") == "exited", status("life-app"))
+
+    # Docker deletes a container with --rm as soon as it stops.
+    dind("run", "-d", "--rm", "--init", "--name", "life-rm", "-v", "life_rm:/data", "alpine:3.19", "sleep", "infinity")
+    code, r = api("POST", "/api/backup/container?sync=1", {"container": "life-rm", "quiesce": "stop"})
+    check("a container with --rm survives a backup that was to stop it", code == 200 and status("life-rm") == "running" and "--rm" in " ".join(r.get("warnings", [])), (code, r))
+
+    # What a program prints when it fails
+    dind("run", "-d", "--name", "life-secret", "-e", "DB_PASSWORD=hunter22xyz", "-v", "life_s:/data", "alpine:3.19", "sh", "-c", "echo refused $DB_PASSWORD at postgres://app:other77pw@db/x; exit 3")
+    wait("life-secret to end", lambda: status("life-secret") == "exited", 30)
+    code, r = api("POST", "/api/backup/container?sync=1", {"container": "life-secret"})
+    _, j = api("POST", "/api/restore/execute", {"archive_filename": r.get("archive_name"), "mode": "sandbox", "target_name": "life-secret-copy"})
+    failed = wait_job(j["job_id"], 120)
+    told = json.dumps([failed, api("GET", "/api/history")[1], api("GET", "/api/jobs")[1]])
+    check("why a restored container failed is told without its secrets", "refused ***REDACTED***" in told and "hunter22xyz" not in told and "other77pw" not in told, failed)
+    dind("rm", "-f", "life-app", "life-rm", "life-secret", "life-secret-copy", check=False)
+
+
+def _quietly(fn):
+    try:
+        fn()
+    except Exception:
+        pass
+
+
 def main():
     try:
         sh("docker", "rm", "-fv", HOST, check=False)
@@ -1043,9 +1290,13 @@ def main():
         chaos_nested_undone()
         chaos_command_beside()
         chaos_guarded_restores()
+        chaos_not_a_worker()
+        chaos_used_since()
+        chaos_answer_lost()
         archives = chaos_hostile_filesystem(secret_key)
         chaos_bitflip_fuzz(archives, secret_key)
         chaos_drive_goes_away()
+        chaos_container_lifecycle()
     finally:
         sh("docker", "rm", "-fv", HOST, check=False)
 

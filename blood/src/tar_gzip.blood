@@ -603,6 +603,7 @@ pub struct ExtractTarget {
     untouched: str = "",       // as in `MountSpec`
     stays: Vec<str> = [],      // paths below `dest_dir` that the restore uses as they are, whatever the backup has
     inside: Vec<Inside> = [],  // folders below `dest_dir` that are mounts too, and what was left out of these
+    settings_of: str = "",     // take only what a dump of this database server does not have
     make: str = "",            // a folder below `dest_dir` that has to be there, also when the backup does not have it
     vacant: bool = false,      // nothing was there when the restore was planned, and nobody agreed to replace anything
 }
@@ -802,12 +803,15 @@ fn match_extract_target(arc_path: str, targets: Vec<ExtractTarget>, is_dir: bool
                 return .Some((t.dest_dir.clone(), arc_path.clone()))
             }
         } else if arc_path == pfx {
+            // This one is about what is in the folder.
+            if !t.settings_of.is_empty() { i = i + 1u64; continue }
             return .Some((t.dest_dir.clone(), ""))
         } else {
             let pfx_slash = "${pfx}/"
             if arc_path.starts_with(pfx_slash) {
                 let rel_v: view str = arc_path[pfx_slash.len()..arc_path.len()]
                 let rel = rel_v.to_owned()
+                if !t.settings_of.is_empty() && ddd.databases.is_server_path(t.settings_of, rel) { i = i + 1u64; continue }
                 // A folder that is made anyway gets the owner and the mode it had, or its user could not write there.
                 if is_dir && !t.make.is_empty() && rel == t.make && ddd.posix.is_safe_tar_entry_path(rel) { return .Some((t.dest_dir.clone(), rel)) }
                 if t.skip == "." || (!t.skip.is_empty() && (rel == t.skip || rel.starts_with("${t.skip}/"))) { return .None }
@@ -949,6 +953,8 @@ struct TarStreamMachine {
     stopped: bool,
     safe_dir: str, // last directory reached without a link on its way down from the target
     safe_fd: i32,  // the same, open: files are created through it, so it cannot be swapped for a link meanwhile
+    pulse: Vec<str>,  // as in `ReadHow`
+    pulsed: u64,
     error: str,
 }
 
@@ -1025,6 +1031,8 @@ fn TarStreamMachine.new(move targets: Vec<ExtractTarget>, collect_entries: bool,
         stopped: false,
         safe_dir: "",
         safe_fd: -1i32,
+        pulse: [],
+        pulsed: 0u64,
         error: "",
     }
 }
@@ -1546,7 +1554,17 @@ fn process_header(mut m: TarStreamMachine) needs { std.sys.Fs, ddd.posix.PosixPe
     }
 }
 
+/// Show that the work goes on, but not more often than needed.
+fn beat(mut m: TarStreamMachine) needs { ddd.posix.PosixPerm } {
+    if m.pulse.is_empty() { return }
+    let now = std.perf.now_ns()
+    if now < m.pulsed + PULSE_NS { return }
+    m.pulsed = now
+    for p in m.pulse { ddd.posix.touch(p) }
+}
+
 fn feed_tar_bytes(mut m: TarStreamMachine, data: [u8]) needs { std.sys.Fs, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    beat(mut m)
     let off: u64 = 0u64
     let n = data.len()
     while off < n && m.state != 3u8 && !m.stopped && m.error.is_empty() {
@@ -1629,6 +1647,7 @@ fn create_links(mut m: TarStreamMachine) needs { std.sys.Fs, ddd.posix.PosixPerm
     let links = std.mem.take(mut m.links)
     m.safe_dir = ""
     for l in links {
+        beat(mut m)
         let (dir, name) = split_rel(l.rel)
         // A folder of the same name stays: its owner and mode are set later, and that must not reach through a link.
         let ready = !l.rel.is_empty() && ensure_real_dir(mut m, l.root, dir, false)
@@ -1809,8 +1828,9 @@ pub fn scan_or_extract_archive(
     move targets: Vec<ExtractTarget>,
     collect_entries: bool,
     apply_perms: bool,
+    pulse: Vec<str> = [],
 ) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    read_archive(whole(archive_path), move targets, [], ReadHow { collect_entries: collect_entries, apply_perms: apply_perms }).0
+    read_archive(whole(archive_path), move targets, [], ReadHow { collect_entries: collect_entries, apply_perms: apply_perms, pulse: pulse.clone() }).0
 }
 
 /// The same without unpacking anything, plus the files the archive takes from the full backup it builds on.
@@ -1842,8 +1862,8 @@ pub fn read_stack_manifest(archive_path: str) -> str needs { std.sys.Fs, std.sys
 
 /// Read the full backup that a later one builds on: it has to be exactly that file, and hold every wanted file. Only
 /// those are unpacked.
-pub fn read_base(at: Place, sha256: str, wanted: Vec<ListedFile>, move targets: Vec<ExtractTarget>, apply_perms: bool) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let (r, _) = read_archive(at, move targets, wanted, ReadHow { apply_perms: apply_perms, only_wanted: true })
+pub fn read_base(at: Place, sha256: str, wanted: Vec<ListedFile>, move targets: Vec<ExtractTarget>, apply_perms: bool, pulse: Vec<str> = []) -> TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let (r, _) = read_archive(at, move targets, wanted, ReadHow { apply_perms: apply_perms, only_wanted: true, pulse: pulse.clone() })
     if r.ok && r.archive_sha256 != sha256 {
         r.ok = false
         r.error = "it is not the file this backup was built on"
@@ -1987,7 +2007,10 @@ struct ReadHow {
     stop_early: bool = false,
     stop_at: str = "",
     list_fd: i32 = -1i32,
+    pulse: Vec<str> = [], // these get a new time again and again while files are unpacked, see `HalfDone`
 }
+
+const PULSE_NS: u64 = 2000000000u64
 
 fn read_archive(at: Place, move targets: Vec<ExtractTarget>, wanted: Vec<ListedFile>, how: ReadHow) -> (TarScanResult, Vec<ListedFile>) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let side = Side.new()
@@ -2058,6 +2081,7 @@ fn read_archive_with(
     machine.list_fd = how.list_fd
     machine.list_soft = how.list_soft
     machine.find_members = how.find_members
+    machine.pulse = how.pulse.clone()
     for w in wanted { machine.wanted.insert(w.path.clone(), w.sha256.clone()) }
     let io_buf = std.bytes.Bytes.with_capacity(65536u64)
 
