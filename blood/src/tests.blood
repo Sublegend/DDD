@@ -6311,3 +6311,14 @@ test "logs_are_told_without_secrets" {
 fn left_workers(owner: str, state: str) -> str {
     "[{\"Id\":\"old1\",\"Names\":[\"/ddd-worker-bk-web-1\"],\"State\":\"running\",\"Labels\":{\"ddd.target\":\"web\",\"ddd.owner\":\"${owner}\"}},{\"Id\":\"old2\",\"Names\":[\"/ddd-worker-bk-db-1\"],\"State\":\"running\",\"Labels\":{\"ddd.target\":\"db\",\"ddd.owner\":\"${owner}\"}},{\"Id\":\"cli\",\"Names\":[\"/cli\"],\"State\":\"${state}\"}]"
 }
+
+test "a_job_of_many_tells_what_happened_after_a_backup" {
+    let good = ddd.server.container_item("a", ddd.orchestrator.ContainerBackupResult { ok: true, container_name: "a", status: "complete", archive_name: "a_1.tar.gz" })
+    let stack = ddd.orchestrator.StackBackupResult { ok: true, stack_name: "blog", containers: [], status: "partial", archive_name: "stack_blog_1.tar", after_error: "'web' could not be resumed", warnings: ["web: 'web' could not be resumed", "db: 1 item(s) are missing"].to_vec() }
+    let (status, error) = ddd.server.job_outcome([good, ddd.server.stack_item("blog", stack)].to_vec())
+    assert status == "partial" && error.contains("missing") && error.contains("could not be resumed")
+    assert ddd.server.worth_retrying([ddd.server.stack_item("blog", stack)].to_vec(), []).1.contains("could not be resumed")
+    // Said once is enough.
+    stack.warnings = ["web: 'web' could not be resumed"].to_vec()
+    assert ddd.server.job_outcome([ddd.server.stack_item("blog", stack)].to_vec()).1.split("could not").len() == 2u64
+}

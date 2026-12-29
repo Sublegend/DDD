@@ -3195,10 +3195,17 @@ pub fn items_of(sch: ddd.state.ScheduleItem, snap: ddd.orchestrator.DiscoverySna
     out
 }
 
+/// What is wrong with a backup that was made all the same. The warnings of a stack do not end with what happened after it.
+fn what_lacks(r: ItemResult) -> str {
+    let last = if r.warnings.is_empty() { "" } else { r.warnings[r.warnings.len() - 1u64].clone() }
+    if last.is_empty() { return if r.after_error.is_empty() { "incomplete" } else { r.after_error.clone() } }
+    if r.after_error.is_empty() || last.contains(r.after_error) { last } else { "${last}. ${r.after_error}" }
+}
+
 /// One word and one sentence for a job, from how its parts ended.
 pub fn job_outcome(results: Vec<ItemResult>) -> (str, str) {
     if results.is_empty() { return ("failed", "There was nothing to back up") }
-    if results.len() == 1u64 { return if results[0u64].status == "complete" && !results[0u64].after_error.is_empty() { ("partial", "The backup itself is fine. ${results[0u64].after_error}") } else { (results[0u64].status.clone(), if results[0u64].status == "partial" && results[0u64].error.is_empty() { results[0u64].after_error.clone() } else { results[0u64].error.clone() }) } }
+    if results.len() == 1u64 { return if results[0u64].status == "complete" && !results[0u64].after_error.is_empty() { ("partial", "The backup itself is fine. ${results[0u64].after_error}") } else { (results[0u64].status.clone(), if results[0u64].status == "partial" && results[0u64].error.is_empty() { what_lacks(results[0u64]) } else { results[0u64].error.clone() }) } }
     let good: u64 = 0u64
     let any = false
     let why = Vec.new<str>()
@@ -3207,8 +3214,7 @@ pub fn job_outcome(results: Vec<ItemResult>) -> (str, str) {
         if !r.archive.is_empty() { any = true }
         if r.status == "complete" && !r.after_error.is_empty() { why.push(r.after_error.clone()); good = good + 1u64; continue }
         if r.status == "complete" { good = good + 1u64; continue }
-        let what = if !r.error.is_empty() { r.error.clone() } else if !r.warnings.is_empty() { r.warnings[r.warnings.len() - 1u64].clone() } else { "incomplete" }
-        why.push("${r.name}: ${what}")
+        why.push("${r.name}: ${if r.error.is_empty() { what_lacks(r) } else { r.error.clone() }}")
     }
     if why.is_empty() { return ("complete", "") }
     let n = why.len()
@@ -3236,7 +3242,7 @@ pub fn worth_retrying(results: Vec<ItemResult>, asked: Vec<str>) -> (Option<Vec<
             continue
         }
         if !r.ok { failed.push("${if r.kind == "stack_backup" { "stack" } else { "container" }}:${r.name}") }
-        else { lacking.push("${r.name}: ${if r.warnings.is_empty() { "incomplete" } else { r.warnings[r.warnings.len() - 1u64].clone() }}") }
+        else { lacking.push("${r.name}: ${what_lacks(r)}") }
     }
     (if failed.is_empty() { .None } else { .Some(move failed) }, std.text.join(lacking, "; "))
 }
