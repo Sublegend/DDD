@@ -491,7 +491,7 @@ fn set_out(archive_path: str, req: RestoreRequest, part: StackPart, stage: str) 
         archive_path: archive_path.clone(),
         stage: stage.clone(),
         gr: std.json.Value.Null,
-        db: DbPlan { use_dump: false, engine: "", mount: 0u64, skip: "", conf: [], message: "", error: "" },
+        db: DbPlan { use_dump: false, engine: "", mount: 0u64, skip: "", message: "", error: "" },
         safe: [],
         orig_name: "",
         target: "",
@@ -521,7 +521,6 @@ struct DbPlan {
     engine: str,
     mount: u64,      // index of the mount that holds the data folder
     skip: str,       // the data folder below that mount, "." when they are the same
-    conf: Vec<str>,  // files of the data folder that a dump does not contain
     message: str,
     error: str,
 }
@@ -1500,7 +1499,7 @@ fn networks_when_alone(gr: view std.json.Value, req: RestoreRequest, sandbox: bo
 
 /// The data folder of a database server and what to do with it.
 fn plan_database(gr: view std.json.Value, scan: ddd.tar_gzip.TarScanResult, safe: Vec<str>, req: RestoreRequest) -> DbPlan {
-    let none = DbPlan { use_dump: false, engine: "", mount: 0u64, skip: "", conf: [], message: "", error: "" }
+    let none = DbPlan { use_dump: false, engine: "", mount: 0u64, skip: "", message: "", error: "" }
     let engine = match gr.get_view("database") { .Some(dv) => ddd.orchestrator.get_jstr(dv, "type"), .None => "" }
     let dump_file = ddd.databases.dump_file(engine)
     let has_dump = scan.db_dumps.contains("db_dumps/${dump_file}")
@@ -1544,7 +1543,6 @@ fn plan_database(gr: view std.json.Value, scan: ddd.tar_gzip.TarScanResult, safe
         engine: engine.clone(),
         mount: idx,
         skip: below,
-        conf: ddd.databases.settings_files(engine),
         message: "",
         error: "",
     }
@@ -1778,7 +1776,7 @@ fn plan_mounts(
                         if full.starts_with("${t.dest_dir}/") { let rel: view str = full[(t.dest_dir.len() + 1u64)..full.len()]; t.skip_inner.push(rel.to_owned()) }
                     }
                     let from = if archived { "${root}${if db.skip == "." { "" } else { "/${db.skip}" }}" } else { "${f.2}/${data}" }
-                    let with_conf = conf_targets(from, db.conf)
+                    let with_conf = conf_targets(from, db.engine)
                     for t in p.targets { with_conf.push(t.clone()) }
                     p.targets = move with_conf
                     through.skip = db.skip.clone()
@@ -1792,7 +1790,7 @@ fn plan_mounts(
             if covered { p.covered.push(wdst.clone()) }
             // Also into an empty folder: the worker leaves a note in it, and PostgreSQL does not start beside that.
             if is_db && db.skip == "." { p.dump_fills = wdst.clone() }
-            add_target(mut p, if is_file { parent } else { host.clone() }, wdst, if is_file { "${wdst}/${name}" } else { wdst.clone() }, root, replace, if is_db { db.skip.clone() } else { "" }, if is_db { db.conf.clone() } else { [] }, inner)
+            add_target(mut p, if is_file { parent } else { host.clone() }, wdst, if is_file { "${wdst}/${name}" } else { wdst.clone() }, root, replace, if is_db { db.skip.clone() } else { "" }, if is_db { db.engine.clone() } else { "" }, inner)
             continue
         }
 
@@ -1862,7 +1860,7 @@ fn plan_mounts(
                 p.dump_fills = wdst.clone()
                 p.can_wait = subpaths || p.fresh.contains(vol)
             }
-            add_target(mut p, vol.clone(), wdst, if is_file { "${wdst}/${base}" } else { wdst.clone() }, root, true, if is_db { db.skip.clone() } else { "" }, if is_db { db.conf.clone() } else { [] }, [])
+            add_target(mut p, vol.clone(), wdst, if is_file { "${wdst}/${base}" } else { wdst.clone() }, root, true, if is_db { db.skip.clone() } else { "" }, if is_db { db.engine.clone() } else { "" }, [])
             // Docker mounts no part of a volume that is not there.
             if is_db && !m.subpath.is_empty() { for t in mut p.targets { if t.dest_dir == wdst { t.make = ddd.golden_record.strip_leading_slash(ddd.posix.plain_path("/${m.subpath}")) } } }
         }
@@ -1879,18 +1877,17 @@ fn plan_mounts(
     p
 }
 
-/// The settings a dump does not contain, out of the data folder at `from`.
-fn conf_targets(from: str, conf: Vec<str>) -> Vec<ddd.tar_gzip.ExtractTarget> {
-    let out = Vec.new<ddd.tar_gzip.ExtractTarget>()
-    for c in conf { out.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "${from}/${c}", dest_dir: "${DUMP_DIR}/conf/${c}" }) }
-    out
+/// What people put into the data folder at `from`, such as settings and certificates. The dump of `engine` does not have it.
+pub fn conf_targets(from: str, engine: str) -> Vec<ddd.tar_gzip.ExtractTarget> {
+    if engine.is_empty() || engine == "mongodb" { return [] }
+    [ddd.tar_gzip.ExtractTarget { arc_prefix: from.clone(), dest_dir: "${DUMP_DIR}/conf", settings_of: engine.clone() }].to_vec()
 }
 
 /// `replace` applies to the whole worker mount, never to a file's folder on the host.
-fn add_target(mut p: MountPlan, source: str, wdst: str, dest: str, root: str, replace: bool, skip: str, conf: Vec<str>, inner: Vec<str>) {
+fn add_target(mut p: MountPlan, source: str, wdst: str, dest: str, root: str, replace: bool, skip: str, engine: str, inner: Vec<str>) {
     p.worker_binds.push("${source}:${wdst}:rw")
-    // The first match wins, so single files of a skipped folder come before it.
-    for c in conf_targets(if skip == "." { root.clone() } else { "${root}/${skip}" }, conf) { p.targets.push(c.clone()) }
+    // The first match wins, so what is wanted of a skipped folder comes before it.
+    for c in conf_targets(if skip == "." { root.clone() } else { "${root}/${skip}" }, engine) { p.targets.push(c.clone()) }
     if replace && dest != wdst {
         // A single file in a volume of its own. Nothing in the archive matches this; it only clears the volume.
         p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "the volume for ${root}", dest_dir: wdst.clone(), replace_existing: true, mark_empty: !p.fresh.contains(source) })
@@ -2130,14 +2127,27 @@ admin=mysqladmin; command -v mariadb-admin >/dev/null 2>&1 && admin=mariadb-admi
 exec "$admin" ping -h 127.0.0.1 --silent
 "#
 
-// Settings that live in the data folder and that no dump contains. Prints "changed" when the server must restart.
-const DB_CONF_SCRIPT: str = r#"
+// What people put into the data folder, such as settings and certificates, and what no dump contains. Prints "changed" when
+// the server must restart. A file that the new server has as well keeps its owner and mode. All others keep the mode they
+// had, because no server takes a key that everybody can read, and belong to the server or, if they did before, to root.
+pub const DB_CONF_SCRIPT: str = r#"
 dir="$3"
 [ "$1" = mongodb ] && exit 0
+own=$(stat -c %u:%g "$dir") || exit 1
 for f in "$2"/* "$2"/.[!.]*; do
-  [ -f "$f" ] || continue
-  [ -e "$dir/${f##*/}" ] || { : > "$dir/${f##*/}" && chown "$(stat -c %u:%g "$dir")" "$dir/${f##*/}"; } || exit 1
-  cat "$f" > "$dir/${f##*/}" || exit 1
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  to="$dir/${f##*/}"
+  if [ -d "$f" ] && [ ! -L "$f" ] && [ "$1" != postgres ]; then
+    # MySQL takes every folder for a database. The dump made those; only what is in none of them is missing.
+    [ -e "$to" ] && continue
+    [ -n "$(ls -A "$f")" ] || continue
+  fi
+  if [ -f "$f" ] && [ ! -L "$f" ] && [ -f "$to" ]; then
+    cat "$f" > "$to" || exit 1
+  else
+    cp -a "$f" "$dir/" || exit 1
+    [ "$(stat -c %u "$f")" = 0 ] || chown -hR "$own" "$to" || exit 1
+  fi
   echo changed
 done
 "#
@@ -2272,7 +2282,8 @@ fn load_dump_into(sock_path: str, gr: view std.json.Value, cid: str, db: DbPlan)
     let part = ddd.golden_record.strip_leading_slash(ddd.posix.plain_path("/${m.subpath}"))
     let inside = if part.is_empty() { db.skip.clone() } else if db.skip == part { "." } else { let below: view str = db.skip[(part.len() + 1u64)..db.skip.len()]; below.to_owned() }
     if inside != "." { data = "${data}/${inside}" }
-    let (conf_code, conf_out) = run_in(sock_path, cid, ["sh", "-c", ddd.orchestrator.script_text(DB_CONF_SCRIPT), "sh", db.engine.clone(), "${DUMP_DIR}/conf", data.clone()].to_vec())
+    let conf_cmd = ["sh", "-c", ddd.orchestrator.script_text(DB_CONF_SCRIPT), "sh", db.engine.clone(), "${DUMP_DIR}/conf", data.clone()].to_vec()
+    let (conf_code, conf_out) = if db.engine == "postgres" { run_in(sock_path, cid, conf_cmd) } else { (0i64, "") }
     if conf_code != 0i64 { return "its settings could not be put back: ${conf_out}" }
     if db.engine == "postgres" && conf_out.contains("changed") {
         let stop_err = ddd.docker_api.stop_container(sock_path, cid, 300u64)
@@ -2283,7 +2294,10 @@ fn load_dump_into(sock_path: str, gr: view std.json.Value, cid: str, db: DbPlan)
     let user = match gr.get_view("database") { .Some(dv) => ddd.orchestrator.get_jstr(dv, "username"), .None => "" }
     let script = if db.engine == "postgres" { PG_LOAD_SCRIPT } else if db.engine == "mongodb" { MONGO_LOAD_SCRIPT } else { MYSQL_LOAD_SCRIPT }
     let (code, out) = run_in(sock_path, cid, ["sh", "-c", ddd.orchestrator.script_text(script), "sh", user, "${DUMP_DIR}/db_dumps/${ddd.databases.dump_file(db.engine)}", data].to_vec())
-    if code == 0i64 { "" } else if out.is_empty() { "exit ${code}" } else { out }
+    if code != 0i64 { return if out.is_empty() { "exit ${code}" } else { out } }
+    // MySQL takes a folder in there for a database, so these wait until the dump has made its own.
+    let (late_code, late_out) = if db.engine == "postgres" { (0i64, "") } else { run_in(sock_path, cid, conf_cmd) }
+    if late_code == 0i64 { "" } else { "its settings could not be put back: ${late_out}" }
 }
 
 // A dump that waits for ever would block every other restore. Loading prints nothing, so this is for all of it.

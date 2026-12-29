@@ -2917,7 +2917,7 @@ test "recent_files_and_unknown_files_are_copied_again" {
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
         std.sys.Fs.make_dir_all("${root}/src/pg/base")?
-        for f in ["a", "b", "pg/base/table", "pg/my.conf"] { std.sys.write_text("${root}/src/${f}", f)? }
+        for f in ["a", "b", "pg/base/table", "pg/server.crt"] { std.sys.write_text("${root}/src/${f}", f)? }
         std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"app\"}}")?
         let mount = ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }
         let full_job = test_job(root, "full", [mount.clone()])
@@ -2937,10 +2937,10 @@ test "recent_files_and_unknown_files_are_copied_again" {
         job.base_index = "${root}/none"
         assert run_test_backup(root, job).base_files == 0u64
 
-        // The files of a dumped database stay out, except its settings.
+        // The files of a dumped database stay out, except what people put there.
         job.base_index = "${root}/idx"
         job.mounts[0u64].dumped = "pg"
-        job.mounts[0u64].dumped_keep = ["my.conf"]
+        job.mounts[0u64].dumped_engine = "postgres"
         let r = run_test_backup(root, job)
         assert r.ok && r.base_files == 2u64
         let (scan, wanted) = ddd.tar_gzip.scan_with_base_files(r.archive_path, false)
@@ -5180,6 +5180,63 @@ test "failed_logins_do_not_fill_the_memory" {
     for i in 0u64..3000u64 { let _ = one.record_failure("ip${i}", 1000u64) }
     assert one.entries.len() <= 1024u64
 }
+
+test "a_dumped_data_folder_keeps_what_people_put_there" {
+    for n in ["base", "global", "pg_wal", "pg_xact", "PG_VERSION", "postmaster.pid", "backup_label.old", "standby.signal", "recovery.signal"] { assert ddd.databases.is_server_file("postgres", n) }
+    for n in ["server.crt", "server.key", "root.crt", "conf.d", "postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf"] { assert !ddd.databases.is_server_file("postgres", n) }
+    for n in ["ibdata1", "ib_logfile0", "undo_001", "undo001", "#innodb_redo", "mysql.ibd", "binlog.000001", "mysql-bin.index", "auto.cnf", "aria_log_control", "mysql", "sys", "tc.log", "t.MYD"] { assert ddd.databases.is_server_file("mysql", n) && ddd.databases.is_server_file("mariadb", n) }
+    for n in [".my-healthcheck.cnf", "ca.pem", "server-key.pem", "certs", "mysqld-auto.cnf"] { assert !ddd.databases.is_server_file("mysql", n) }
+    assert ddd.databases.is_server_folder("mysql", []) && ddd.databases.is_server_folder("mariadb", ["db.opt"].to_vec()) && ddd.databases.is_server_folder("mysql", ["note", "t#p#p0.ibd"].to_vec())
+    assert !ddd.databases.is_server_folder("mysql", ["ca.pem"].to_vec()) && !ddd.databases.is_server_folder("postgres", [])
+    assert ddd.databases.is_server_path("postgres", "base/1/2") && !ddd.databases.is_server_path("postgres", "conf.d/tls.conf") && ddd.databases.is_server_path("mysql", "shop/people.ibd") && !ddd.databases.is_server_path("mysql", "certs/ca.pem")
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_kept")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let me = ddd.posix.stat_meta_ids(root)
+        for d in ["pg/base/1", "pg/pg_wal", "pg/conf.d", "my/shop", "my/empty", "my/certs"] { std.sys.Fs.make_dir_all("${root}/src/${d}")? }
+        for f in ["pg/base/1/2", "pg/PG_VERSION", "pg/standby.signal", "pg/server.crt", "pg/server.key", "pg/postgresql.conf", "pg/conf.d/tls.conf", "my/ibdata1", "my/shop/t.ibd", "my/ca.pem", "my/certs/x.pem"] { std.sys.write_text("${root}/src/${f}", "saved ${f}")? }
+        assert ddd.posix.apply_metadata("${root}/src/pg/server.key", me.uid, me.gid, 0o600u32, 1000000u64, false)
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"db\"}}")?
+        for (folder, engine, kept, gone) in [
+            ("pg", "postgres", ["server.crt", "server.key", "postgresql.conf", "conf.d/tls.conf"].to_vec(), ["base", "pg_wal", "PG_VERSION", "standby.signal"].to_vec()),
+            ("my", "mysql", ["ca.pem", "certs/x.pem"].to_vec(), ["ibdata1", "shop/t.ibd"].to_vec()),
+        ] {
+            // From a backup with a dump only, and from one with all files
+            for whole in [false, true] {
+                let m = ddd.worker.MountSpec { source_dir: "${root}/src/${folder}", arc_prefix: "data/volumes/d", kind: "volume" }
+                if !whole { m.dumped = "."; m.dumped_engine = engine.clone() }
+                let r = run_test_backup(root, test_job(root, "${folder}-${whole}", [m]))
+                assert r.ok && r.files_missed == 0u64
+                let targets = ddd.restore.conf_targets("data/volumes/d", engine)
+                let out = "${root}/out-${folder}-${whole}"
+                targets[0u64].dest_dir = out.clone()
+                targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/d", dest_dir: "${out}-data", skip: "." })
+                assert ddd.tar_gzip.scan_or_extract_archive(r.archive_path, targets, false, true).ok
+                for k in kept { assert std.sys.Fs.read_text("${out}/${k}")? == "saved ${folder}/${k}" }
+                for g in gone { assert !ddd.worker.is_present("${out}/${g}") }
+                if !whole { assert !ddd.worker.is_present("${out}/shop") && !ddd.worker.is_present("${out}/empty") }
+                assert std.sys.Fs.list("${out}-data")?.is_empty()
+            }
+        }
+        // Into the new server's data folder: its own file stays its own, and a key stays as closed as it was.
+        for d in ["new-pg", "new-my/shop"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        std.sys.write_text("${root}/new-pg/postgresql.conf", "default")?
+        std.sys.Fs.make_dir_all("${root}/out-my-true/shop")?
+        std.sys.write_text("${root}/out-my-true/shop/stray", "x")?
+        for (engine, from, to) in [("postgres", "out-pg-true", "new-pg"), ("mysql", "out-my-true", "new-my")] {
+            let cmd = std.sys.command("/bin/sh")
+            for a in ["-c", ddd.orchestrator.script_text(ddd.restore.DB_CONF_SCRIPT), "sh", engine.clone(), "${root}/${from}", "${root}/${to}"] { std.sys.arg(mut cmd, a) }
+            assert std.sys.Process.run_status(cmd)?.status is std.sys.Exit.Code { code: 0u8 }
+        }
+        assert std.sys.Fs.read_text("${root}/new-pg/postgresql.conf")? == "saved pg/postgresql.conf" && std.sys.Fs.read_text("${root}/new-pg/conf.d/tls.conf")? == "saved pg/conf.d/tls.conf"
+        assert ddd.posix.stat_meta_ids("${root}/new-pg/server.key").mode == 0o600u32
+        // Folders of databases that the dump made are left alone, and empty ones would be taken for a database.
+        assert std.sys.Fs.read_text("${root}/new-my/certs/x.pem")? == "saved my/certs/x.pem"
+        assert !ddd.worker.is_present("${root}/new-my/shop/stray") && !ddd.worker.is_present("${root}/new-my/empty")
+    }
+}
+
 
 fn dump_says(root: str, script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let _ = try { std.sys.Fs.remove("${root}/said")? } catch { _ => () }

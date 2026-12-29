@@ -243,7 +243,60 @@ pub fn holds_files(engine: str, env: Vec<str>, mounts: Vec<ddd.golden_record.Mou
     true
 }
 
-/// Settings that live in the data folder and that a dump does not contain.
-pub fn settings_files(engine: str) -> Vec<str> {
-    if engine == "postgres" { ["postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf"].to_vec() } else if engine == "mongodb" { [] } else { [".my-healthcheck.cnf"].to_vec() }
+/// What PostgreSQL itself keeps in its data folder. The files that begin a recovery are among it: a server that a dump
+/// was loaded into must not find them.
+const POSTGRES_OWN: [str; 35] = [
+    "base", "global", "pg_wal", "pg_xlog", "pg_xact", "pg_clog", "pg_multixact", "pg_subtrans", "pg_commit_ts", "pg_logical", "pg_notify", "pg_replslot",
+    "pg_serial", "pg_snapshots", "pg_stat", "pg_stat_tmp", "pg_tblspc", "pg_twophase", "pg_dynshmem", "pg_vectors", "PG_VERSION", "postmaster.pid", "postmaster.opts",
+    "current_logfiles", "current_logfiles.tmp", "tablespace_map", "tablespace_map.old", "backup_manifest", "recovery.signal", "standby.signal", "recovery.conf", "recovery.done",
+    "postgresql.auto.conf.tmp", "pg_upgrade_output.d", "lost+found",
+]
+
+const MYSQL_OWN: [str; 22] = [
+    "mysql", "sys", "performance_schema", "information_schema", "auto.cnf", "multi-master.info", "master.info", "relay-log.info", "tc.log", "ddl_recovery.log",
+    "ddl_recovery-backup.log", "mysql_upgrade_info", "mariadb_upgrade_info", "mysql.sock", "mysqlx.sock", ".rocksdb", "galera.cache", "grastate.dat", "gvwstate.dat", "sst_in_progress",
+    "wsrep_recovery", "lost+found",
+]
+const MYSQL_OWN_BEGIN: [str; 9] = ["ibdata", "ibtmp", "ib_", "undo_", "undo0", "#", "aria_log", "dd_", "binlog."]
+const MYSQL_OWN_WITHIN: [str; 2] = ["-bin.", "-relay-bin"]
+/// Files of tables, in the folder of their database or beside it
+const MYSQL_OWN_END: [str; 19] = [
+    ".ibd", ".frm", ".opt", ".MYD", ".MYI", ".MAD", ".MAI", ".sdi", ".par", ".isl", ".CSV", ".CSM", ".ARZ", ".ARM", ".MRG", ".TRG", ".TRN", ".ibz", ".pid",
+]
+
+/// Is this name, right in the data folder, one of the server's own files or folders? Its dump has what is in them. All
+/// others, such as settings and TLS certificates, were put there by people, and the dump does not have them.
+/// The folders of MySQL's databases can have any name: see `is_server_folder`.
+pub fn is_server_file(engine: str, name: str) -> bool {
+    if engine == "postgres" {
+        for w in POSTGRES_OWN { if name == w { return true } }
+        return name.starts_with("backup_label")
+    }
+    // MongoDB has its settings elsewhere.
+    if engine != "mysql" && engine != "mariadb" { return true }
+    for w in MYSQL_OWN { if name == w { return true } }
+    if is_table_file(name) { return true }
+    for w in MYSQL_OWN_BEGIN { if name.starts_with(w) { return true } }
+    for w in MYSQL_OWN_WITHIN { if name.contains(w) { return true } }
+    false
+}
+
+fn is_table_file(name: str) -> bool {
+    for w in MYSQL_OWN_END { if name.ends_with(w) { return true } }
+    false
+}
+
+/// Is a folder in the data folder, with these names in it, a database of the server? One without a table is empty.
+pub fn is_server_folder(engine: str, inside: Vec<str>) -> bool {
+    if engine != "mysql" && engine != "mariadb" { return false }
+    if inside.is_empty() { return true }
+    for n in inside { if is_table_file(n) { return true } }
+    false
+}
+
+/// The same for a path below the data folder, when nobody knows yet what else is in its folder.
+pub fn is_server_path(engine: str, path: str) -> bool {
+    let parts = path.split("/")
+    if is_server_file(engine, parts[0u64]) { return true }
+    engine != "postgres" && is_table_file(parts[parts.len() - 1u64])
 }

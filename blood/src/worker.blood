@@ -13,7 +13,7 @@ pub struct MountSpec {
     leave_out: Vec<str> = [], // patterns of files and folders that stay out
     untouched: str = "", // a folder that patterns do not apply to, "." for the whole mount
     dumped: str = "",    // the data folder of a database that is in the backup as a dump, "." for the whole mount
-    dumped_keep: Vec<str> = [], // the only files of it that are copied
+    dumped_engine: str = "",    // which one: its own files stay out, and what people put there is copied
 }
 
 @derive(std.Json)
@@ -561,6 +561,17 @@ fn belongs_to_kept(m: MountSpec, inside: str, name: str, names: Vec<str>) -> boo
     false
 }
 
+/// Does this entry of a data folder belong to the database server, whose dump has what is in it?
+fn is_of_server(engine: str, e: std.sys.DirEntry, here: str) -> bool needs { std.sys.Fs } {
+    if ddd.databases.is_server_file(engine, e.name) { return true }
+    if !(kind_of(e, here) is std.sys.FileKind.Dir) { return false }
+    // One that cannot be read is not passed over: the copy of it will say so.
+    let inside = Vec.new<str>()
+    let listing = try { std.sys.Fs.list_lossless("${here}/${e.name}")? } catch { std.sys.IoError { .. } => return false }
+    for x in listing.entries { inside.push(x.name.clone()) }
+    listing.invalid.is_empty() && ddd.databases.is_server_folder(engine, inside)
+}
+
 /// Archive a mount. A source that is not there is an error: an archive without it would pass for a good backup.
 fn walk_and_archive(
     mut writer: ddd.tar_gzip.GzipTarWriter,
@@ -631,7 +642,7 @@ fn walk_and_archive(
         if !m.leave_out.is_empty() { for e in listing.entries { there.push(e.name.clone()) } }
         let to_check = !m.leave_out.is_empty() && !ddd.patterns.is_log_database(there)
         for e in listing.entries {
-            if dumped && !m.dumped_keep.contains(e.name) { continue }
+            if dumped && is_of_server(m.dumped_engine, e, here) { continue }
             if to_check {
                 let inside = if below.is_empty() { e.name.clone() } else { "${folder}/${e.name}" }
                 let is_folder = kind_of(e, here) is std.sys.FileKind.Dir

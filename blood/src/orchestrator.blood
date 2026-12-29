@@ -1205,7 +1205,7 @@ fn make_backup(
             leave_out: if is_db && db_place is .None { [] } else { leave_out.clone() },
             untouched: match db_place { .Some(p) => ddd.databases.place_from(ext.mounts, p, i), .None => "" },
             dumped: match dumped { .Some(p) => ddd.databases.place_from(ext.mounts, p, i), .None => "" },
-            dumped_keep: if dumped is .Some(_) { ddd.databases.settings_files(ext.db.db_type) } else { [] },
+            dumped_engine: if dumped is .Some(_) { ext.db.db_type.clone() } else { "" },
         })
         expected_roots.push(root)
     }
