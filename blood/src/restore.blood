@@ -569,6 +569,7 @@ pub struct HalfDone {
     tracked: bool = false,   // the worker keeps `begun` and `had`; older versions did not
     begun: bool = false,     // a worker may have changed something
     had: Vec<str> = [],      // the worker's names of places that held something before
+    ended: Vec<str> = [],    // of those that are finished: the old contents are deleted already
     loading: bool = false,   // a database server is writing, which renews no time
     undoing: bool = false,   // it was found safe to undo, and that has begun: from here on, DDD changes files itself
 }
@@ -839,6 +840,27 @@ pub fn missing_drive(sources: Vec<str>, states: Vec<ddd.worker.PathState>, note:
     ""
 }
 
+/// Everything new was in place, so a folder on the host that is empty now is only the place where its drive belongs. The
+/// old files would stay on that drive for good if this restore counted as finished. Returns why it has to wait.
+pub fn emptied_drive(n: HalfDone, binds: Vec<str>, states: Vec<ddd.worker.PathState>, note: str) -> str {
+    let held = n.had.clone()
+    for f in n.files { held.push(f.clone()) }
+    // Older versions did not note what was there.
+    if !n.tracked { for a in n.finish { held.push(a.dir.clone()) } }
+    for b in binds {
+        let parts = b.split(":")
+        if parts.len() < 2u64 || !parts[0u64].starts_with("/") { continue }
+        let is_empty = false
+        for s in states { if s.path == parts[0u64] { is_empty = s.state == "empty" } }
+        if !is_empty { continue }
+        for h in held {
+            if n.ended.contains(h) || !(h == parts[1u64] || (n.files.contains(h) && ddd.posix.parent_dir(h) == parts[1u64])) { continue }
+            return "The restored files belong in ${ddd.folders.shown(parts[0u64])}, but it is empty now. Connect its drive. If that is gone for good, or the folder is meant to be empty, delete ${note}"
+        }
+    }
+    ""
+}
+
 /// The sources of these mounts, without their names in the worker.
 fn sources_of(binds: Vec<str>) -> Vec<str> {
     let out = Vec.new<str>()
@@ -856,7 +878,7 @@ fn look_into(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDo
     let gone = missing_drive(sources_of(binds), states, note)
     if !gone.is_empty() { return Found { waits: gone } }
     // Finishing deletes only what is old.
-    if n.is_complete() { return Found {} }
+    if n.is_complete() { return Found { waits: emptied_drive(n, binds, states, note) } }
 
     let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], look: true, since: since, after: number_in(id) }
     let all = [ddd.orchestrator.build_backup_mount_entry(self_cfg)].to_vec()
@@ -1025,7 +1047,7 @@ fn end_one(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDone
     let (binds, folders, _) = binds_to_end(n, busy.existing, busy.running, busy.binds)
     if n.is_untouched() { binds = []; folders = [] }
 
-    let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], undo: !n.is_complete(), after: number_in(id) }
+    let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], undo: !n.is_complete(), after: number_in(id), note: if n.is_complete() { "${self_cfg.backup_dir}/.ddd/restoring/${id}.json" } else { "" } }
     for f in folders { job.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "", dest_dir: f.clone(), replace_existing: !n.files.contains(f), single_file: n.files.contains(f) }) }
     for a in n.finish { if folders.contains(a.dir) { job.finish.push(a.clone()) } }
     let back: u64 = 0u64

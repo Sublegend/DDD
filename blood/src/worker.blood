@@ -1161,10 +1161,23 @@ fn begin_note(job: RestoreJobSpec) -> bool needs { std.sys.Fs, std.os.Libc, std.
         let holds = if t.single_file { is_present(t.dest_dir) } else { t.replace_existing && (try { !names_in(t.dest_dir)?.is_empty() } catch { std.sys.IoError { .. } => true }) }
         if holds { n.had.push(t.dest_dir.clone()) }
     }
-    let was = ddd.posix.stat_meta_ids(job.note)
-    if !ddd.state.atomic_write_text(job.note, std.json.encode(n)) { return false }
-    let _ = ddd.posix.apply_metadata(job.note, was.uid, was.gid, was.mode, ddd.posix.now_epoch_secs(), false)
+    rewrite_note(job.note, n)
+}
+
+/// The note keeps its owner and mode.
+fn rewrite_note(path: str, n: ddd.restore.HalfDone) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, ddd.posix.PosixPerm } {
+    let was = ddd.posix.stat_meta_ids(path)
+    if !ddd.state.atomic_write_text(path, std.json.encode(n)) { return false }
+    let _ = ddd.posix.apply_metadata(path, was.uid, was.gid, was.mode, ddd.posix.now_epoch_secs(), false)
     true
+}
+
+/// Note that nothing old waits in this place any more. Only then can it be empty although its drive is there.
+fn note_ended(path: str, place: str) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, ddd.posix.PosixPerm } {
+    let known: Option<ddd.restore.HalfDone> = try { .Some(std.json.decode<ddd.restore.HalfDone>(std.sys.Fs.read_text(path)?)?) } catch { _ => .None }
+    let .Some(n) = known else { return }
+    n.ended.push(place.clone())
+    let _ = rewrite_note(path, n)
 }
 
 /// Everything in this place is on the disk. One that the archive had nothing for may not exist.
@@ -1724,10 +1737,11 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
                 std.sys.IoError { .. } => {
                     out.ok = false
                     out.error = "'${a.name}' could not be removed"
-                    ""
+                    continue
                 }
             }
             if !left.is_empty() { out.warnings.push(left) }
+            if !job.note.is_empty() && is_on_disk(place_on_disk(a)) { note_ended(job.note, a.dir) }
         }
         return out
     }

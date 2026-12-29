@@ -6175,3 +6175,47 @@ test "a_restore_that_is_refused_never_began" {
         assert std.sys.Fs.read_text("${root}/m/x")? == "m/.ddd-moving-9/x" && std.sys.Fs.read_text("${root}/vol/a")? == "vol/a"
     }
 }
+
+test "a_finished_restore_waits_for_its_drive" {
+    let states: fn(str) -> Vec<ddd.worker.PathState> = { state => [ddd.worker.PathState { path: "/mnt/usb/photos", state: state.clone() }].to_vec() }
+    let binds = ["data:/dst/vol_1:rw", "/mnt/usb/photos:/dst/vol_0:rw"].to_vec()
+    let n = note_of(["/dst/vol_0"].to_vec())
+    n.finish = [ddd.worker.Aside { dir: "/dst/vol_0", name: ".ddd-previous-9" }].to_vec()
+    let why = ddd.restore.emptied_drive(n, binds, states("empty"), "NOTE")
+    assert why.contains("/mnt/usb/photos") && why.contains("NOTE")
+    assert ddd.restore.emptied_drive(n, binds, states("used"), "NOTE").is_empty()
+    // The old files are deleted already, and the backup had an empty folder.
+    let ended = n.clone()
+    ended.ended = ["/dst/vol_0"].to_vec()
+    assert ddd.restore.emptied_drive(ended, binds, states("empty"), "NOTE").is_empty()
+    // Nothing was in there before.
+    let fresh = n.clone()
+    fresh.had = []
+    assert ddd.restore.emptied_drive(fresh, binds, states("empty"), "NOTE").is_empty()
+    // An older version did not note that.
+    fresh.tracked = false
+    assert !ddd.restore.emptied_drive(fresh, binds, states("empty"), "NOTE").is_empty()
+    // A single file is reached through its folder.
+    let one = note_of([])
+    one.files = ["/dst/vol_0/app.conf"].to_vec()
+    assert !ddd.restore.emptied_drive(one, binds, states("empty"), "NOTE").is_empty()
+    one.ended = one.files.clone()
+    assert ddd.restore.emptied_drive(one, binds, states("empty"), "NOTE").is_empty()
+}
+
+test "a_worker_notes_where_old_files_are_deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_ended")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/vol/.ddd-previous-9")?
+        std.sys.write_text("${root}/vol/.ddd-previous-9/a", "old")?
+        assert ddd.state.atomic_write_text("${root}/9.json", std.json.encode(note_of(["${root}/vol"].to_vec())))
+        let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], finish: [ddd.worker.Aside { dir: "${root}/vol", name: ".ddd-previous-9" }], note: "${root}/9.json", only_move: true }
+        assert restore_with(root, job).ok && std.json.decode<ddd.restore.HalfDone>(std.sys.Fs.read_text(job.note)?)?.ended.is_empty()
+        job.only_move = false
+        assert restore_with(root, job).ok && std.sys.Fs.list("${root}/vol")?.is_empty()
+        let n = std.json.decode<ddd.restore.HalfDone>(std.sys.Fs.read_text(job.note)?)?
+        assert n.ended == ["${root}/vol"].to_vec() && n.had == n.ended && n.begun
+    }
+}
