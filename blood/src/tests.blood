@@ -1720,7 +1720,7 @@ test "nothing_is_deleted_while_it_is_not_known_what_has_to_stay" {
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
         retention_folder(root, ["app_100.tar.gz", "app_200.tar.gz"].to_vec())?
-        for file in [ddd.state.BROUGHT_BACK, ddd.state.MADE_BY] {
+        for file in [ddd.state.BROUGHT_BACK, ddd.state.MADE_BY, ddd.state.CHECKS] {
             let path = "${root}/.ddd/${file}"
             let before = try { std.sys.Fs.read_text(path)? } catch { _ => "[]" }
             std.sys.write_text(path, "{")?
@@ -1735,13 +1735,41 @@ test "nothing_is_deleted_while_it_is_not_known_what_has_to_stay" {
     }
 }
 
+test "a_damaged_backup_never_takes_the_place_of_a_good_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_damaged_rules")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        // The second full one rotted after two small ones were built on it. Those passed their own check.
+        let all = ["app_100.tar.gz", "app_200.tar.gz", "app_300~200.tar.gz", "app_400~200.tar.gz"].to_vec()
+        retention_folder(root, all)?
+        let checks = Map.new<str, str>()
+        for n in all { checks.insert(n.clone(), ddd.state.check_note(n != "app_200.tar.gz", ddd.state.check_stamp(root, n))) }
+        assert ddd.state.save_checks(root, checks)
+        let two = ddd.state.Keep.newest(2u64)
+        assert ddd.state.apply_retention(root, "container", "app", two, ddd.zones.Zone.utc(), "sch").deleted.is_empty()
+        assert std.sys.Fs.exists("${root}/app_100.tar.gz")?
+        // Good ones do take the place of all of them.
+        for n in ["app_500.tar.gz", "app_600.tar.gz"] { all.push(n.clone()) }
+        retention_folder(root, all)?
+        assert ddd.state.apply_retention(root, "container", "app", two, ddd.zones.Zone.utc(), "sch").deleted.len() == 4u64
+        assert std.sys.Fs.exists("${root}/app_500.tar.gz")? && std.sys.Fs.exists("${root}/app_600.tar.gz")?
+        // A full one that is damaged itself does not count either, and one that was replaced since is not damaged.
+        checks = Map.new<str, str>()
+        checks.insert("app_600.tar.gz", ddd.state.check_note(false, ddd.state.check_stamp(root, "app_600.tar.gz")))
+        assert ddd.state.save_checks(root, checks) && keep_one(root).deleted.is_empty()
+        std.sys.write_text("${root}/app_600.tar.gz", "a good one")?
+        assert keep_one(root).deleted == ["app_500.tar.gz"].to_vec()
+    }
+}
+
 /// Backups of the container "app" that the job "sch" made, with the time from their names.
 fn retention_folder(root: str, names: Vec<str>) needs { std.sys.Fs, std.os.Libc, ddd.posix.PosixPerm } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${root}/.ddd")?
     let (scopes, made) = (Map.new<str, str>(), Map.new<str, str>())
     for n in names {
         std.sys.write_text("${root}/${n}", "x")?
-        ddd.posix.set_mtime("${root}/${n}", try { std.num.parse_u64(ddd.changes.time_in_name(n))? } catch { _ => 50u64 })
+        ddd.posix.set_mtime("${root}/${n}", try { std.num.parse_u64(std.text.replace(n, ".tar.gz", "").split("~")[0u64].split("_")[1u64])? } catch { _ => 50u64 })
         scopes.insert(n.clone(), "full")
         made.insert(n.clone(), "sch")
     }
@@ -3140,6 +3168,16 @@ test "the_newest_untouched_full_backup_is_built_upon" {
         assert ddd.changes.read_note(b.dir, "app") is .Some(n) && n.sha256 == "s200"
         assert ddd.changes.who_has_image(b.dir, "print") == "app" && ddd.changes.who_has_image(b.dir, "x") == ""
         assert ddd.changes.find_base(root, "stack", "app").archive.is_empty()
+        // Nothing is built on one that failed its check, nor while nobody knows how the check went.
+        let checks = Map.new<str, str>()
+        checks.insert("app_200.tar.gz", ddd.state.check_note(false, ddd.state.check_stamp(root, "app_200.tar.gz")))
+        assert ddd.state.save_checks(root, checks)
+        let bad = ddd.changes.find_base(root, "container", "app")
+        assert bad.archive.is_empty() && bad.why == "The last full backup failed its check, so this is a new full one"
+        std.sys.write_text("${root}/.ddd/checks.json", "{")?
+        assert ddd.changes.find_base(root, "container", "app").why.contains("not known")
+        std.sys.Fs.remove("${root}/.ddd/checks.json.damaged")?
+        assert ddd.changes.find_base(root, "container", "app").archive == "app_200.tar.gz"
         // Someone put another file in its place
         std.sys.write_text("${root}/app_200.tar.gz", "something else")?
         assert ddd.changes.find_base(root, "container", "app").archive.is_empty()
