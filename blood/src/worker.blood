@@ -1137,6 +1137,19 @@ fn look_at(t: ddd.tar_gzip.ExtractTarget, since: i64, after: u64) -> Seen needs 
     out
 }
 
+/// Put back what earlier restores left in these places. This comes before the note says that this one began: when it is
+/// refused, undoing this restore must not do it after all. Returns an error text.
+fn clear_earlier(targets: Vec<ddd.tar_gzip.ExtractTarget>) -> str needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } {
+    for t in targets {
+        if t.single_file {
+            let _ = try { recover_file(t.dest_dir, true)? } catch { std.sys.IoError { kind, .. } => return not_set_aside(kind, "file for ${t.arc_prefix}", FILE_OLD) }
+        } else if (t.replace_existing || t.mark_empty) && is_present(t.dest_dir) {
+            let _ = try { recover(t.dest_dir, true)? } catch { std.sys.IoError { kind, .. } => return not_set_aside(kind, "contents of ${t.arc_prefix}", ASIDE_PREVIOUS) }
+        }
+    }
+    ""
+}
+
 /// Note what is about to be set aside, before anything is touched. After a power cut, a folder that is empty then is not
 /// the one that was filled: its drive is missing.
 fn begin_note(job: RestoreJobSpec) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, ddd.posix.PosixPerm } {
@@ -1744,7 +1757,9 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
 
     let warnings = Vec.new<str>()
     let asides = Vec.new<Aside>()
-    let problem = if begin_note(job) { "" } else { "The note about this restore could not be written, so nothing was changed. Is the backup folder writable?" }
+    // Old files that wait after this are from this restore.
+    let problem = clear_earlier(job.targets)
+    if problem.is_empty() && !begin_note(job) { problem = "The note about this restore could not be written, so nothing was changed. Is the backup folder writable?" }
     for t in job.targets {
         if !problem.is_empty() { break }
         let nothing = t.mark_empty && !t.replace_existing && (try { names_in(t.dest_dir)?.is_empty() } catch { std.sys.IoError { .. } => false })

@@ -574,7 +574,7 @@ pub struct HalfDone {
 }
 
 /// Did the restore leave anything alone but what it was going to fill? Then there is nothing to put back.
-fn HalfDone.is_untouched(n: HalfDone) -> bool { n.tracked && !n.begun }
+pub fn HalfDone.is_untouched(n: HalfDone) -> bool { n.tracked && !n.begun }
 
 /// Is everything new in place, so that it is finished and not undone? A service that replaced nothing has no old contents
 /// to delete, so an empty `finish` alone does not say.
