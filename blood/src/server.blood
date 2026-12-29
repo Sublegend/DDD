@@ -3363,7 +3363,7 @@ fn run_backup(
             let gone = pruned.deleted.clone()
             std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.forget(gone) }
             std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
-                if st.settings.offsite_delete == "follow" { for f in gone { st.offsite.to_delete.push(f.clone()) } }
+                if st.settings.offsite_delete == "follow" { for i in 0u64..gone.len() { st.offsite.follow(gone[i], pruned.sizes[i]) } }
             }
         }
         state_record_audit(st_shared, ctx.backup_dir, res.kind, actor_ip, item.name, res.ok, "scope=${res.scope} archive=${res.archive}", end_s)

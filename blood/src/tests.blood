@@ -4018,7 +4018,12 @@ test "copies_go_out_newest_first_and_never_without_their_base" {
     assert ddd.offsite.next_deletion(d) == "web_1700000300~1700000100.tar.gz"
     // Of the jobs and settings only the oldest go, and each is asked for once
     let c = ddd.offsite.Memory {}
-    for i in 0u64..52u64 { c.configs.push(ddd.offsite.Copy { name: "ddd-config_${1700000100u64 - i}.json", size: 1u64, epoch: 1700000100u64 - i }) }
+    for i in 0u64..52u64 {
+        c.configs.push(ddd.offsite.Copy { name: "ddd-config_${1700000100u64 - i}.json", size: 1u64, epoch: 1700000100u64 - i })
+        c.own_configs.push("ddd-config_${1700000100u64 - i}.json")
+        // Another DDD with the same folder has as many
+        c.configs.push(ddd.offsite.Copy { name: "ddd-config_${1600000100u64 - i}.json", size: 1u64, epoch: 1600000100u64 - i })
+    }
     c.drop_old_configs()
     c.drop_old_configs()
     assert std.text.join(c.to_delete, " ") == "ddd-config_1700000050.json ddd-config_1700000049.json"
@@ -4109,6 +4114,39 @@ test "a_file_that_cannot_be_read_here_does_not_hold_up_the_queue" {
         std.sys.Fs.make_dir_all(it.path)?
         ddd.offsite.advance(p, tls.TrustStore.new(), mut m, it, 200u64, { (_: u64) -> bool => true })
         assert m.half.name.is_empty() && m.refused.len() == 1u64 && m.refused[0u64].why.contains("cannot be read") && m.error.is_empty()
+    }
+}
+
+test "only_copies_of_this_ddd_are_deleted_offsite" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let m = ddd.offsite.Memory { copies: [ddd.offsite.Copy { name: "web_1700000100.tar.gz", size: 5u64 }, ddd.offsite.Copy { name: "web_1700000200.tar.gz", size: 5u64 }] }
+        // One is there with another size, one was never copied, and one was refused.
+        m.follow("web_1700000100.tar.gz", 6u64)
+        m.follow("web_1700000300.tar.gz", 5u64)
+        m.refused.push(ddd.offsite.Refused { name: "web_1700000200.tar.gz", why: "another file" })
+        m.follow("web_1700000200.tar.gz", 5u64)
+        assert m.to_delete.is_empty()
+        m.refused = []
+        for _ in 0u64..2u64 { m.follow("web_1700000200.tar.gz", 5u64) }
+        assert m.to_delete == ["web_1700000200.tar.gz"].to_vec()
+
+        // A look forgets settings of its own that are gone, and never takes over those of others.
+        m.own_configs = ["ddd-config_1700000001.json", "ddd-config_1700000002.json"].to_vec()
+        m.seen([], [ddd.offsite.Copy { name: "ddd-config_1700000002.json", size: 1u64 }, ddd.offsite.Copy { name: "ddd-config_1700000003.json", size: 1u64 }], 100u64)
+        assert m.own_configs == ["ddd-config_1700000002.json"].to_vec()
+
+        // What an older version planned for the settings of others is dropped.
+        let dir = std.r#test.TempDir.with_prefix("ddd_own_copies")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let p = ddd.offsite.place_of("https://x.com", "b", "", "", "k", "s", "")
+        m.place = p.label()
+        for n in ["ddd-config_1700000002.json", "ddd-config_1700000003.json"] { m.to_delete.push(n.clone()) }
+        assert ddd.state.save_offsite(root, m)
+        assert ddd.offsite.load_memory(root, p).to_delete == ["web_1700000200.tar.gz", "ddd-config_1700000002.json"].to_vec()
+        // The round of deletions says how large each archive was.
+        retention_folder(root, ["app_100.tar.gz", "app_200.tar.gz"].to_vec())?
+        assert keep_one(root).sizes == [1u64].to_vec()
     }
 }
 

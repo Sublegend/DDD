@@ -60,6 +60,7 @@ pub struct Memory {
     again: Vec<str> = [],       // those of them that get another chance, until it is known how that ended
     to_delete: Vec<str> = [],   // deleted here by the rules of a job, and there next
     configs: Vec<Copy> = [],    // copies of the jobs and settings, the newest first
+    own_configs: Vec<str> = [], // those of them that this DDD put there. Another one may use the same folder
     config_sent: str = "",      // the fingerprint of the last one that DDD put there
     looked: u64 = 0u64,         // when `copies` was last read from the bucket
     fails: u64 = 0u64,          // in a row
@@ -511,6 +512,9 @@ pub fn load_memory(backup_dir: str, p: Place) -> Memory needs { std.sys.Fs } {
     if m.place != p.label() { m = Memory { place: p.label() } }
     m.looked = 0u64
     m.next_try = 0u64
+    // Versions before this one planned to delete the copies of others too.
+    let own = m.own_configs.clone()
+    m.to_delete.retain { (n: str) -> bool => ddd.config.made_at(n) == 0u64 || own.contains(n) }
     m.reached()
     m
 }
@@ -740,13 +744,21 @@ pub fn give_up_half(p: Place, roots: tls.TrustStore, mut m: Memory) needs { std.
 /// This many copies of the jobs and settings stay when DDD may delete there, and the web page is told of no more.
 pub const CONFIGS_KEPT: u64 = 50u64
 
-/// Plan to delete the oldest copies of the jobs and settings. Asked after each new one, so that a bucket that refuses is
-/// not asked all the time.
+/// Plan to delete the oldest copies of the jobs and settings that this DDD put there. Asked after each new one, so that a
+/// bucket that refuses is not asked all the time.
 pub fn Memory.drop_old_configs(mut m: Memory) {
-    for i in CONFIGS_KEPT..m.configs.len() {
-        let name = m.configs[i].name.clone()
-        if !m.to_delete.contains(name) { m.to_delete.push(name) }
+    let mine: u64 = 0u64
+    for c in m.configs.clone() {
+        if !m.own_configs.contains(c.name) { continue }
+        mine = mine + 1u64
+        if mine > CONFIGS_KEPT && !m.to_delete.contains(c.name) { m.to_delete.push(c.name.clone()) }
     }
+}
+
+/// The rules of a job deleted this archive here: plan to delete its copy too. Another DDD may have a different backup of
+/// the same name in the same folder. That one is not a copy of this, and stays.
+pub fn Memory.follow(mut m: Memory, name: str, size: u64) {
+    if m.has(name, size) && !m.refuses(name) && !m.to_delete.contains(name) { m.to_delete.push(name.clone()) }
 }
 
 /// The next copy to delete: one whose archive a job has deleted here, and which no other copy builds on.
@@ -772,6 +784,7 @@ pub fn delete_copy(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, no
     if refused { return if p.dav { "The server keeps it" } else { "The bucket keeps it" } }
     m.copies.retain { (c: Copy) -> bool => c.name != name }
     m.configs.retain { (c: Copy) -> bool => c.name != name }
+    m.own_configs.retain { (n: str) -> bool => n != name }
     m.reached()
     ""
 }
@@ -789,6 +802,7 @@ pub fn look(p: Place, roots: tls.TrustStore, mut m: Memory, now_s: u64) needs { 
 pub fn Memory.seen(mut m: Memory, copies: Vec<Copy>, configs: Vec<Copy>, now_s: u64) {
     m.copies = copies.clone()
     m.configs = configs.clone()
+    m.own_configs.retain { (n: str) -> bool => { for c in configs { if c.name == n { return true } }; false } }
     for r in m.refused { if !m.again.contains(r.name) { m.again.push(r.name.clone()) } }
     m.refused = []
     m.looked = now_s
@@ -811,6 +825,7 @@ pub fn send_config(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, te
     }
     if !why.is_empty() { m.failed(why, lasting, now_s); return }
     m.configs.push(Copy { name: name.clone(), size: text.len(), epoch: now_s })
+    m.own_configs.push(name.clone())
     m.configs.sort_by { (a: Copy, b: Copy) -> std.Ordering => b.epoch.cmp(a.epoch) }
     m.config_sent = fingerprint.clone()
     m.reached()

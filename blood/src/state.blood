@@ -1482,6 +1482,7 @@ fn is_built_upon(backup_dir: str, filename: str) -> bool needs { std.sys.Fs } {
 /// What a round of deleting old backups did.
 pub struct Pruned {
     deleted: Vec<str>,
+    sizes: Vec<u64>, // of each of those
     kept_all: str, // why nothing was deleted this time, although something may be too old
 }
 
@@ -1499,7 +1500,7 @@ pub fn apply_retention(
     now_s: u64,
     just_made: str = "",
 ) -> Pruned needs { std.sys.Fs } {
-    let out = Pruned { deleted: [], kept_all: "" }
+    let out = Pruned { deleted: [], sizes: [], kept_all: "" }
     if keep.is_all() { return out }
     let scopes = load_scopes(backup_dir)
     let made_by = match read_archive_notes(backup_dir, MADE_BY) { .Ok(m) => m.clone(), .Err(u) => { out.kept_all = u.why.clone(); return out } }
@@ -1542,6 +1543,7 @@ pub fn apply_retention(
         if ok {
             drop_index(backup_dir, mine[i].filename)
             out.deleted.push(mine[i].filename.clone())
+            out.sizes.push(mine[i].size_bytes)
         }
     }
     out
