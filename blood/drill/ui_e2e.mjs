@@ -701,8 +701,9 @@ async function main() {
     check('Blood mode: nothing flashes when less motion is asked for', await browser.evalJs(`getComputedStyle(document.querySelector('.brand .logo-block')).animationName`) === 'none');
     await browser.send('Emulation.setEmulatedMedia', { features: [] });
     // It is still on after a reload, and the lists are filled as always
+    await browser.evalJs(`window.__beforeReload = true`);
     await browser.send('Page.reload');
-    await waitFor('page after a reload', () => browser.evalJs(`document.readyState === 'complete' && document.querySelectorAll('#dockerList .row').length > 0`), 20000);
+    await waitFor('page after a reload', () => browser.evalJs(`!window.__beforeReload && typeof blood !== 'undefined' && document.readyState === 'complete' && document.querySelectorAll('#dockerList .row').length > 0`), 20000);
     const again = await browser.evalJs(`({ on: blood.on, strip: !document.getElementById('bloodStrip').hidden, bricks: blood.bricks.length, live: !!blood.raf })`);
     check('Blood mode is still on after a reload', again.on && again.strip && again.bricks > 0 && again.live, JSON.stringify(again));
     await browser.send('Page.bringToFront');

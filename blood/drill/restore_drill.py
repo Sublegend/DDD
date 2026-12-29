@@ -3074,6 +3074,29 @@ NEEDS = {"connections": "", "sandbox_lifecycle": "", "metrics": "", "hooks": "",
 # None: works with the archives of the shared stack; "": brings everything itself; else the archive to carry over.
 
 
+def pick_shard(names, spec):
+    """Partition scenario names across N shards ('i/N', 1-indexed) with zero overlap.
+    Shared-stack scenarios (NEEDS != '') stay together in shard 1 so shards 2..N skip backup().
+    """
+    if not spec:
+        return list(names)
+    idx_s, total_s = spec.split("/", 1)
+    idx, total = int(idx_s), int(total_s)
+    if total < 1 or idx < 1 or idx > total:
+        raise ValueError(f"invalid DDD_DRILL_SHARD={spec!r}")
+    if total == 1:
+        return list(names)
+    shared = [n for n in names if NEEDS[n] != ""]
+    solo = [n for n in names if NEEDS[n] == ""]
+    buckets = [list(shared)] + [[] for _ in range(total - 1)]
+    # Account for the shared backup() setup cost on shard 1 when balancing solo scenarios.
+    bias = 3 if shared else 0
+    for name in solo:
+        target = min(range(total), key=lambda b: (len(buckets[b]) + (bias if b == 0 else 0), b))
+        buckets[target].append(name)
+    return buckets[idx - 1]
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "down":
@@ -3084,7 +3107,10 @@ def main():
     if cmd == "up":
         return 0
     t0 = time.time()
-    todo = sys.argv[2:] or list(NEEDS)
+    shard = os.environ.get("DDD_DRILL_SHARD", "").strip()
+    todo = sys.argv[2:] or pick_shard(list(NEEDS), shard)
+    if shard and not sys.argv[2:]:
+        print(f"== restore_drill shard {shard}: {len(todo)} scenarios ==", flush=True)
     if any(NEEDS[n] != "" for n in todo):
         backup()
     lock = threading.Lock()
