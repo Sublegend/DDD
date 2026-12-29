@@ -890,18 +890,28 @@ fn look_at(sock_path: str, container_id: str) -> Seen needs { std.sys.Net, std.s
 /// it is as it was.
 pub fn moved_on(before: Seen, now: Seen, paused: bool) -> str {
     if !before.known || !now.known { return "Docker could not say whether it stood still" }
-    if !now.there { return "it was removed" }
+    if !before.there || !now.there { return "it was removed" }
     if now.started_at != before.started_at { return "it was started again" }
-    if paused { return if now.paused { "" } else { "it was unpaused" } }
-    if now.running { "it was started" } else { "" }
+    // It can have moved on before the first look as well.
+    if paused { return if before.paused && now.paused { "" } else { "it was unpaused" } }
+    if before.running || now.running { "it was started" } else { "" }
 }
 
 /// The worker has written that its copy is done. Look at the container before anything is changed, and answer.
 fn give_verdict(sock_path: str, container_id: str, dir: str, name: str, before: Seen, paused: bool, trouble: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let v = ddd.worker.Verdict { why: if trouble.is_empty() { moved_on(before, look_at(sock_path, container_id), paused) } else { trouble.clone() } }
-    let asked: Vec<str> = try { std.json.decode<Vec<str>>(std.sys.Fs.read_text("${dir}/${name}")?)? } catch { _ => [] }
-    for path in asked { if ddd.docker_api.has_filled_file(sock_path, container_id, "${path}-wal") { v.beside.push(path.clone()) } }
-    let _ = write_file("${dir}/${name}.verdict", std.json.encode(v))
+    let asked: Option<Vec<str>> = try { .Some(std.json.decode<Vec<str>>(std.sys.Fs.read_text("${dir}/${name}")?)?) } catch { _ => .None }
+    match asked {
+        .Some(paths) => for path in paths { if ddd.docker_api.has_filled_file(sock_path, container_id, "${path}-wal") { v.beside.push(path.clone()) } }
+        .None => { v.beside_checked = false }
+    }
+    leave_note("${dir}/${name}.verdict", std.json.encode(v))
+}
+
+/// Leave a note for the worker, who looks for it all the time. It appears with everything in it.
+fn leave_note(path: str, text: str) needs { std.sys.Fs } {
+    if !write_file("${path}.new", text) { return }
+    let _ = try { std.sys.Fs.rename("${path}.new", path)? } catch { std.sys.IoError { .. } => () }
 }
 
 /// Does the worker still run? None: Docker did not answer.
@@ -953,7 +963,7 @@ fn freeze_on_request(sock_path: str, backup_dir: str, container_id: str, worker_
             let err = quiesce_container(sock_path, backup_dir, container_id, "pause")
             frozen = err.is_empty()
             if frozen { before = look_at(sock_path, container_id) }
-            let _ = write_file("${dir}/go", if frozen { "ok" } else { "no ${err}" })
+            leave_note("${dir}/go", if frozen { "ok" } else { "no ${err}" })
         }
         turn = turn + 1u64
         if turn % 20u64 == 0u64 {
@@ -968,7 +978,7 @@ fn freeze_on_request(sock_path: str, backup_dir: str, container_id: str, worker_
         std.sys.Clock.sleep(std.time.millis(10i64))
     }
     // It must not ask when nobody listens any more.
-    if !asked && !trouble.is_empty() { let _ = write_file("${dir}/go", "no DDD could not reach Docker") }
+    if !asked && !trouble.is_empty() { leave_note("${dir}/go", "no DDD could not reach Docker") }
     if !frozen { return "" }
     give_verdict(sock_path, container_id, dir, "done", before, true, trouble)
     release_container(sock_path, backup_dir, container_id, "pause")
@@ -1481,6 +1491,8 @@ fn make_backup(
     }
 
     if whole && !small { let _ = try { std.sys.Fs.make_dir_all(index_dir)? } catch { std.sys.IoError { .. } => () } }
+    // DDD may have to leave a note before the worker leaves its first.
+    let _ = try { std.sys.Fs.make_dir_all("${staging_dir}/freeze")? } catch { std.sys.IoError { .. } => () }
     let job_path = "${staging_dir}/job.json"
     if !write_file(job_path, std.json.encode(job_spec)) {
         let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }

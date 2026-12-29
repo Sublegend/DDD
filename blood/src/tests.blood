@@ -5265,6 +5265,10 @@ test "a_container_that_moved_on_during_its_backup_is_noticed" {
     assert ddd.orchestrator.moved_on(paused, state_of("true", "false", "false", "t1"), true) == "it was unpaused"
     let gone = ddd.orchestrator.seen_in(std.json.Value.parse("{\"message\":\"No such container: x\"}")?)
     assert ddd.orchestrator.moved_on(stopped, gone, false) == "it was removed"
+    // It had moved on before the first look already.
+    assert ddd.orchestrator.moved_on(gone, gone, false) == "it was removed"
+    assert ddd.orchestrator.moved_on(state_of("true", "false", "false", "t1"), stopped, false) == "it was started"
+    assert ddd.orchestrator.moved_on(state_of("true", "false", "false", "t1"), paused, true) == "it was unpaused"
     let busy = ddd.orchestrator.seen_in(std.json.Value.parse("{\"message\":\"server error\"}")?)
     assert !busy.known && !ddd.orchestrator.moved_on(stopped, busy, false).is_empty() && !ddd.orchestrator.moved_on(busy, stopped, false).is_empty()
 }
@@ -5347,6 +5351,10 @@ test "a_database_mounted_without_its_wal_is_incomplete" {
             assert x.ok && x.sqlite_frozen && x.files_missed == beside.len()
             assert std.sys.Fs.read_text("${root}/notes/done")? == "[\"/data/wal.db\"]"
         }
+        // DDD gave up before it was asked.
+        std.sys.write_text("${root}/notes/done.verdict", std.json.encode(ddd.worker.Verdict { why: "lost", beside_checked: false }))?
+        let early = run_test_backup(root, job)
+        assert early.ok && !early.sqlite_frozen && early.files_missed == 1u64
         // With the folder in the backup as well, and nothing running, the WAL is in it.
         job.held = true
         assert ddd.worker.lone_wal(job).len() == 1u64

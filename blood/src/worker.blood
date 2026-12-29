@@ -489,6 +489,7 @@ struct FreezeResult {
 pub struct Verdict {
     why: str = "",        // empty: it stood still all the time
     beside: Vec<str> = [], // of the SQLite databases asked about, those with a WAL
+    beside_checked: bool = true, // false: DDD gave up before it was asked about any
 }
 
 /// Leave a note for DDD. It appears with everything in it.
@@ -505,9 +506,12 @@ fn signal(job: BackupJobSpec, name: str, about: Vec<str>) needs { std.sys.Fs } {
 fn ask_verdict(job: BackupJobSpec, name: str) -> Verdict needs { std.sys.Fs, std.sys.Clock } {
     signal(job, name, lone_wal(job))
     for _ in 0u64..12000u64 {
-        // It may be half written.
         let v: Option<Verdict> = try { .Some(std.json.decode<Verdict>(std.sys.Fs.read_text("${job.freeze_dir}/${name}.verdict")?)?) } catch { _ => .None }
-        if v is .Some(x) { return x.clone() }
+        if v is .Some(x) {
+            let told = x.clone()
+            if !told.beside_checked { told.beside = lone_wal(job) }
+            return told
+        }
         std.sys.Clock.sleep(std.time.millis(5i64))
     }
     Verdict { why: "nobody could tell whether it stood still", beside: lone_wal(job) }
