@@ -851,7 +851,7 @@ fn state_record_check(
         st.verified.insert(filename.clone(), ddd.state.check_note(ok, stamp))
         if !st.can_save(backup_dir) { return }
         ddd.state.note_read_at(backup_dir, filename, ddd.posix.now_epoch_secs())
-        let _ = ddd.state.save_checks(backup_dir, st.verified)
+        let _ = st.may_save(backup_dir, ddd.state.CHECKS) && ddd.state.save_checks(backup_dir, st.verified)
     }
 }
 

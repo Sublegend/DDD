@@ -1884,6 +1884,44 @@ test "backups_that_stay_here_do_so_without_their_job" {
     }
 }
 
+test "damaged_notes_about_archives_are_not_replaced_by_newer_ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_damaged_notes")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        retention_folder(root, ["app_100.tar.gz", "app_200.tar.gz"].to_vec())?
+        let checks = Map.new<str, str>()
+        checks.insert("app_200.tar.gz", ddd.state.check_note(false, ddd.state.check_stamp(root, "app_200.tar.gz")))
+        assert ddd.state.save_checks(root, checks)
+        let files = [ddd.state.MADE_BY, ddd.state.CHECKS]
+        let whole = Vec.new<str>()
+        for file in files {
+            whole.push(std.sys.Fs.read_text("${root}/.ddd/${file}")?)
+            std.sys.write_text("${root}/.ddd/${file}", "[{")?
+        }
+        let st = ddd.state.AppState.empty()
+        ddd.state.load_saved(mut st, root)
+        std.sys.write_text("${root}/app_300.tar.gz", "x")?
+        st.made_by.insert("app_300.tar.gz", "sch")
+        st.verified.insert("app_300.tar.gz", ddd.state.check_note(true, ddd.state.check_stamp(root, "app_300.tar.gz")))
+        for file in files { assert st.unread.contains(file) && !st.may_save(root, file) }
+        assert !ddd.state.save_made_by(root, st.made_by) && !ddd.state.save_checks(root, st.verified)
+        // Also after another look, and for the rules.
+        ddd.state.load_unread(mut st, root)
+        assert st.unread.len() == 2u64 && keep_one(root).deleted.is_empty() && ddd.state.unread_problems(root).len() == 2u64
+
+        // Repaired: the old notes and the new ones are there, in memory and on disk.
+        for i in 0u64..files.len() {
+            std.sys.write_text("${root}/.ddd/${files[i]}", whole[i])?
+            std.sys.Fs.remove("${root}/.ddd/${files[i]}.damaged")?
+        }
+        ddd.state.load_unread(mut st, root)
+        assert st.unread.is_empty() && st.made_by.len() == 3u64 && st.verified.len() == 2u64
+        assert ddd.state.load_made_by(root).len() == 3u64 && ddd.state.load_checks(root).len() == 2u64
+        assert ddd.state.failed_check(root, "app_200.tar.gz", ddd.state.load_checks(root))
+    }
+}
+
 test "a_note_that_was_not_saved_is_not_taken_for_saved" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_note_retry")?

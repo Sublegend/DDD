@@ -268,7 +268,8 @@ fn load_one(mut st: AppState, backup_dir: str, file: str) needs { std.sys.Fs } {
     if file == SETTINGS { match read_settings(backup_dir) { .Ok(v) => { st.settings = v.clone() }, .Err(u) => { failed = .Some(u.clone()) } } }
     if file == MADE_BY { match read_archive_notes(backup_dir, MADE_BY) { .Ok(v) => adopt_notes(mut st.made_by, v), .Err(u) => { failed = .Some(u.clone()) } } }
     if file == STAYS_HERE { match read_archive_notes(backup_dir, STAYS_HERE) { .Ok(v) => adopt_notes(mut st.stays_here, v), .Err(u) => { failed = .Some(u.clone()) } } }
-    // A damaged one is safe under another name, so nothing is lost by writing it anew.
+    if file == CHECKS { match read_checks(backup_dir) { .Ok(v) => adopt_notes(mut st.verified, v), .Err(u) => { failed = .Some(u.clone()) } } }
+    // Damaged jobs and settings are safe under another name, and somebody enters them anew.
     if failed is .Some(u) { if !u.aside || is_irreplaceable(file) { st.unread.push(file.clone()) } }
 }
 
@@ -277,6 +278,9 @@ pub fn load_unread(mut st: AppState, backup_dir: str) needs { std.sys.Fs } {
     if st.unread.is_empty() { return }
     let before = std.mem.take(mut st.unread)
     for file in before { load_one(mut st, backup_dir, file) }
+    // What was noted meanwhile is only in memory.
+    if before.contains(MADE_BY) && st.may_save(backup_dir, MADE_BY) { let _ = save_made_by(backup_dir, st.made_by) }
+    if before.contains(CHECKS) && st.may_save(backup_dir, CHECKS) { let _ = save_checks(backup_dir, st.verified) }
     let _ = st.note_home(backup_dir)
 }
 
@@ -285,11 +289,11 @@ pub fn load_saved(mut st: AppState, backup_dir: str) needs { std.sys.Fs } {
     st.unread = []
     st.made_by = Map.new<str, str>()
     st.stays_here = Map.new<str, str>()
-    for file in [SCHEDULES, SETTINGS, MADE_BY, STAYS_HERE] { load_one(mut st, backup_dir, file) }
+    st.verified = Map.new<str, str>()
+    for file in [SCHEDULES, SETTINGS, MADE_BY, CHECKS, STAYS_HERE] { load_one(mut st, backup_dir, file) }
     st.history = load_history(backup_dir)
     st.audit = load_audit(backup_dir)
     st.scope_cache = load_scopes(backup_dir)
-    st.verified = load_checks(backup_dir)
     st.drills = load_drills(backup_dir)
     st.job_titles = load_job_titles(backup_dir)
     let _ = st.note_home(backup_dir)
@@ -330,7 +334,8 @@ pub fn note_who_stays(jobs: Vec<ScheduleItem>, made_by: Map<str, str>, mut stays
 /// Note which archives stay here, before the job that says so can go away. False when that is not safe on disk. Then
 /// memory does not claim it either, so the next call tries again.
 pub fn AppState.note_home(mut st: AppState, backup_dir: str) -> bool needs { std.sys.Fs } {
-    if st.unread.contains(STAYS_HERE) {
+    // Without knowing who made an archive, those of a job cannot be told either.
+    if st.unread.contains(STAYS_HERE) || st.unread.contains(MADE_BY) {
         for s in st.schedules { if !s.offsite { return false } }
         return true
     }
@@ -818,8 +823,9 @@ pub fn read_brought_back(backup_dir: str) -> Result<Map<str, str>, Unread> needs
 
 pub fn save_brought_back(backup_dir: str, names: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, BROUGHT_BACK, names) }
 
-/// Notes that nothing else could tell again. Whoever writes them anew has to know what a damaged file held.
-fn is_irreplaceable(file: str) -> bool { file == BROUGHT_BACK || file == STAYS_HERE }
+/// Notes that nothing else could tell again. Whoever writes them anew has to know what a damaged file held: with only
+/// the newest notes in it, a new file would say that the older archives belong to no job, or were never found damaged.
+fn is_irreplaceable(file: str) -> bool { file == BROUGHT_BACK || file == STAYS_HERE || file == MADE_BY || file == CHECKS }
 
 fn read_archive_notes(backup_dir: str, file: str) -> Result<Map<str, str>, Unread> needs { std.sys.Fs } {
     let text = match read_kept(backup_dir, file) { .Ok(t) => t ?? "[]", .Err(u) => return .Err(u.clone()) }
