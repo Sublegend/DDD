@@ -367,7 +367,7 @@ pub fn discover_containers(
                         _ => ()
                     }
                 }
-                if cname.starts_with("ddd-worker-") {
+                if ddd.docker_api.is_worker(c) {
                     i = i + 1u64
                     continue
                 }
@@ -1194,6 +1194,8 @@ fn make_backup(
     let changes = opts.style == "changes"
     if !["", "full", "changes"].to_vec().contains(opts.style) { return backup_failed(container_ref, eff_scope, [], t_total_0, "Invalid style '${opts.style}': use full or changes") }
     if changes && !whole { return backup_failed(container_ref, eff_scope, [], t_total_0, "Only a backup with the scope full can be limited to what changed") }
+    // Without them the commands of the user would not run, and the backup would hold what it should not.
+    let own = match ddd.state.read_container_settings(self_cfg.backup_dir) { .Ok(v) => v.clone(), .Err(u) => return backup_failed(container_ref, eff_scope, [], t_total_0, "The settings for its backup are not known. ${u.why}") }
     let ext = try {
         ddd.golden_record.extract_golden_record_with_options(sock_path, container_ref, ts_iso, eff_secrets)?
     } catch {
@@ -1208,7 +1210,6 @@ fn make_backup(
         }
     }
 
-    let own = ddd.state.load_container_settings(self_cfg.backup_dir)
     opts = with_own_settings(asked, own, ext.name, ext.stack_name)
     // The files of a database server only work together, and some of its logs are data.
     let leave_out = ddd.patterns.of_container(opts.leave_out, ext.name)

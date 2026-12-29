@@ -978,6 +978,15 @@ pub fn remove_helper(sock_path: str, id: str) needs { std.sys.Net } {
     let _ = try { let _ = delete_req(sock_path, "/containers/${url_encode_segment(id)}?force=1&v=1")? } catch { _ => () }
 }
 
+/// The same, but says whether it is gone for sure. A worker that may still write has to be, before its work is undone.
+pub fn remove_for_sure(sock_path: str, id: str) -> bool needs { std.sys.Net } {
+    for _ in 0u64..3u64 {
+        let status = try { delete_req(sock_path, "/containers/${url_encode_segment(id)}?force=1&v=1")?.status } catch { _ => 0u64 }
+        if is_gone(status) { return true }
+    }
+    false
+}
+
 /// Split a Docker image reference into `(fromImage, tag)` for `POST /images/create`.
 /// Preserves registry ports (`localhost:5000/repo:tag`) and digests (`repo@sha256:...`).
 pub fn parse_image_repo_tag(image: str) -> (str, str) {
@@ -1116,9 +1125,13 @@ pub fn create_volume(sock_path: str, name: str, labels_json: str) -> str needs {
     post_checked(sock_path, "/volumes/create", try { b.to_str()? } catch { _ => "{}" })
 }
 
-pub fn remove_volume(sock_path: str, name: str) needs { std.sys.Net } {
-    let _ = try { let _ = delete_req(sock_path, "/volumes/${url_encode_segment(name)}")? } catch { _ => () }
+/// Returns whether it is gone for sure.
+pub fn remove_volume(sock_path: str, name: str) -> bool needs { std.sys.Net } {
+    is_gone(try { delete_req(sock_path, "/volumes/${url_encode_segment(name)}")?.status } catch { _ => 0u64 })
 }
+
+/// What Docker answers when it deleted something, or when there is nothing to delete. 0: no answer
+pub fn is_gone(status: u64) -> bool { (status >= 200u64 && status < 300u64) || status == 404u64 }
 
 /// POST a body to Docker. Returns an error text, empty on success.
 pub fn post_checked(sock_path: str, path: str, body: str) -> str needs { std.sys.Net } {
@@ -1311,17 +1324,40 @@ pub fn states_of_all(sock_path: str) -> Option<Vec<(str, str)>> needs { std.sys.
     .Some(out)
 }
 
+/// Is this one of the containers that DDD makes for its own work? The name alone does not say so: service "worker" of a
+/// project called "ddd" is `ddd-worker-1`.
+pub fn is_worker(c: view std.json.Value) -> bool {
+    let labelled = match c.get_view("Labels") { .Some(l) => get_jstr(l, "ddd.worker") == "true", .None => false }
+    if !labelled { return false }
+    let .Some(names) = c.get_view("Names") else { return false }
+    for i in 0u64..names.len() {
+        let name = match names.at_view(i) { .Some(n) => n.as_str() ?? "", .None => "" }
+        if name.starts_with("/ddd-worker-") || name.starts_with("ddd-worker-") { return true }
+    }
+    false
+}
+
+/// Is this a volume that DDD made for a moment, by its name and by its label?
+pub fn is_worker_volume(v: view std.json.Value) -> bool {
+    let name = get_jstr(v, "Name")
+    (name.starts_with(TRY_VOLUME_PREFIX) || name.starts_with(DUMP_VOLUME_PREFIX)) && !owner_of(v).is_empty()
+}
+
 /// Does a worker run that is not one of `own`? Right after its command was killed, Docker still says that this one runs.
-/// One that has ended harms nobody, and it can stay for as long as the container of its command runs.
+/// One that has ended harms nobody, and it can stay for as long as the container of its command runs. Without an id of its
+/// own, DDD does not know whose they are, so all of them count.
 pub fn others_have_workers(sock_path: str, own: str) -> bool needs { std.sys.Net } {
     let all = try { get_json(sock_path, "/containers/json?all=1")? } catch { _ => return true }
     for i in 0u64..all.len() {
         let .Some(c) = all.at_view(i) else { continue }
-        let name = match c.get_view("Names") { .Some(n) => match n.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }, .None => "" }
-        let has_ended = ["exited", "dead", "created"].to_vec().contains(get_jstr(c, "State"))
-        if name.starts_with("/ddd-worker-") && !has_ended && owner_of(c) != own { return true }
+        if works_for_another(c, own) { return true }
     }
     false
+}
+
+pub fn works_for_another(c: view std.json.Value, own: str) -> bool {
+    let has_ended = ["exited", "dead", "created"].to_vec().contains(get_jstr(c, "State"))
+    is_worker(c) && !has_ended && (own.is_empty() || owner_of(c) != own)
 }
 
 /// Remove any orphaned `ddd-worker-*` containers. Returns how many. `own`: the id of the container DDD runs in, at its
@@ -1338,23 +1374,7 @@ pub fn cleanup_orphans(sock_path: str, own: str) -> u64 needs { std.sys.Net, std
             while i < items.len() {
                 let c = items[i]
                 let id = get_jstr(c, "Id")
-                let is_worker = false
-                if c.get_view("Names") is .Some(names_v) {
-                    match names_v {
-                        std.json.Value.List { items: nitems } => {
-                            let j: u64 = 0u64
-                            while j < nitems.len() {
-                                let n = nitems[j].as_str() ?? ""
-                                if n.starts_with("/ddd-worker-") || n.starts_with("ddd-worker-") {
-                                    is_worker = true
-                                }
-                                j = j + 1u64
-                            }
-                        }
-                        _ => ()
-                    }
-                }
-                if is_worker && !id.is_empty() && !is_owner_at_work(owner_of(c), own, states) {
+                if is_worker(c) && !id.is_empty() && !is_owner_at_work(owner_of(c), own, states) {
                     remove_helper(sock_path, id)
                     removed_containers = removed_containers + 1u64
                 }
@@ -1370,9 +1390,7 @@ pub fn cleanup_orphans(sock_path: str, own: str) -> u64 needs { std.sys.Net, std
     if vols.get_view("Volumes") is .Some(vv) {
         for i in 0u64..vv.len() {
             if vv.at_view(i) is .Some(v) {
-                let name = get_jstr(v, "Name")
-                let is_try = name.starts_with(TRY_VOLUME_PREFIX) && !owner_of(v).is_empty()
-                if (is_try || name.starts_with(DUMP_VOLUME_PREFIX)) && !is_owner_at_work(owner_of(v), own, states) { remove_volume(sock_path, name) }
+                if is_worker_volume(v) && !is_owner_at_work(owner_of(v), own, states) { let _ = remove_volume(sock_path, get_jstr(v, "Name")) }
             }
         }
     }
