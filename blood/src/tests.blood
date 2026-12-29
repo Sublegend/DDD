@@ -252,16 +252,16 @@ test "retention_counts_only_complete_full_backups" {
         assert ddd.state.save_job_titles(root, titles)
         assert (try { ddd.state.load_job_titles(root).get_str("app_1000.tar.gz")? == "Nightly" } catch { _ => false })
         assert !(try { ddd.state.load_job_titles(root).get_str("deleted_long_ago.tar.gz")?; true } catch { _ => false })
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "another").is_empty()
+        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "another").deleted.is_empty()
         assert !(try { ddd.state.load_scopes(root).get_str("deleted_long_ago.tar.gz")?; true } catch { _ => false })
 
         // Two full ones stay (7, 4). Partials newer than those stay (9, 8, but at most two); older ones go.
-        let deleted = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(2u64), ddd.zones.Zone.utc(), "sch")
+        let deleted = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(2u64), ddd.zones.Zone.utc(), "sch").deleted
         assert deleted.len() == 4u64
         for n in ["0", "1", "2", "5"] { assert deleted.contains("app_100${n}.tar.gz") }
 
         // Failing for a while must never eat the last good backup.
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch").len() == 2u64
+        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch").deleted.len() == 2u64
         assert std.sys.Fs.exists("${root}/app_1007.tar.gz")?
         assert std.sys.Fs.exists("${root}/app_1003.tar.gz")?
     }
@@ -1635,6 +1635,121 @@ test "corrupt_schedules_file_is_kept_aside" {
     }
 }
 
+test "a_file_that_cannot_be_read_is_not_taken_for_an_empty_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_unread")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let web = ddd.state.ContainerSettings { target: "container:web", pre_exec: "flush" }
+        // Nothing was ever set: that is no problem.
+        assert ddd.state.read_schedules(root) is .Ok(_) && ddd.state.read_settings(root) is .Ok(_) && ddd.state.read_container_settings(root) is .Ok(_) && ddd.state.read_brought_back(root) is .Ok(_)
+        assert ddd.state.unread_problems(root).is_empty() && ddd.state.config_problem(root).is_empty()
+
+        // A folder in the place of the file: it is there, and reading it fails.
+        for file in [ddd.state.SCHEDULES, ddd.state.SETTINGS, ddd.state.CONTAINER_SETTINGS, ddd.state.BROUGHT_BACK, ddd.state.MADE_BY, ddd.state.CHECKS] { std.sys.Fs.make_dir_all("${root}/.ddd/${file}")? }
+        assert ddd.state.unread_problems(root).len() == 6u64
+        assert !ddd.state.save_schedules(root, []) && !ddd.state.save_settings(root, ddd.state.AppSettings {}) && !ddd.state.save_all_container_settings(root, [])
+        assert !ddd.state.save_made_by(root, Map.new<str, str>()) && !ddd.state.save_checks(root, Map.new<str, str>()) && !ddd.state.save_brought_back(root, Map.new<str, str>())
+        assert ddd.state.save_container_settings(root, web).contains("cannot be read")
+        assert ddd.state.change_container_settings(root, ddd.state.SettingsChange { target: "container:web", quiesce_mode: .Some("stop") }).contains("cannot be read")
+        assert ddd.state.change_jobs_on_disk(root, ddd.state.JobChange { delete: "x" }) == (true, false)
+        assert std.sys.Fs.stat("${root}/.ddd/${ddd.state.CONTAINER_SETTINGS}")?.kind is std.sys.FileKind.Dir
+
+        // No backup is made that leaves out the commands and exceptions of the user.
+        let me = ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }
+        let r = ddd.orchestrator.backup_container_with_options("${root}/no.sock", me, root, "web", ddd.orchestrator.BackupOptions.full(6u8, ""))
+        assert !r.ok && r.error.contains("container_settings.json")
+    }
+}
+
+test "a_damaged_file_is_kept_aside_until_somebody_decides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_damaged_state")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/.ddd")?
+        let files = [ddd.state.SETTINGS, ddd.state.CONTAINER_SETTINGS, ddd.state.BROUGHT_BACK]
+        for file in files { std.sys.write_text("${root}/.ddd/${file}", "[{\"half")? }
+        // The second look finds no file, and must not take that for nothing set.
+        for _ in 0u64..2u64 {
+            assert ddd.state.read_settings(root) is .Err(u) && u.aside
+            assert ddd.state.read_container_settings(root) is .Err(c) && c.aside
+            assert ddd.state.read_brought_back(root) is .Err(b) && b.aside
+            assert ddd.state.unread_problems(root).len() == 3u64
+        }
+        for file in files { assert std.sys.Fs.read_text("${root}/.ddd/${file}.damaged")? == "[{\"half" }
+        let web = ddd.state.ContainerSettings { target: "container:web", pre_exec: "flush" }
+        assert ddd.state.save_container_settings(root, web).contains("container_settings.json.damaged") && !ddd.state.save_all_container_settings(root, [web.clone()].to_vec())
+        assert !ddd.state.save_brought_back(root, Map.new<str, str>())
+        // What was in the general settings is safe, so they can be entered anew.
+        assert ddd.state.save_settings(root, ddd.state.AppSettings { default_keep_last: 3u64 }) && ddd.state.load_settings(root).default_keep_last == 3u64
+        assert std.sys.Fs.exists("${root}/.ddd/settings.json.damaged")?
+        // Without the damaged file it begins with nothing.
+        std.sys.Fs.remove("${root}/.ddd/container_settings.json.damaged")?
+        assert ddd.state.save_container_settings(root, web).is_empty() && ddd.state.load_container_settings(root)[0u64].pre_exec == "flush"
+    }
+}
+
+test "what_could_not_be_read_at_the_start_is_read_later_and_never_overwritten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_unread_start")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let files = [ddd.state.SCHEDULES, ddd.state.SETTINGS, ddd.state.MADE_BY]
+        for file in files { std.sys.Fs.make_dir_all("${root}/.ddd/${file}")? }
+        let st = ddd.state.AppState.empty()
+        ddd.state.load_saved(mut st, root)
+        assert st.unread.len() == 3u64 && st.can_save(root)
+        for file in files { std.sys.Fs.remove_tree("${root}/.ddd/${file}")? }
+        std.sys.write_text("${root}/web_100.tar.gz", "x")?
+        let made = Map.new<str, str>()
+        made.insert("web_100.tar.gz", "a")
+        assert ddd.state.save_made_by(root, made) && ddd.state.save_settings(root, ddd.state.AppSettings { offsite_delete: "follow" })
+        assert ddd.state.save_schedules(root, [ddd.state.ScheduleItem { id: "a", target_kind: "container", target_name: "web", schedule: "6h" }].to_vec())
+        // The files are back, but memory still knows nothing of them.
+        for file in files { assert !st.may_save(root, file) }
+        ddd.state.load_unread(mut st, root)
+        assert st.unread.is_empty() && st.schedules.len() == 1u64 && st.settings.offsite_delete == "follow" && st.made_by.contains_str("web_100.tar.gz")
+        for file in files { assert st.may_save(root, file) }
+    }
+}
+
+test "nothing_is_deleted_while_it_is_not_known_what_has_to_stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_unread_rules")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        retention_folder(root, ["app_100.tar.gz", "app_200.tar.gz"].to_vec())?
+        for file in [ddd.state.BROUGHT_BACK, ddd.state.MADE_BY] {
+            let path = "${root}/.ddd/${file}"
+            let before = try { std.sys.Fs.read_text(path)? } catch { _ => "[]" }
+            std.sys.write_text(path, "{")?
+            for _ in 0u64..2u64 {
+                let r = keep_one(root)
+                assert r.deleted.is_empty() && r.kept_all.contains(file)
+            }
+            std.sys.Fs.remove("${path}.damaged")?
+            std.sys.write_text(path, before)?
+        }
+        assert keep_one(root).deleted == ["app_100.tar.gz"].to_vec()
+    }
+}
+
+/// Backups of the container "app" that the job "sch" made, with the time from their names.
+fn retention_folder(root: str, names: Vec<str>) needs { std.sys.Fs, std.os.Libc, ddd.posix.PosixPerm } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/.ddd")?
+    let (scopes, made) = (Map.new<str, str>(), Map.new<str, str>())
+    for n in names {
+        std.sys.write_text("${root}/${n}", "x")?
+        ddd.posix.set_mtime("${root}/${n}", try { std.num.parse_u64(ddd.changes.time_in_name(n))? } catch { _ => 50u64 })
+        scopes.insert(n.clone(), "full")
+        made.insert(n.clone(), "sch")
+    }
+    assert ddd.state.save_scopes(root, scopes) && ddd.state.save_made_by(root, made)
+}
+
+fn keep_one(root: str) -> ddd.state.Pruned needs { std.sys.Fs } { ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch") }
+
 /// A golden record for the restore tests: one service on two networks with settings that need care.
 fn careful_record() -> str {
     r#"{"identity":{"name":"shop-web-1","hostname":"webhost"},"image":{"name":"alpine:3.19","digest":""},"stack":{"stack_name":"shop","service_name":"web","depends_on":[{"service":"db","condition":"service_healthy"},{"service":"gone","condition":"service_started"}]},"config":{"env":["GREETING=a$b","PATH=/bin","MULTI=x=y","COMPOSE_FILE=/evil.yml","TOKEN=***REDACTED***"],"image_env":["PATH=/bin"],"cmd":["sh"],"entrypoint":[],"labels":{"note":"costs $NOW","com.docker.compose.project":"shop","from.image":"1"},"image_labels":{"from.image":"1"}},"host_config":{"restart_policy":"no","docker":{"ReadonlyRootfs":true,"Memory":100663296,"NanoCpus":1500000000,"Tmpfs":{"/scratch":"size=8m"},"LogConfig":{"Type":"json-file","Config":{"max-size":"1m"}},"Ulimits":[{"Name":"nofile","Soft":1,"Hard":2}],"PidMode":"container:abc"},"ports":[{"container_port":"80/tcp","host_ip":"127.0.0.1","host_port":"8088"},{"container_port":"80/tcp","host_ip":"","host_port":"9099"}],"mounts":[{"type":"volume","source":"files","destination":"/etc/app.conf","read_only":true,"subpath":"app.conf"}]},"networks":{"shop_default":{"Aliases":["web","0123456789ab"]},"shop_edge":{"Aliases":["shopfront"]}}}"#
@@ -2990,10 +3105,10 @@ test "a_full_backup_stays_while_small_ones_build_on_it" {
         assert items[0u64].base == "app_200.tar.gz" && items[1u64].needed_by[0u64] == "app_250~200.tar.gz"
 
         // Only the newest weekly one is to be kept, but the older one is still needed.
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly").is_empty()
-        let gone = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "daily")
+        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly").deleted.is_empty()
+        let gone = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "daily").deleted
         assert gone.len() == 1u64 && gone[0u64] == "app_150~100.tar.gz"
-        let gone2 = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly")
+        let gone2 = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly").deleted
         assert gone2.len() == 1u64 && gone2[0u64] == "app_100.tar.gz"
 
         let no = ddd.state.delete_backup(root, "app_200.tar.gz", false)
@@ -3407,7 +3522,7 @@ test "the_newest_backup_stays_when_two_are_of_one_second" {
                 std.sys.Clock.sleep(std.time.millis(20i64))
             }
             assert ddd.state.save_scopes(root, scopes)
-            assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "") == [order[0u64].clone()].to_vec()
+            assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "").deleted == [order[0u64].clone()].to_vec()
         }
     }
 }

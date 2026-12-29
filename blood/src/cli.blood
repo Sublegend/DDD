@@ -602,7 +602,8 @@ fn restore(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.
 fn load_here(ctx: ddd.mcp.McpContext, name: str, text: str, only_look: bool) -> str needs { std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
     let dir = ctx.backup_dir.clone()
     let plain = match ddd.config.unpack(name, text) { .Ok(t) => t, .Err(why) => return ddd.config.error_json(why) }
-    let p = match ddd.config.plan(plain, ddd.state.load_schedules(dir), ddd.state.load_container_settings(dir), ddd.state.load_settings(dir), ddd.posix.now_epoch_secs()) { .Ok(x) => move x, .Err(why) => return ddd.config.error_json(why) }
+    let here = match ddd.state.read_container_settings(dir) { .Ok(v) => v.clone(), .Err(u) => return ddd.config.error_json(u.why) }
+    let p = match ddd.config.plan(plain, ddd.state.load_schedules(dir), here, ddd.state.load_settings(dir), ddd.posix.now_epoch_secs()) { .Ok(x) => move x, .Err(why) => return ddd.config.error_json(why) }
     if only_look { return p.json(false) }
     let (ask, answer) = (ddd.config.hand_over_path(dir), ddd.config.answer_path(dir))
     let _ = try { std.sys.Fs.remove(answer)? } catch { _ => () }
@@ -638,6 +639,8 @@ struct Loaded {
 fn config(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, ddd.crypt.Keys } {
     let dir = ctx.backup_dir.clone()
     if a.pos[0u64] == "export" {
+        let lacking = ddd.state.config_problem(dir)
+        if !lacking.is_empty() { complain(lacking); return 1u8 }
         let packed = ddd.config.pack(ddd.config.make(ddd.state.load_schedules(dir), ddd.state.load_container_settings(dir), ddd.state.load_settings(dir), a.secrets, ddd.posix.now_iso_utc()), ddd.posix.now_epoch_secs())
         if !packed.error.is_empty() { complain(packed.error); return 1u8 }
         say(packed.text.trim())

@@ -858,6 +858,8 @@ pub fn bring_back(p: Place, backup_dir: str, name: str, tell: |u64, u64| -> bool
     let todo = match needed_for(name, l.copies, here) { .Ok(v) => move v, .Err(e) => return (move got, e) }
     let all: u64 = 0u64
     for c in todo { all = all + c.size }
+    // What came back is only safe from the rules of its job once that is noted, together with what was noted before.
+    if ddd.state.read_brought_back(backup_dir) is .Err(u) { return (move got, u.why.clone()) }
     let done: u64 = 0u64
     for c in todo {
         let from = done
@@ -865,9 +867,8 @@ pub fn bring_back(p: Place, backup_dir: str, name: str, tell: |u64, u64| -> bool
         if !err.is_empty() { return (move got, err) }
         got.push(c.name.clone())
         // It is the user's now: the job that once made it does not delete it again.
-        let kept = ddd.state.load_brought_back(backup_dir)
-        kept.insert(c.name.clone(), "1")
-        let _ = ddd.state.save_brought_back(backup_dir, kept)
+        let noted = match ddd.state.read_brought_back(backup_dir) { .Ok(kept) => { let all = kept.clone(); all.insert(c.name.clone(), "1"); ddd.state.save_brought_back(backup_dir, all) }, .Err(_) => false }
+        if !noted { return (move got, "${c.name} is back, but that could not be noted. The rules of the job that made it may delete it again") }
         done = done + c.size
     }
     (move got, "")
