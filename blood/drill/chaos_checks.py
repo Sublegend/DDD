@@ -377,7 +377,7 @@ echo never-unpacking
     check("the note is gone and the log says so", not notes() and said()[-1]["ok"] and "old files were put back" in said()[-1]["detail"], said())
 
     # It dies when everything new is in place and some old contents are deleted already: now only forward is right.
-    _, jr = api("POST", "/api/restore/execute", {"archive_filename": arc, "mode": "compose"})
+    _, jr = api("POST", "/api/restore/execute", {"archive_filename": arc, "mode": "compose", "replace_volumes": True})
     done = wait_job(jr["job_id"])
     check("the restore works afterwards and leaves no note", done.get("status") == "done" and not notes(), done)
     dind("stop", "ddd")
@@ -841,7 +841,7 @@ def chaos_used_since():
     check("only those that wait keep a note", sorted(notes()) == ["2.json", "3.json", "6.json", "7.json"], notes())
 
     # The next restore of anything else does not touch them either.
-    again = lambda: wait_job(api("POST", "/api/restore/execute", {"archive_filename": arc, "mode": "compose"})[1]["job_id"])
+    again = lambda: wait_job(api("POST", "/api/restore/execute", {"archive_filename": arc, "mode": "compose", "replace_volumes": True})[1]["job_id"])
     done = again()
     check("a restore does not bring old files back over newer ones, also without a note", done.get("status") == "failed" and ".ddd-previous-" in str(done) and look("since_bare") == ["precious", ".ddd-previous-7", "v"], (done, look("since_bare")))
     check("and leaves the others as they are", look("since_ran")[0] == "precious" and look("since_gone")[0] == "precious" and len(notes()) == 4, notes())
@@ -939,6 +939,76 @@ def chaos_port_in_use():
     done = restore()
     check("the same number for UDP does not", done.get("status") == "done" and look() == "v1", done)
     dind("rm", "-f", "port-app", "port-other")
+
+
+def chaos_guarded_restores():
+    print("\n== Chaos 2l: Restores That Would Cost Something Ask First ==", flush=True)
+    sh_in = lambda vol, script: dind("run", "--rm", "-v", f"{vol}:/data", "alpine:3.19", "sh", "-c", script)
+
+    def back_up(name, **more):
+        _, j = api("POST", "/api/backup/container", {"container": name, "scope": "full", **more})
+        return wait_job(j["job_id"])["archive_name"]
+
+    def restore(arc, mode, **more):
+        code, j = api("POST", "/api/restore/execute", {"archive_filename": arc, "mode": mode, **more})
+        return wait_job(j["job_id"]) if isinstance(j, dict) and j.get("job_id") else {"status": f"refused {code}", "error": str(j)}
+
+    # Files for a compose project go into volumes that somebody may still need.
+    dind("run", "-d", "--init", "--name", "ask-app", "-v", "ask_vol:/data", "alpine:3.19", "sh", "-c", "[ -e /data/v ] || echo v1 > /data/v; sleep infinity")
+    wait("ask-app writes", lambda: dind("exec", "ask-app", "cat", "/data/v") == "v1")
+    arc = back_up("ask-app")
+    dind("exec", "ask-app", "sh", "-c", "echo v2 > /data/v; echo mine > /data/own")
+    dind("stop", "-t", "0", "ask-app")
+    look = lambda: sh_in("ask_vol", "cat /data/v; ls -A /data").split()
+    r = restore(arc, "compose", replace_volumes=True)
+    check("a stopped container of that name stops a compose restore", r["status"] != "done" and "ask-app" in str(r) and look() == ["v2", "own", "v"], (r, look()))
+    check("and it is still there", dind("inspect", "-f", "{{.State.Status}}", "ask-app") == "exited")
+    dind("rm", "-f", "ask-app")
+    r = restore(arc, "compose")
+    check("a compose restore does not replace what a volume holds unasked", r["status"] != "done" and "replace_volumes" in str(r) and look() == ["v2", "own", "v"], (r, look()))
+    r = restore(arc, "compose", replace_volumes=True)
+    check("it does when that is allowed", r["status"] == "done" and look() == ["v1", "v"], (r, look()))
+    dind("volume", "rm", "ask_vol")
+    r = restore(arc, "compose")
+    check("and needs no consent for a new volume", r["status"] == "done" and look() == ["v1", "v"], (r, look()))
+
+    # A folder that was left out holds a name that is not valid UTF-8.
+    odd = "$(printf 'caf\\351')"
+    dind("run", "-d", "--init", "--name", "odd-app", "-v", "odd_vol:/data", "alpine:3.19", "sleep", "infinity")
+    dind("exec", "odd-app", "sh", "-c", f"echo v1 > /data/v; mkdir /data/cache; echo keep > /data/cache/{odd}")
+    api("POST", "/api/container-settings", {"target": "container:odd-app", "leave_out": ["cache/"]})
+    arc = back_up("odd-app")
+    dind("exec", "odd-app", "sh", "-c", "echo v2 > /data/v")
+    dind("rm", "-f", "odd-app")
+    r = restore(arc, "direct")
+    left = sh_in("odd_vol", f"cat /data/v /data/cache/{odd}; ls -A /data").split()
+    check("a folder that was left out comes back whole, odd names and all", r["status"] == "done" and left == ["v1", "keep", "cache", "v"], (r, left))
+    dind("rm", "-f", "odd-app")
+
+    # The same name in a folder that is backed up cannot be stored, so the backup is not complete.
+    dind("run", "-d", "--init", "--name", "gap-app", "-v", "gap_vol:/data", "alpine:3.19", "sleep", "infinity")
+    dind("exec", "gap-app", "sh", "-c", f"echo v1 > /data/v; mkdir /data/sub; echo only-here > /data/sub/{odd}")
+    arc = back_up("gap-app")
+    dind("rm", "-f", "gap-app")
+    look = lambda: sh_in("gap_vol", f"cat /data/v /data/sub/{odd} 2>/dev/null; true").split()
+    r = restore(arc, "direct")
+    check("an incomplete backup does not replace what it misses", r["status"] != "done" and "allow_incomplete" in str(r) and look() == ["v1", "only-here"], (r, look()))
+    r = restore(arc, "direct", allow_incomplete=True)
+    check("unless that is allowed", r["status"] == "done" and look() == ["v1"], (r, look()))
+    dind("rm", "-f", "gap-app")
+
+    # A folder that cannot hold both of two names, as those of Windows
+    fat = on_host("sh", "-c", "dd if=/dev/zero of=/fat.img bs=1M count=16 2>/dev/null && mkfs.vfat /fat.img >/dev/null && mkdir -p /srv/fat && mount -o loop,shortname=mixed /fat.img /srv/fat && echo mounted", check=False)
+    if fat != "mounted":
+        print("  skip  no FAT here to try names that differ only in case", flush=True)
+        return
+    dind("run", "-d", "--init", "--name", "case-app", "-v", "/srv/both:/data", "alpine:3.19", "sleep", "infinity")
+    dind("exec", "case-app", "sh", "-c", "echo upper > /data/Makefile; echo lower > /data/makefile")
+    arc = back_up("case-app")
+    dind("rm", "-f", "case-app")
+    r = restore(arc, "direct", bind_path_overrides=[{"source_path": "/srv/both", "target_host_path": "/srv/fat/app"}])
+    check("two files whose names differ only in case do not become one", r["status"] != "done" and "upper and lower case" in str(r), r)
+    on_host("umount", "/srv/fat", check=False)
 
 
 def chaos_hostile_filesystem(secret_key):
@@ -1219,6 +1289,7 @@ def main():
         chaos_stack_of_old_and_new()
         chaos_nested_undone()
         chaos_command_beside()
+        chaos_guarded_restores()
         chaos_not_a_worker()
         chaos_used_since()
         chaos_answer_lost()

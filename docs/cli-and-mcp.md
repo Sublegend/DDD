@@ -17,6 +17,7 @@ docker exec ddd /ddd unpack <file>                         # take such a file ap
 docker exec ddd /ddd restore <archive>                     # sandbox clone beside the original
 docker exec ddd /ddd restore <archive> --mode direct       # in-place restore under original names
 docker exec ddd /ddd restore <archive> --mode direct --if-one-fails keep  # stack, one service at a time
+docker exec ddd /ddd restore <archive> --mode compose      # only the data, plus a compose file to start yourself (--replace-volumes: also over volumes that hold files)
 docker exec ddd /ddd restore <archive> --file <path>       # restore a single file or folder
 docker exec ddd /ddd restore <archive> --app-folder /srv/app              # relocate app folder
 docker exec ddd /ddd containers                            # stacks and containers, with mounts and settings

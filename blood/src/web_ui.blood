@@ -2776,7 +2776,7 @@ function openRestore(file) {
   if (rs && rs.phase === 'running') { showRestore(); return; }
   const item = state.backups.find(b => b.filename === file);
   if (!item) { toast('That archive is no longer in /backups', 'err'); return; }
-  rs = { file, item, isStack: item.kind === 'stack', phase: 'loading', mode: '', name: '', suffix: '', net: '', netTouched: false, svcOff: new Set(), binds: {}, beside: {}, drives: {}, app: undefined, inside: false, replace: false, dbSource: 'auto', plans: {}, error: '' };
+  rs = { file, item, isStack: item.kind === 'stack', phase: 'loading', mode: '', name: '', suffix: '', net: '', netTouched: false, svcOff: new Set(), binds: {}, beside: {}, drives: {}, app: undefined, inside: false, replace: false, incomplete: false, dbSource: 'auto', plans: {}, error: '' };
   showRestore();
   loadPreflight(rs);
 }
@@ -2863,6 +2863,10 @@ function nameProblem(me) {
 function netProblem(me) {
   return me.isStack && me.mode !== 'direct' && me.net && !NAME_RE.test(me.net) ? 'Use only letters, numbers, “-”, “_” and “.”.' : '';
 }
+
+/* Files that could not be read when the backup was made. In place, the old ones are deleted, so somebody has to agree. */
+const missedOf = me => me.isStack ? picked(me).reduce((n, s) => n + (s.preflight && s.preflight.files_missed || 0), 0) : me.data.preflight.files_missed || 0;
+const askMissed = me => missedOf(me) > 0 && (me.mode === 'direct' || me.replace);
 
 /* Name collisions are shown on the option and the name field, so only the rest become alerts. */
 function restoreAlerts(me) {
@@ -2956,7 +2960,7 @@ function pathProblem(me, p) {
 }
 const badFolder = (me, f) => pathProblem(me, placeOf(me, f));
 /* The words of the server are for its API too. */
-const plainError = t => String(t || '').replace(/or "volume"/g, 'or a Docker volume').replace('Allow replacing them (replace_folders)', 'Tick “Replace”');
+const plainError = t => String(t || '').replace(/or "volume"/g, 'or a Docker volume').replace('Allow replacing them (replace_folders)', 'Tick “Replace”').replace('Allow replacing them (replace_volumes), or restore', 'Restore').replace('allow it (allow_incomplete)', 'tick “Restore it anyway”');
 /* What the last try said about a path, for as long as the path stays the same. */
 const refused = (me, p) => p && me.wrong && me.wrong.paths.includes(p) && !(me.replace && me.wrong.used) ? me.wrong.text : '';
 /* The places of the form that an error names. */
@@ -2989,7 +2993,7 @@ function folderChip(me, f) {
   if (p !== hostPath(f.host)) return ['', 'Another folder than before. DDD checks it before anything changes.'];
   if (f.state === 'missing') return ['ok', 'Does not exist here yet. It will be created.'];
   if (f.state === 'empty') return ['ok', 'Empty here. Ready to be filled.'];
-  if (f.state === 'unknown') return ['warn', 'Could not be checked. Tick “Replace” below if it may hold files.'];
+  if (f.state === 'unknown') return ['warn', 'Could not be checked. DDD tries again before anything changes.'];
   return ['warn', f.state === 'file' ? 'This file already exists here.' : 'Already holds files here. They would be replaced.'];
 }
 function appChip(me) {
@@ -3002,7 +3006,7 @@ function appChip(me) {
   if (g.app_state === 'missing') return ['ok', 'Does not exist here yet. It will be created.'];
   return g.app_state === 'empty' ? ['ok', 'Empty here. Ready to be filled.'] : ['', 'Exists here. Files that are already there are kept.'];
 }
-const blocked = me => placeable(me).filter(f => f.archived && placeOf(me, f) === hostPath(f.host) && ['used', 'file', 'unknown'].includes(f.state));
+const blocked = me => placeable(me).filter(f => f.archived && placeOf(me, f) === hostPath(f.host) && ['used', 'file'].includes(f.state));
 function machineNote(me) {
   const g = guide(me), from = `<strong>${esc(g.source_host || 'another computer')}</strong>`, here = `<strong>${esc(g.this_host || 'this one')}</strong>`;
   if (g.same_host === 'yes') return callout('info', `This backup was made on this computer (${here}). Everything can go back where it was.`);
@@ -3114,7 +3118,7 @@ function renderRestore() {
   const one = !me.isStack;
   html += `<div class="block"><h3 id="modeLbl">${step++}. How to restore</h3><div class="checks" role="radiogroup" aria-labelledby="modeLbl">
     ${radioRow('rmode', 'sandbox', me.mode, 'Boot safe clone', one ? 'Starts a copy with its own volumes. The original is untouched and no host ports are published.' : 'Starts a copy of the stack with its own volumes and network. No host ports are published.')}
-    ${radioRow('rmode', 'compose', me.mode, 'Export compose &amp; data', 'Unpacks volumes and gives you <span class="mono">docker-compose.yml</span> and <span class="mono">.env</span>. Nothing is started.')}
+    ${radioRow('rmode', 'compose', me.mode, 'Export compose &amp; data', 'Unpacks volumes and gives you <span class="mono">docker-compose.yml</span> and <span class="mono">.env</span>. Nothing is started, and volumes that hold files are not replaced.')}
     ${radioRow('rmode', 'direct', me.mode, 'Restore in place', block || (one ? `Starts <span class="mono">${esc(me.orig)}</span> as it was: name, ports, volumes, folders${guide(me).compose_dir ? ' and compose files' : ''}. Contents of volumes that still exist are replaced.` : `Brings back every service as it was: names, ports, volumes, folders${guide(me).compose_dir ? ' and compose files' : ''}. Contents of volumes that still exist are replaced.`), !!block)}
   </div></div>`;
 
@@ -3146,6 +3150,7 @@ function renderRestore() {
     html += `<div class="block field"><label for="rFail">If a service fails${tip('Auto puts the whole stack back when existing data would be replaced. That needs room for the old and the new files at once. “Keep what worked” restores one service after the other.', 'l')}</label><select id="rFail" class="input">${opt('auto', 'Auto (recommended)')}${opt('undo', 'Put everything back')}${opt('keep', 'Keep what worked')}</select></div>`;
   }
   if (me.mode === 'direct' && guide(me).compose_dir && !withApp(me) && !guide(me).app_lost) html += `<p class="hint">The compose files go back to <span class="mono">${esc(hostPath(guide(me).compose_dir))}</span>. Files that are already there are kept.</p>`;
+  if (askMissed(me)) html += `<div class="block"><div class="checks">${checkRow('rIncomplete', '', me.incomplete, 'Restore it anyway, although files are missing', `${plural(missedOf(me), 'item')} could not be read for this backup. What is here of them is deleted`)}</div></div>`;
   setHtml(body, html);
   const label = { sandbox: 'Boot clone', compose: 'Export', direct: 'Restore in place' }[me.mode];
   foot.innerHTML = `${cancel}<button class="btn primary" id="rStart" data-act="start-restore">${label}</button>`;
@@ -3184,11 +3189,11 @@ function updateRestoreLive() {
   });
   if ($('rAppChip')) { const [cls, text] = appChip(me); $('rAppChip').className = 'chip ' + cls; $('rAppChip').textContent = text; $('rApp').classList.toggle('bad', cls === 'err'); }
   const lost = homeless(me), noApp = withApp(me) && !!pathProblem(me, appTo(me) || '?'), bad = noApp ? null : placeable(me).find(f => badFolder(me, f)), drive = drivesOf(me).find(d => driveBad(me, d));
-  const full = me.replace ? [] : blocked(me);
+  const full = me.replace ? [] : blocked(me), unsure = askMissed(me) && !me.incomplete;
   let note = $('rNote');
   if (!note) { note = document.createElement('span'); note.id = 'rNote'; note.className = 'left'; $('dFoot').prepend(note); }
-  note.textContent = noApp ? 'Check the folder of the app' : bad ? 'Check the folder for ' + bad.used_by[0].slice(bad.used_by[0].indexOf(':') + 1) : lost.length ? 'Choose where ' + hostPath(lost[0].host) + ' goes' : drive ? `Enter the ${driveChoice(me, drive).address.trim() ? 'login' : 'address'} of ${drive.name}` : full.length ? (full.length === 1 ? 'A folder is' : full.length + ' folders are') + ' not empty: tick “Replace” or choose another' : '';
-  $('rStart').disabled = !!full.length || !!lost.length || noApp || !!bad || !!drive || !!p || !!np || damaged || (me.isStack && !picked(me).length) || (me.mode === 'direct' && !!directBlock(me));
+  note.textContent = noApp ? 'Check the folder of the app' : bad ? 'Check the folder for ' + bad.used_by[0].slice(bad.used_by[0].indexOf(':') + 1) : lost.length ? 'Choose where ' + hostPath(lost[0].host) + ' goes' : drive ? `Enter the ${driveChoice(me, drive).address.trim() ? 'login' : 'address'} of ${drive.name}` : full.length ? (full.length === 1 ? 'A folder is' : full.length + ' folders are') + ' not empty: tick “Replace” or choose another' : unsure ? 'The backup is incomplete: tick “Restore it anyway” or boot a clone' : '';
+  $('rStart').disabled = !!full.length || unsure || !!lost.length || noApp || !!bad || !!drive || !!p || !!np || damaged || (me.isStack && !picked(me).length) || (me.mode === 'direct' && !!directBlock(me));
 }
 async function startRestore() {
   const me = rs;
@@ -3217,6 +3222,7 @@ async function startRestore() {
           db_source: me.dbSource,
           image_source: me.imageSource || 'auto',
           replace_folders: me.replace,
+          allow_incomplete: me.incomplete,
           start_containers: me.mode !== 'compose'
         })
       : await post('/api/restore/execute', {
@@ -3227,6 +3233,7 @@ async function startRestore() {
           db_source: me.dbSource,
           image_source: me.imageSource || 'auto',
           replace_folders: me.replace,
+          allow_incomplete: me.incomplete,
           bind_path_overrides, ...app
         });
   } catch (e) { res = { ok: false, error: e.message, logs: [] }; }
@@ -4087,7 +4094,8 @@ document.addEventListener('change', e => {
   else if (t.id === 'cfgInput') loadConfigFile(t);
   else if (t.id === 'schKeepHow') showKeep();
   else if (t.dataset.don && rs) { driveChoice(rs, { name: t.dataset.don }).on = t.checked; renderRestore(); }
-  else if (t.id === 'rReplace' && rs) { rs.replace = t.checked; updateRestoreLive(); }
+  else if (t.id === 'rReplace' && rs) { rs.replace = t.checked; if (missedOf(rs)) renderRestore(); else updateRestoreLive(); }
+  else if (t.id === 'rIncomplete' && rs) { rs.incomplete = t.checked; updateRestoreLive(); }
   else if (t.id === 'ownQuiesce' && own) { own.quiesce = t.value; renderOwn(); }
   else if (t.id === 'ownImage' && own) { own.image = t.value; renderOwn(); }
   else if (t.dataset.ownjob && own) { own.jobs[t.dataset.ownjob] = t.checked; }

@@ -1536,6 +1536,8 @@ test "unreadable_file_leaves_a_valid_archive_that_reports_it" {
         assert bres.ok
         assert bres.files_missed == 1u64
         assert bres.warnings[0u64].contains("data/volumes/d/b")
+        let missed = ddd.restore.missed_in(ddd.worker.run_verify_job(bres.archive_path).manifest_json)
+        assert missed.count == 1u64 && missed.paths == ["data/volumes/d/b"].to_vec()
         let scan = ddd.worker.run_verify_job(bres.archive_path)
         assert scan.ok
         assert scan.files_verified == 3u64 // golden record, a, c
@@ -5213,7 +5215,8 @@ test "no_answer_from_docker_is_not_an_unused_folder" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         assert ddd.folders.running_binds("/nonexistent/docker.sock") is .None
         let to = ddd.folders.Planned { service: "web", source: "/srv/a", destination: "/a", is_file: false, has_data: true, place: ddd.folders.Place { host: "/srv/a", as_is: false, note: "" } }
-        assert ddd.folders.check("/nonexistent/docker.sock", ddd.docker_api.SelfMountConfig {}, [to].to_vec(), true) == ddd.folders.NO_LIST
+        let vacant = Vec.new<str>()
+        assert ddd.folders.check("/nonexistent/docker.sock", ddd.docker_api.SelfMountConfig {}, [to].to_vec(), true, mut vacant) == ddd.folders.NO_LIST
     }
 }
 
@@ -6759,6 +6762,324 @@ test "the_readme_explains_incremental_backups_only" {
     }
 }
 
+fn vacant_job(root: str, dest: str) -> ddd.worker.RestoreJobSpec {
+    ddd.worker.RestoreJobSpec { archive_path: "${root}/web.tar.gz", targets: [ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/data", dest_dir: dest.clone(), vacant: true }] }
+}
+
+/// A backup of `${root}/src` in `${root}/web.tar.gz`.
+fn back_up_src(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, std.tasks.Tasks, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let _ = try { std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"web\"}}")? } catch { _ => () }
+    run_test_backup(root, test_job(root, "web", [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/data", kind: "volume" }])).ok
+}
+
+/// Rename a file to a name that is not valid UTF-8, as old programs leave them.
+fn give_odd_name(path: str, dir: str) -> bool needs { std.os.Libc } {
+    provide { std.mem.Arena } {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("${dir}/caf")
+        raw.push_bytes([233u8])
+        try { std.os.Libc.rename_cstr(std.ffi.CStr.from_str(path)?, std.ffi.CStr.from_bytes(raw.view_of())?)? == 0i32 } catch { _ => false }
+    }
+}
+
+fn over_old(root: str, d: str) -> ddd.worker.RestoreJobSpec {
+    ddd.worker.RestoreJobSpec { archive_path: "${root}/web.tar.gz", targets: [ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/data", dest_dir: "${root}/${d}", replace_existing: true, container_path: "/data", left_out: ["cache/"].to_vec() }] }
+}
+
+test "left_out_folders_with_odd_names_come_back_whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_odd_names")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        // The backup has the folder that was left out as an empty one, or, for "full", with a file in it.
+        std.sys.Fs.make_dir_all("${root}/src/cache")?
+        std.sys.write_text("${root}/src/a", "new")?
+        assert back_up_src(root)
+        for d in ["empty", "full", "held"] {
+            std.sys.Fs.make_dir_all("${root}/${d}/cache")?
+            std.sys.write_text("${root}/${d}/a", "old")?
+            std.sys.write_text("${root}/${d}/cache/x", "x")?
+            std.sys.write_text("${root}/${d}/cache/plain", "odd")?
+            assert give_odd_name("${root}/${d}/cache/plain", "${root}/${d}/cache")
+        }
+
+        let res = restore_with(root, over_old(root, "empty"))
+        assert res.ok && res.warnings.is_empty() && res.kept_in.is_empty()
+        assert std.sys.Fs.read_text("${root}/empty/a")? == "new"
+        assert std.sys.Fs.read_text("${root}/empty/cache/x")? == "x"
+        assert std.sys.Fs.list_lossless("${root}/empty/cache")?.invalid.len() == 1u64
+        assert std.sys.Fs.list("${root}/empty")?.len() == 2u64
+
+        // It would have to be merged, which is not possible: noticed while all of the old can still go back.
+        std.sys.write_text("${root}/src/cache/y", "y")?
+        assert back_up_src(root)
+        let no = restore_with(root, over_old(root, "full"))
+        assert !no.ok && !no.stuck && no.error.contains("could not be brought back")
+        assert std.sys.Fs.read_text("${root}/full/a")? == "old"
+        assert !std.sys.Fs.exists("${root}/full/cache/y")?
+        assert std.sys.Fs.list_lossless("${root}/full/cache")?.invalid.len() == 1u64
+        assert std.sys.Fs.list("${root}/full")?.len() == 2u64
+
+        // After the point of no return, it is said where they are, and that is not a mere warning.
+        let previous = ddd.worker.set_aside("${root}/held")?
+        std.sys.write_text("${root}/held/${previous}/.ddd-keep-list", "[{\"path\":\"cache\"}]")?
+        std.sys.Fs.make_dir_all("${root}/held/cache")?
+        assert ddd.worker.can_bring_over("${root}/held", "${root}/held/${previous}")
+        std.sys.write_text("${root}/held/cache/y", "y")?
+        assert !ddd.worker.can_bring_over("${root}/held", "${root}/held/${previous}")
+        let done = restore_with(root, ddd.worker.RestoreJobSpec { archive_path: "", targets: [], finish: [ddd.worker.Aside { dir: "${root}/held", name: previous, keeps: true }] })
+        assert !done.ok && done.kept_in.len() == 1u64
+        assert done.kept_in[0u64].name.starts_with(".ddd-keeping-") && done.error.contains(done.kept_in[0u64].name)
+        assert std.sys.Fs.list_lossless("${root}/held/${done.kept_in[0u64].name}/cache")?.invalid.len() == 1u64
+    }
+}
+
+test "a_container_waits_for_files_that_are_not_in_their_place" {
+    let shared = [
+        ddd.restore.Prepared { source: "data", target: "shop_data", filled: true, kept_in: ".ddd-keeping-1" },
+        ddd.restore.Prepared { source: "host:/srv/media", target: "/srv/media", filled: true, kept_in: ".ddd-keeping-2" },
+        ddd.restore.Prepared { source: "logs", target: "shop_logs", filled: true },
+    ].to_vec()
+    for (source, waits) in [("shop_data", ".ddd-keeping-1"), ("/srv/media", ".ddd-keeping-2"), ("/srv/media/films", ".ddd-keeping-2"), ("/srv", ".ddd-keeping-2"), ("shop_logs", ""), ("/srv/media2", "")] {
+        let why = ddd.restore.held_back(shared, [ddd.golden_record.TargetMount { kind: "volume", source: source.clone(), destination: "/x", read_only: false }].to_vec())
+        if waits.is_empty() { assert why.is_empty() } else { assert why.contains(waits) }
+    }
+}
+
+test "volumes_removed_after_a_failure_are_made_anew" {
+    let shared = [
+        ddd.restore.Prepared { fresh: true, source: "data", target: "shop_data", filled: true },
+        ddd.restore.Prepared { source: "old", target: "shop_old", filled: true },
+        ddd.restore.Prepared { source: "host:/srv/a", target: "/srv/a", filled: true },
+    ].to_vec()
+    ddd.restore.forget_removed(mut shared, ["shop_data", "/srv/a"].to_vec())
+    assert shared.len() == 2u64 && shared[0u64].source == "old" && shared[1u64].source == "host:/srv/a"
+}
+
+test "a_backup_says_which_files_it_missed" {
+    let manifest = "{\"files_missed\":2,\"missed_paths\":[\"data/volumes/d/b\",\"data/volumes/d/c\"]}"
+    let m = ddd.restore.missed_in(manifest)
+    assert m.count == 2u64 && m.paths.len() == 2u64
+    // Backups of earlier versions have only the number.
+    assert ddd.restore.missed_in("{\"files_missed\":3}").count == 3u64 && ddd.restore.missed_in("{}").count == 0u64 && ddd.restore.missed_in("").count == 0u64
+
+    assert ddd.restore.incomplete_error(manifest, true, false).contains("data/volumes/d/b")
+    assert ddd.restore.incomplete_error("{\"files_missed\":3}", true, false).contains("allow_incomplete")
+    for (json, replaces, allowed) in [(manifest.clone(), true, true), (manifest.clone(), false, false), ("{\"files_missed\":0}", true, false), ("{}", true, false)] {
+        assert ddd.restore.incomplete_error(json, replaces, allowed).is_empty()
+    }
+}
+
+test "consent_to_replace_is_asked_for_by_name" {
+    let one = std.json.decode<ddd.restore.RestoreRequest>("{\"archive_filename\":\"a.tar.gz\",\"mode\":\"compose\"}")?
+    assert !one.replace_volumes && !one.allow_incomplete
+    let all = std.json.decode<ddd.restore.StackRestoreRequest>("{\"archive_filename\":\"stack_a.tar\",\"mode\":\"compose\"}")?
+    assert !all.replace_volumes && !all.allow_incomplete
+    let a = test_args("restore a_1.tar.gz --mode compose --replace-volumes --allow-incomplete")
+    assert a.error == "" && a.replace_volumes && a.allow_incomplete
+    let b = test_args("restore a_1.tar.gz --mode compose")
+    assert b.error == "" && !b.replace_volumes && !b.allow_incomplete
+
+    let vols = ["shop_data", "shop_logs"].to_vec()
+    assert ddd.restore.volumes_refusal(vols, ["empty", "empty"].to_vec()).is_empty()
+    let full = ddd.restore.volumes_refusal(vols, ["used", "empty"].to_vec())
+    assert full.contains("'shop_data'") && !full.contains("shop_logs") && full.contains("replace_volumes")
+    // No answer is not an empty volume.
+    assert ddd.restore.volumes_refusal(vols, ["empty", "unknown"].to_vec()).contains("could not be checked")
+}
+
+test "folders_are_looked_at_again_before_they_are_filled" {
+    let busy = [ddd.folders.InUse { path: "/srv/media", name: "plex", writes: true }].to_vec()
+    let hosts = ["/srv/media/films"].to_vec()
+    assert ddd.folders.still_free(busy, hosts, [], []).contains("plex")
+    assert ddd.folders.still_free(busy, ["/srv/media"].to_vec(), ["/srv/media"].to_vec(), []).contains("Nothing was changed")
+    assert ddd.folders.still_free(busy, hosts, hosts, []).is_empty()
+    assert ddd.folders.still_free(busy, hosts, [], ["plex"].to_vec()).is_empty()
+    assert ddd.folders.still_free([], hosts, [], []).is_empty()
+}
+
+test "nothing_is_unpacked_where_files_have_appeared" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_vacant")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/src/a", "new")?
+        assert back_up_src(root)
+
+        std.sys.Fs.make_dir_all("${root}/used")?
+        std.sys.write_text("${root}/used/a", "live")?
+        let no = restore_with(root, vacant_job(root, "${root}/used"))
+        assert !no.ok && no.error.contains("Files have appeared")
+        assert std.sys.Fs.read_text("${root}/used/a")? == "live"
+        assert std.sys.Fs.list("${root}/used")?.len() == 1u64
+
+        std.sys.Fs.make_dir_all("${root}/bare")?
+        assert restore_with(root, vacant_job(root, "${root}/bare")).ok
+        assert std.sys.Fs.read_text("${root}/bare/a")? == "new"
+    }
+}
+
+test "a_folder_nobody_could_look_at_is_not_written_to" {
+    let to = ddd.folders.Planned { service: "web", source: "/srv/a", destination: "/a", is_file: false, has_data: true, place: ddd.folders.Place { host: "/srv/a", as_is: false, note: "" } }
+    for replace in [false, true] {
+        let vacant = Vec.new<str>()
+        assert ddd.folders.refusal(ddd.docker_api.SelfMountConfig {}, [], [], [to.clone()].to_vec(), replace, mut vacant).contains("could not be checked")
+        assert vacant.is_empty()
+    }
+    for (state, fine, free) in [("empty", true, true), ("missing", true, true), ("used", false, false)] {
+        let vacant = Vec.new<str>()
+        let st = ddd.worker.PathState { path: "/srv/a", state: state.clone(), real: "/srv/a" }
+        assert ddd.folders.refusal(ddd.docker_api.SelfMountConfig {}, [st.clone()].to_vec(), [], [to.clone()].to_vec(), false, mut vacant).is_empty() == fine
+        assert vacant.contains("/srv/a") == free
+        assert ddd.folders.refusal(ddd.docker_api.SelfMountConfig {}, [st].to_vec(), [], [to.clone()].to_vec(), true, mut vacant).is_empty()
+    }
+}
+
+test "names_that_differ_only_in_case_do_not_replace_each_other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_case")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        // Made by hand, because the folder the tests run in may not be able to hold both.
+        let tar = std.bytes.Bytes.new()
+        for (name, text) in [("Makefile", "upper"), ("makefile", "lower")] {
+            tar.push_bytes(ddd.tar_gzip.build_entry_header("containers/${name}", 420u32, 0u32, 0u32, text.len(), 0u64, 48u8, "").view_of())
+            tar.push_str(text)
+            tar.push_bytes([0u8; 507])
+        }
+        tar.push_bytes([0u8; 1024])
+        std.sys.Fs.write("${root}/stack_x.tar", tar.view_of().to_vec())?
+        std.sys.write_text("${root}/Probe", "")?
+        let same = std.sys.Fs.exists("${root}/probe")?
+        assert ddd.tar_gzip.other_spelling(root, "probe") == if same { "Probe" } else { "" }
+        assert ddd.tar_gzip.other_spelling(root, "Probe").is_empty() && ddd.tar_gzip.other_spelling(root, "none").is_empty()
+
+        let scan = ddd.tar_gzip.scan_or_extract_archive("${root}/stack_x.tar", [ddd.tar_gzip.ExtractTarget { arc_prefix: "containers", dest_dir: "${root}/out", vacant: true }], false, false)
+        if same {
+            assert !scan.ok && scan.error.contains("upper and lower case")
+        } else {
+            assert std.sys.Fs.read_text("${root}/out/Makefile")? == "upper" && std.sys.Fs.read_text("${root}/out/makefile")? == "lower"
+        }
+        // Where both are there, neither is another spelling.
+        if !same {
+            std.sys.write_text("${root}/probe", "")?
+            assert ddd.tar_gzip.other_spelling(root, "probe").is_empty()
+        }
+    }
+}
+
+/// A disk that does not tell upper and lower case apart: a name also leads to what is there under another spelling.
+layer CaseBlind: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let dir = ddd.posix.parent_dir(path)
+        let there = path.clone()
+        if !dir.is_empty() && !std.sys.Fs.exists(path)? {
+            let entries = try { std.sys.Fs.list("${dir}/")? } catch { std.sys.IoError { .. } => [] }
+            for e in entries { if std.text.lower("${dir}/${e.name}") == std.text.lower(path) { there = "${dir}/${e.name}" } }
+        }
+        std.sys.Fs.stat(there)?
+    }
+    ..
+}
+
+/// Unpack `entries` into `out` on such a disk. A path that ends in "/" is a folder, and one with "->" is a link.
+fn unpack_case_blind(root: str, out: str, entries: Vec<str>) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let tar = std.bytes.Bytes.new()
+    for e in entries {
+        let parts = e.split("->")
+        let path = "containers/${parts[0u64]}"
+        if parts.len() > 1u64 {
+            tar.push_bytes(ddd.tar_gzip.build_entry_header(path, 511u32, 0u32, 0u32, 0u64, 0u64, 50u8, parts[1u64]).view_of())
+        } else if e.ends_with("/") {
+            tar.push_bytes(ddd.tar_gzip.build_entry_header(path, 493u32, 0u32, 0u32, 0u64, 0u64, 53u8, "").view_of())
+        } else {
+            tar.push_bytes(ddd.tar_gzip.build_entry_header(path, 420u32, 0u32, 0u32, 4u64, 0u64, 48u8, "").view_of())
+            tar.push_str("text")
+            tar.push_bytes([0u8; 508])
+        }
+    }
+    tar.push_bytes([0u8; 1024])
+    let _ = try { std.sys.Fs.write("${root}/blind.tar", tar.view_of().to_vec())? } catch { _ => () }
+    // Neither replaced nor known to be empty: whose files these are must not matter.
+    provide { CaseBlind } {
+        ddd.tar_gzip.scan_or_extract_archive("${root}/blind.tar", [ddd.tar_gzip.ExtractTarget { arc_prefix: "containers", dest_dir: out.clone() }], false, false)
+    }
+}
+
+test "nothing_that_differs_only_in_case_is_lost_on_a_disk_that_cannot_tell" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_blind")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let n: u64 = 0u64
+        let bad = Vec.new<str>()
+        for (what, entries) in [
+            ("the same file in two folders", ["App/a", "app/a"].to_vec()),
+            ("other files in two folders", ["App/a", "app/b"].to_vec()),
+            ("two folders by themselves", ["App/", "app/"].to_vec()),
+            ("a folder further up", ["x/App/y/a", "x/app/y/a"].to_vec()),
+            ("two files", ["x/Makefile", "x/makefile"].to_vec()),
+            ("a file and a folder", ["foo", "Foo/a"].to_vec()),
+            ("a file and a link", ["README", "readme->a"].to_vec()),
+            ("a folder and a link", ["App/a", "app->a"].to_vec()),
+            ("two links", ["Now->a", "now->b"].to_vec()),
+        ] {
+            n = n + 1u64
+            let scan = unpack_case_blind(root, "${root}/out${n}", entries)
+            if scan.ok || !scan.error.contains("differ only in upper and lower case") { bad.push("${what}: ${scan.error}") }
+        }
+        assert std.text.join(bad, "; ") == ""
+        // The way back into a folder is the same folder, and names that are alike in no other way are fine.
+        let fine = unpack_case_blind(root, "${root}/fine", ["App/", "App/a", "b/c", "App/d/e", "App/f", "now->App", "App/link->a"].to_vec())
+        assert !fine.error.contains("upper and lower") && fine.warnings.is_empty()
+        for f in ["App/a", "b/c", "App/d/e", "App/f"] { assert std.sys.Fs.read_text("${root}/fine/${f}")? == "text" }
+        assert std.sys.Fs.read_link("${root}/fine/App/link")? == "a"
+    }
+}
+
+test "a_small_backup_does_not_replace_a_file_of_its_full_one_that_differs_in_case" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_blind_base")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/src/Makefile", "upper")?
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"app\"}}")?
+        let mount = ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }
+        let full_job = test_job(root, "full", [mount.clone()])
+        full_job.index_path = "${root}/idx"
+        let full = run_test_backup(root, full_job)
+        assert full.ok
+        std.sys.write_text("${root}/src/other", "new")?
+        for name in ["same", "clash"] {
+            if name == "clash" { std.sys.write_text("${root}/src/makefile", "lower")? }
+            let job = test_job(root, name, [mount.clone()])
+            job.base_archive = "full.tar.gz"
+            job.base_sha256 = full.archive_sha256.clone()
+            job.base_index = "${root}/idx"
+            job.base_started_ns = full.started_ns + 3600000000000i64
+            let small = run_test_backup(root, job)
+            assert small.ok && small.base_files == 1u64
+            let res = provide { CaseBlind } {
+                restore_with(root, ddd.worker.RestoreJobSpec { archive_path: "${root}/${name}.tar.gz", base_path: "${root}/full.tar.gz", targets: [ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/d", dest_dir: "${root}/${name}" }] })
+            }
+            assert res.ok == (name == "same")
+            if !res.ok { assert res.error.contains("differ only in upper and lower case") }
+            assert std.sys.Fs.read_text("${root}/${name}/Makefile")? == "upper"
+        }
+    }
+}
+
+test "an_incomplete_backup_may_go_where_nothing_old_is_replaced" {
+    for (original, live, volumes, folders, replaces) in [
+        (true, true, false, false, true), // in place
+        (true, false, false, false, false), // compose: volumes and folders that hold files are refused anyway
+        (true, false, true, false, true), (true, false, false, true, true),
+        (false, true, false, false, false), (false, false, true, false, false), (false, true, false, true, true), // a copy
+    ] { assert ddd.restore.replaces_old(original, live, volumes, folders) == replaces }
+}
+
 // ---------------------------------------------------------------- a Docker with one container, made of files
 
 fn docker_file(dir: str, name: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text("${dir}/${name}")? } catch { _ => "" } }
@@ -7687,4 +8008,60 @@ test "a_worker_that_was_not_stopped_is_left_alone" {
     assert lost.is_at_work(false)
     // The result is the last thing it prints.
     assert !lost.is_at_work(true) && !ddd.restore.WorkerEnd {}.is_at_work(false)
+}
+
+fn note_at(path: str) -> ddd.restore.HalfDone needs { std.sys.Fs } {
+    try { std.json.decode<ddd.restore.HalfDone>(std.sys.Fs.read_text(path)?)? } catch { _ => ddd.restore.HalfDone { target: "unreadable", archive: "", live: false, binds: [], folders: [], created: [] } }
+}
+
+test "an_old_file_that_comes_back_is_not_replaced_unasked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_came_back")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/src/app.conf", "new")?
+        assert back_up_src(root)
+        // An earlier restore was cut off right after it had set the file aside, so there seemed to be none.
+        std.sys.Fs.make_dir_all("${root}/etc")?
+        std.sys.write_text("${root}/etc/.ddd-file-old-app.conf", "mine")?
+        std.sys.write_text("${root}/note.json", std.json.encode(ddd.restore.HalfDone { target: "web", archive: "web.tar.gz", live: false, binds: [], folders: [], created: [], tracked: true }))?
+        let job = ddd.worker.RestoreJobSpec { archive_path: "${root}/web.tar.gz", note: "${root}/note.json", targets: [ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/data/app.conf", dest_dir: "${root}/etc/app.conf", single_file: true, vacant: true }] }
+        let no = restore_with(root, job)
+        assert !no.ok && !no.stuck && no.error.contains("Files have appeared")
+        assert std.sys.Fs.read_text("${root}/etc/app.conf")? == "mine"
+        assert std.sys.Fs.list("${root}/etc")?.len() == 1u64
+        // Nothing of this restore has to be undone.
+        assert note_at("${root}/note.json").is_untouched()
+        // With consent it is replaced.
+        job.targets[0u64].vacant = false
+        assert restore_with(root, job).ok
+        assert std.sys.Fs.read_text("${root}/etc/app.conf")? == "new"
+    }
+}
+
+test "a_folder_is_not_ended_while_excluded_files_wait_beside_it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_not_ended")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let finish = Vec.new<ddd.worker.Aside>()
+        for d in ["stuck", "fine"] {
+            std.sys.Fs.make_dir_all("${root}/${d}/cache")?
+            std.sys.write_text("${root}/${d}/cache/x", "x")?
+            std.sys.write_text("${root}/${d}/cache/plain", "odd")?
+            if d == "stuck" { assert give_odd_name("${root}/${d}/cache/plain", "${root}/${d}/cache") }
+            let previous = ddd.worker.set_aside("${root}/${d}")?
+            std.sys.write_text("${root}/${d}/${previous}/.ddd-keep-list", "[{\"path\":\"cache\"}]")?
+            // The backup has files in the same folder, so the two would have to be merged.
+            std.sys.Fs.make_dir_all("${root}/${d}/cache")?
+            std.sys.write_text("${root}/${d}/cache/y", "y")?
+            finish.push(ddd.worker.Aside { dir: "${root}/${d}", name: previous, keeps: true })
+        }
+        std.sys.write_text("${root}/note.json", std.json.encode(ddd.restore.HalfDone { target: "web", archive: "", live: false, binds: [], folders: [], created: [], tracked: true, begun: true }))?
+        let res = restore_with(root, ddd.worker.RestoreJobSpec { archive_path: "", targets: [], finish: finish, note: "${root}/note.json" })
+        assert !res.ok && res.kept_in.len() == 1u64 && res.kept_in[0u64].dir == "${root}/stuck"
+        assert note_at("${root}/note.json").ended == ["${root}/fine"].to_vec()
+        assert std.sys.Fs.read_text("${root}/fine/cache/x")? == "x" && std.sys.Fs.read_text("${root}/fine/cache/y")? == "y"
+    }
 }
