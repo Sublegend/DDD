@@ -3,6 +3,7 @@ namespace ddd.docker_api;
 pub struct HttpResponse {
     status: u64,
     body: std.bytes.Bytes,
+    head: str = "",
 }
 
 pub struct ExecResult {
@@ -177,7 +178,7 @@ fn read_response(move raw: std.bytes.Bytes) -> HttpResponse {
         b.push_bytes(body_slice)
         move b
     }
-    HttpResponse { status: status, body: move body }
+    HttpResponse { status: status, body: move body, head: hdr_str }
 }
 
 /// How many seconds Docker may say nothing before DDD gives up, so that a stuck call does not hold a job for ever.
@@ -898,6 +899,26 @@ pub fn stop_container(sock_path: str, id: str, timeout_s: u64) -> str needs { st
 
 pub fn pause_container(sock_path: str, id: str) -> str needs { std.sys.Net } {
     container_action(sock_path, id, "pause")
+}
+
+/// How many bytes a file in a container has, from the header of Docker's answer about it. None: Docker did not say.
+pub fn stat_size(head: str) -> Option<u64> {
+    for line in head.split("\r\n") {
+        let (name, value) = try { let h = line.split_once(":")?; (h.before.clone(), h.after.trim()) } catch { _ => continue }
+        if ddd.golden_record.ascii_lower(name) != "x-docker-container-path-stat" { continue }
+        let raw: [u8] = value
+        let v = try { std.json.Value.parse(std.text.from_utf8_slice(std.enc.base64_decode_vec(raw, std.enc.Base64.Standard)?)?)? } catch { _ => return .None }
+        return match v.get_view("size") { .Some(n) => n.as_u64(), .None => .None }
+    }
+    .None
+}
+
+/// Is there a file with something in it at this path of a container? Whether it runs does not matter. It counts as there
+/// when Docker cannot tell.
+pub fn has_filled_file(sock_path: str, id: str, path: str) -> bool needs { std.sys.Net } {
+    let r = try { http_request(sock_path, "HEAD", "/containers/${url_encode_segment(id)}/archive?path=${url_encode_segment(path)}", "")? } catch { _ => return true }
+    if r.status == 404u64 { return false }
+    match stat_size(r.head) { .Some(n) => n > 0u64, .None => true }
 }
 
 /// Is there nothing left to undo? A container can stop, be deleted or be started by someone else during its backup.

@@ -36,7 +36,8 @@ pub struct BackupJobSpec {
     ddd_version: str = "",
     compression_level: u8 = 6u8,
     freeze: str = "",     // SQLite files: "" are safe already | "ask" to pause the container for them | "report" them
-    freeze_dir: str = "",
+    freeze_dir: str = "", // where the worker and DDD leave notes for each other while the container is held
+    held: bool = false,   // the container stands still for all of the copy: ask at the end whether it really did
     index_path: str = "",      // where to note the files of a full backup
     base_archive: str = "",    // the full backup that already holds the files that did not change
     base_member: str = "",     // the archive inside it, when it is a stack bundle
@@ -82,6 +83,7 @@ pub struct BackupWorkerOutput {
     sqlite_frozen: bool = false,
     frozen_ms: u64 = 0u64,
     freeze_error: str = "",
+    held_error: str = "", // why the files are not of one moment, although the container was to stand still
     started_ns: i64 = 0i64,
     indexed: bool = false,
     base_files: u64 = 0u64, // listed, but only in the full backup this one builds on
@@ -393,16 +395,21 @@ fn looks_like_sqlite(name: str, all: Vec<str>) -> bool {
     false
 }
 
-pub fn is_sqlite(path: str) -> bool needs { std.sys.Fs } {
+pub fn is_sqlite(path: str) -> bool needs { std.sys.Fs } { !(sqlite_wal(path) is .None) }
+
+/// Whether a database keeps what is new in a file of its own, `-wal`. None: the file is no SQLite database.
+pub fn sqlite_wal(path: str) -> Option<bool> needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
-        if !(std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.File) { return false }
-        let b = std.bytes.Bytes.with_capacity(16u64)
-        while b.len() < 16u64 { if std.sys.Fs.read_some_max(fd, mut b, 16u64 - b.len())? == 0u64 { return false } }
-        b.view_of()[0u64..15u64] == std.bytes.of_str("SQLite format 3").view_of() && b.view_of()[15u64] == 0u8
+        if !(std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.File) { return .None }
+        let b = std.bytes.Bytes.with_capacity(20u64)
+        while b.len() < 20u64 { if std.sys.Fs.read_some_max(fd, mut b, 20u64 - b.len())? == 0u64 { break } }
+        if b.len() < 16u64 || b.view_of()[0u64..15u64] != std.bytes.of_str("SQLite format 3").view_of() || b.view_of()[15u64] != 0u8 { return .None }
+        // The versions of the format that are needed to write and to read it: 1 with a journal, 2 with a WAL.
+        .Some(b.len() == 20u64 && (b.view_of()[18u64] == 2u8 || b.view_of()[19u64] == 2u8))
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => .None
     }
 }
 
@@ -474,20 +481,57 @@ struct FreezeResult {
     found: Vec<str>,
     ms: u64,
     error: str,
+    told: Option<Verdict>, // what DDD saw while the container was paused
 }
 
-fn signal(job: BackupJobSpec, name: str) needs { std.sys.Fs } {
+/// What the worker cannot see: how the container was while its files were copied, and what is in it beside its mounts.
+@derive(std.Json)
+pub struct Verdict {
+    why: str = "",        // empty: it stood still all the time
+    beside: Vec<str> = [], // of the SQLite databases asked about, those with a WAL
+}
+
+/// Leave a note for DDD. It appears with everything in it.
+fn signal(job: BackupJobSpec, name: str, about: Vec<str>) needs { std.sys.Fs } {
+    let path = "${job.freeze_dir}/${name}"
     let _ = try {
-        let fd = std.sys.Fs.open("${job.freeze_dir}/${name}", std.sys.OpenHow.Truncate)?
-        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.make_dir_all(job.freeze_dir)?
+        std.sys.write_text("${path}.new", std.json.encode(about))?
+        std.sys.Fs.rename("${path}.new", path)?
     } catch { std.sys.IoError { .. } => () }
+}
+
+/// Say that the copy is done, and have DDD look at the container before it goes on.
+fn ask_verdict(job: BackupJobSpec, name: str) -> Verdict needs { std.sys.Fs, std.sys.Clock } {
+    signal(job, name, lone_wal(job))
+    for _ in 0u64..12000u64 {
+        // It may be half written.
+        let v: Option<Verdict> = try { .Some(std.json.decode<Verdict>(std.sys.Fs.read_text("${job.freeze_dir}/${name}.verdict")?)?) } catch { _ => .None }
+        if v is .Some(x) { return x.clone() }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    Verdict { why: "nobody could tell whether it stood still", beside: lone_wal(job) }
+}
+
+/// SQLite databases that are mounted as a single file and use a WAL. SQLite puts it beside the file, which is in the
+/// container and not in the mount. By their paths in the container.
+pub fn lone_wal(job: BackupJobSpec) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for m in job.mounts {
+        if m.kind != "volume" && m.kind != "bind" { continue }
+        if !(sqlite_wal(m.source_dir) is .Some(true)) { continue }
+        // Another mount can have it, but copied at the same moment only when nothing ran.
+        let elsewhere = false
+        for o in job.mounts { if job.held && (o.kind == "volume" || o.kind == "bind") && ddd.posix.is_within("${m.container_path}-wal", o.container_path) { elsewhere = true } }
+        if !elsewhere { out.push(m.container_path.clone()) }
+    }
+    out
 }
 
 /// Find the SQLite databases, have the container paused, and copy them aside.
 fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let r = FreezeResult { frozen: Frozen { dbs: [], files: [] }, found: [], ms: 0u64, error: "" }
+    let r = FreezeResult { frozen: Frozen { dbs: [], files: [] }, found: [], ms: 0u64, error: "", told: .None }
     if job.freeze.is_empty() { return r }
-    let _ = try { std.sys.Fs.make_dir_all(job.freeze_dir)? } catch { std.sys.IoError { .. } => () }
     let disk = Vec.new<(str, str, str)>()
     for m in job.mounts {
         if m.kind != "volume" && m.kind != "bind" { continue }
@@ -498,10 +542,10 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         }
     }
     if disk.is_empty() || job.freeze != "ask" {
-        signal(job, "done")
+        signal(job, "done", [])
         return r
     }
-    signal(job, "ask")
+    signal(job, "ask", [])
     let answer = ""
     for _ in 0u64..12000u64 {
         answer = try { std.sys.Fs.read_text("${job.freeze_dir}/go")? } catch { _ => "" }
@@ -510,7 +554,7 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
     }
     if answer != "ok" {
         r.error = if answer.is_empty() { "no answer" } else { answer }
-        signal(job, "done")
+        signal(job, "done", [])
         return r
     }
     let t0 = std.perf.now_ns()
@@ -539,7 +583,10 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         if !r.error.is_empty() { break }
     }
     r.ms = (std.perf.now_ns() - t0) / 1000000u64
-    signal(job, "done")
+    // Copies from before and after somebody else let it go on do not fit together either.
+    let told = ask_verdict(job, "done")
+    if r.error.is_empty() { r.error = told.why.clone() }
+    r.told = .Some(move told)
     if !r.error.is_empty() { r.frozen = Frozen { dbs: [], files: [] } }
     r
 }
@@ -749,6 +796,7 @@ fn build_manifest_json(
     base_files: u64,
     base_bytes: u64,
     left_out: u64,
+    held_error: str,
 ) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(4096u64)
     b.push_str("{\n  \"manifest_version\": \"2.1.0\",\n  \"ddd_version\": ")
@@ -765,7 +813,7 @@ fn build_manifest_json(
     // A backup that leaves something out is not a full one.
     push_jstr(mut b, if job.backup_scope.is_empty() || job.backup_scope == "full" { if left_out > 0u64 { "custom" } else { "full" } } else { job.backup_scope.clone() })
     b.push_str(",\n  \"consistency\": ")
-    push_jstr(mut b, job.consistency)
+    push_jstr(mut b, if held_error.is_empty() { job.consistency.clone() } else { "live" })
     b.push_str(",\n  \"sqlite_files\": ")
     b.push_u64(sqlite.found.len())
     b.push_str(",\n  \"sqlite_frozen\": ")
@@ -901,6 +949,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
     let orig_env = ""
     let misses = Misses { count: 0u64 }
     let ice = freeze_sqlite(job, mut io_buf)
+    let held_error = ""
 
     let write_err = ""
     let write_ok = try {
@@ -964,6 +1013,14 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
             })
         }
 
+        // Everything of the container is copied. Whether it stood still all the time decides what this backup is worth.
+        let told: Option<Verdict> = if job.held { .Some(ask_verdict(job, "copied")) } else { ice.told.clone() }
+        if job.held { if told is .Some(v) { held_error = v.why.clone() } }
+        for path in match told { .Some(v) => v.beside.clone(), .None => lone_wal(job) } {
+            let (folder, name) = ddd.golden_record.split_posix_parent_and_name(path)
+            note_missed(mut misses, mut warnings, "${path} is an SQLite database that is mounted as a single file. What was written to it last can be in ${name}-wal, which is outside of the mount and not in the backup. Mount the folder ${folder} instead of the file")
+        }
+
         // 4. Emit checksums.sha256
         checksums.flush()?
         let listed = writer.add_file_stream_and_hash(checksums.path, "checksums.sha256", 420u32, 0u32, 0u32, mut io_buf)?
@@ -985,6 +1042,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
             base_files,
             base_bytes,
             left_out,
+            held_error,
         )
         let _ = writer.add_bytes_and_hash("backup_manifest.json", mf_buf.view_of(), 420u32, now_s)?
         total_files = total_files + 1u64
@@ -1057,6 +1115,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
         sqlite_files: ice.found.len(),
         sqlite_names: std.text.join(first_few(ice.found, 5u64), ", "),
         sqlite_frozen: !ice.frozen.dbs.is_empty(),
+        held_error: held_error,
         frozen_ms: ice.ms,
         freeze_error: ice.error,
         walk_and_read_ms: non_comp_ms,

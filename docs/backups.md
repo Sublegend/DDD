@@ -45,6 +45,11 @@ DDD chooses the safest strategy each database supports (and you can override it 
 > [!NOTE]
 > Only the container being backed up is paused. If another container writes to the same SQLite file at the same time, that copy can still be damaged.
 
+> [!WARNING]
+> **Mount the folder of an SQLite database, not the single file.** In WAL mode, SQLite keeps the newest changes in a second file beside the database (`app.db-wal`). With `-v /srv/app/app.db:/data/app.db`, that file is inside the container and not in the mount. DDD marks such a backup as incomplete; use `-v /srv/app:/data` instead.
+
+**When something else interferes:** DDD checks that a container it stopped or paused stayed that way until everything was copied. If Compose, Watchtower, or a person started or unpaused it in the meantime, the backup is marked incomplete and says why. A container that keeps restarting is stopped for its backup. Files and folders that exist but cannot be read (no permission, a disconnected network drive) also make a backup incomplete.
+
 ---
 
 ## Archive Format & Verification

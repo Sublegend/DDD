@@ -5237,6 +5237,114 @@ test "a_dumped_data_folder_keeps_what_people_put_there" {
     }
 }
 
+fn state_of(running: str, restarting: str, paused: str, at: str) -> ddd.orchestrator.Seen {
+    ddd.orchestrator.seen_in(try { std.json.Value.parse("{\"State\":{\"Running\":${running},\"Restarting\":${restarting},\"Paused\":${paused},\"StartedAt\":\"${at}\"}}")? } catch { _ => std.json.Value.Null })
+}
+
+test "a_container_that_moved_on_during_its_backup_is_noticed" {
+    let stopped = state_of("false", "false", "false", "t1")
+    let paused = state_of("true", "false", "true", "t1")
+    assert ddd.orchestrator.moved_on(stopped, stopped, false).is_empty() && ddd.orchestrator.moved_on(paused, paused, true).is_empty()
+    assert ddd.orchestrator.moved_on(stopped, state_of("true", "false", "false", "t1"), false) == "it was started"
+    assert ddd.orchestrator.moved_on(stopped, state_of("true", "true", "false", "t1"), false) == "it was started"
+    // It ran for a moment, and has ended again.
+    assert ddd.orchestrator.moved_on(stopped, state_of("false", "false", "false", "t2"), false) == "it was started again"
+    assert ddd.orchestrator.moved_on(paused, state_of("true", "false", "false", "t1"), true) == "it was unpaused"
+    let gone = ddd.orchestrator.seen_in(std.json.Value.parse("{\"message\":\"No such container: x\"}")?)
+    assert ddd.orchestrator.moved_on(stopped, gone, false) == "it was removed"
+    let busy = ddd.orchestrator.seen_in(std.json.Value.parse("{\"message\":\"server error\"}")?)
+    assert !busy.known && !ddd.orchestrator.moved_on(stopped, busy, false).is_empty() && !ddd.orchestrator.moved_on(busy, stopped, false).is_empty()
+}
+
+fn sqlite_file(wal: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("SQLite format 3\u{0}")
+    b.push_bytes([16u8, 0u8])
+    b.push_bytes(if wal { [2u8, 2u8] } else { [1u8, 1u8] })
+    b.push_bytes([0u8; 80])
+    b
+}
+
+test "a_backup_says_when_the_container_did_not_stand_still" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_held")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for d in ["src", "notes"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        std.sys.Fs.write("${root}/src/app.db", sqlite_file(true).view_of().to_vec())?
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"u\"}}")?
+        let job = test_job(root, "u", [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume", container_path: "/data" }])
+        job.freeze_dir = "${root}/notes"
+        job.consistency = "stopped"
+        job.held = true
+        for why in ["", "it was started"] {
+            std.sys.write_text("${root}/notes/copied.verdict", std.json.encode(ddd.worker.Verdict { why: why.clone() }))?
+            let r = run_test_backup(root, job)
+            assert r.ok && r.held_error == why && r.files_missed == 0u64
+            assert ddd.tar_gzip.scan_or_extract_archive(r.archive_path, [], false, false).manifest_json.contains("\"consistency\": \"${if why.is_empty() { "stopped" } else { "live" }}\"")
+        }
+        // The same while only the SQLite files are copied aside
+        job.held = false
+        job.consistency = "live"
+        job.freeze = "ask"
+        std.sys.write_text("${root}/notes/go", "ok")?
+        for why in ["", "it was unpaused"] {
+            std.sys.write_text("${root}/notes/done.verdict", std.json.encode(ddd.worker.Verdict { why: why.clone() }))?
+            let r = run_test_backup(root, job)
+            assert r.ok && r.sqlite_files == 1u64 && r.sqlite_frozen == why.is_empty() && r.freeze_error == why
+            assert ddd.tar_gzip.scan_or_extract_archive(r.archive_path, [], false, false).manifest_json.contains("\"sqlite_frozen\": ${why.is_empty()}")
+        }
+    }
+}
+
+fn stat_head(json: str) -> str {
+    let raw: [u8] = json
+    "HTTP/1.1 200 OK\r\nx-docker-container-path-stat: ${std.enc.base64_str(raw, std.enc.Base64.Standard)}\r\nDate: now"
+}
+
+fn single_file(root: str, name: str) -> ddd.worker.MountSpec {
+    ddd.worker.MountSpec { source_dir: "${root}/${name}", arc_prefix: "data/binds/${name}", kind: "bind", container_path: "/data/${name}" }
+}
+
+test "a_database_mounted_without_its_wal_is_incomplete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_lone")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/notes")?
+        std.sys.Fs.write("${root}/wal.db", sqlite_file(true).view_of().to_vec())?
+        std.sys.Fs.write("${root}/plain.db", sqlite_file(false).view_of().to_vec())?
+        std.sys.write_text("${root}/short.db", "SQLite")?
+        assert ddd.worker.sqlite_wal("${root}/wal.db") is .Some(true) && ddd.worker.sqlite_wal("${root}/plain.db") is .Some(false) && ddd.worker.sqlite_wal("${root}/short.db") is .None
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"u\"}}")?
+        let job = test_job(root, "u", [single_file(root, "wal.db"), single_file(root, "plain.db")])
+        job.freeze_dir = "${root}/notes"
+        job.freeze = "report"
+        // Nobody can look into the container.
+        let r = run_test_backup(root, job)
+        assert r.ok && r.files_missed == 1u64
+        let said = std.text.join(r.warnings, "\n")
+        assert said.contains("/data/wal.db is an SQLite database") && said.contains("Mount the folder /data instead")
+        // DDD looked: there is one, there is none.
+        job.freeze = "ask"
+        std.sys.write_text("${root}/notes/go", "ok")?
+        for beside in [["/data/wal.db"].to_vec(), []] {
+            std.sys.write_text("${root}/notes/done.verdict", std.json.encode(ddd.worker.Verdict { beside: beside.clone() }))?
+            let x = run_test_backup(root, job)
+            assert x.ok && x.sqlite_frozen && x.files_missed == beside.len()
+            assert std.sys.Fs.read_text("${root}/notes/done")? == "[\"/data/wal.db\"]"
+        }
+        // With the folder in the backup as well, and nothing running, the WAL is in it.
+        job.held = true
+        assert ddd.worker.lone_wal(job).len() == 1u64
+        std.sys.Fs.make_dir_all("${root}/data")?
+        job.mounts.push(ddd.worker.MountSpec { source_dir: "${root}/data", arc_prefix: "data/volumes/data", kind: "volume", container_path: "/data" })
+        assert ddd.worker.lone_wal(job).is_empty()
+    }
+    assert ddd.docker_api.stat_size(stat_head("{\"name\":\"a.db-wal\",\"size\":4152,\"mode\":420}")) is .Some(4152u64)
+    assert ddd.docker_api.stat_size(stat_head("{\"name\":\"a.db-wal\",\"size\":0}")) is .Some(0u64) && ddd.docker_api.stat_size("HTTP/1.1 200 OK") is .None
+}
+
 fn plan_of(archived: bool, consistency: str, in_part: bool, source: str) -> ddd.restore.DbPlan {
     let gr = try { std.json.Value.parse(r#"{"database":{"type":"mysql"},"host_config":{"mounts":[{"type":"volume","source":"data","destination":"/var/lib/mysql"}]}}"#)? } catch { _ => std.json.Value.Null }
     let scan = ddd.tar_gzip.scan_failure("")
