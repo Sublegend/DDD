@@ -52,7 +52,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 
 - **S3 testing status:** End-to-end backup + bring-back is tested with **MinIO**. AWS S3, Backblaze B2, and Wasabi completed TLS handshakes without full storage tests; Cloudflare R2 is untested. Test a full upload and bring-back before relying on any provider.
 - **WebDAV testing status:** Tested with **Apache 2.4** (`https://`) and **Nextcloud 35** (`http://`). Hetzner Storage Box, Synology, and others are untested. Only HTTP Basic auth is supported (not Digest). Interrupted WebDAV uploads restart from zero, and reverse proxies may reject large uploads.
-- **Uploads:** Run one at a time with no bandwidth cap. Offsite config snapshots accumulate until pruned (keeping the newest 50 made by this DDD when **Mirror local retention** is enabled; snapshots uploaded by v0.1.2 and older are never pruned). Archives deleted by external bucket rules will be re-uploaded while they still exist locally.
+- **Uploads:** Run one at a time with no bandwidth cap. Offsite config snapshots accumulate until pruned (keeping the newest 50 made by this DDD when **Mirror local retention** is enabled; snapshots uploaded by v0.1.2 and older are never pruned). Archives deleted by external bucket rules will be re-uploaded while they still exist locally. If DDD is killed in the moment between finishing a backup of a local-only job and recording it, that one archive is treated like a manual backup and is copied offsite.
 - **No SFTP:** Not supported (Blood has no SSH library yet).
 
 ## Security & Concurrency

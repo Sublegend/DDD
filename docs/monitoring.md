@@ -10,7 +10,7 @@ Configure notifications under **Settings** so failed, incomplete, or damaged bac
 - **Heartbeats:** Each job can ping **Healthchecks.io** or an **Uptime Kuma** push monitor, alerting you when a backup fails to arrive — even if the entire host is offline.
 - **Retry outbox:** Notifications and heartbeats that fail to send are retried for ~40 minutes (queued retries in memory are lost if DDD restarts).
 - **Health endpoint:** `GET /api/health` returns `"backups_ok": false` whenever a scheduled backup failed/incomplete, a damaged archive is detected, a restore drill failed, offsite copying has been failing, or the backup mount marker is missing.
-- **Damaged settings files:** A file in `/backups/.ddd/` that cannot be decoded is kept as `<name>.damaged` and reported as a problem. While `container_settings.json` is unknown no backups are made, and while DDD cannot tell which archives must stay, nothing is pruned. Repair the file and give it back its name, or delete the `.damaged` file to start without its contents.
+- **Damaged settings files:** A file in `/backups/.ddd/` that cannot be decoded is kept as `<name>.damaged` and reported as a problem. While `container_settings.json` is unknown no backups are made, and while DDD cannot tell which archives must stay, nothing is pruned. While `made_by.json` or `stays_here.json` is unknown, nothing is copied offsite either. While `checks.json` is unknown, every incremental backup becomes a full one. Repair the file and give it back its name, or delete the `.damaged` file to start without its contents.
 
 ---
 
