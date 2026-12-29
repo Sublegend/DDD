@@ -188,8 +188,12 @@ pub fn fingerprint(d: Document) -> str {
 pub fn hand_over_path(backup_dir: str) -> str { "${backup_dir}/.ddd/config_import.json" }
 pub fn answer_path(backup_dir: str) -> str { "${backup_dir}/.ddd/config_import.result" }
 
-/// Save all three. Returns an error text.
+/// Save all three, or none of them while one that is here cannot be read. Returns an error text.
 pub fn save(backup_dir: str, p: Plan) -> str needs { std.sys.Fs } {
+    if ddd.state.read_container_settings(backup_dir) is .Err(u) { return u.why.clone() }
+    // A damaged one of these is safe under another name, and may be written anew.
+    if ddd.state.read_schedules(backup_dir) is .Err(u) { if !u.aside { return u.why.clone() } }
+    if ddd.state.read_settings(backup_dir) is .Err(u) { if !u.aside { return u.why.clone() } }
     let ok = ddd.state.save_all_container_settings(backup_dir, p.containers) && (!p.has_settings || ddd.state.save_settings(backup_dir, p.settings)) && ddd.state.save_schedules(backup_dir, p.jobs)
     if ok { "" } else { "The backup folder is not writable" }
 }
