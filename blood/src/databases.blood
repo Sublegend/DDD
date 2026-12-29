@@ -252,10 +252,10 @@ const POSTGRES_OWN: [str; 35] = [
     "postgresql.auto.conf.tmp", "pg_upgrade_output.d", "lost+found",
 ]
 
-const MYSQL_OWN: [str; 22] = [
+const MYSQL_OWN: [str; 24] = [
     "mysql", "sys", "performance_schema", "information_schema", "auto.cnf", "multi-master.info", "master.info", "relay-log.info", "tc.log", "ddl_recovery.log",
     "ddl_recovery-backup.log", "mysql_upgrade_info", "mariadb_upgrade_info", "mysql.sock", "mysqlx.sock", ".rocksdb", "galera.cache", "grastate.dat", "gvwstate.dat", "sst_in_progress",
-    "wsrep_recovery", "lost+found",
+    "wsrep_recovery", "lost+found", "mysql.sock.lock", "mysqlx.sock.lock",
 ]
 const MYSQL_OWN_BEGIN: [str; 9] = ["ibdata", "ibtmp", "ib_", "undo_", "undo0", "#", "aria_log", "dd_", "binlog."]
 const MYSQL_OWN_WITHIN: [str; 2] = ["-bin.", "-relay-bin"]

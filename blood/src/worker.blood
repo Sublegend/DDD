@@ -616,7 +616,8 @@ fn belongs_to_kept(m: MountSpec, inside: str, name: str, names: Vec<str>) -> boo
 /// Does this entry of a data folder belong to the database server, whose dump has what is in it?
 fn is_of_server(engine: str, e: std.sys.DirEntry, here: str) -> bool needs { std.sys.Fs } {
     if ddd.databases.is_server_file(engine, e.name) { return true }
-    if !(kind_of(e, here) is std.sys.FileKind.Dir) { return false }
+    // Only MySQL has a folder for each database.
+    if engine == "postgres" || !(kind_of(e, here) is std.sys.FileKind.Dir) { return false }
     // One that cannot be read is not passed over: the copy of it will say so.
     let inside = Vec.new<str>()
     let listing = try { std.sys.Fs.list_lossless("${here}/${e.name}")? } catch { std.sys.IoError { .. } => return false }
