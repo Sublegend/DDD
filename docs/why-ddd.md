@@ -38,9 +38,9 @@ Backup is the easy half; getting a multi-container stack cleanly back online und
 
 ### 3. Zero-Config, App-Aware Quiescing & Crash-Safe Hooks
 No per-container labels or sidecar `pg_dump` scripts to maintain:
-- **Live database dumps** for PostgreSQL, MySQL, MariaDB, and MongoDB using the engine's own tools (plus raw data files as fallback; a failed dump fails the backup loudly).
+- **Live database dumps** for PostgreSQL, MySQL, and MariaDB using the engine's own tools (plus raw data files as fallback; a failed dump fails the backup loudly).
 - **Automatic SQLite detection:** Scans mounts for SQLite file headers (Vaultwarden, Sonarr, Home Assistant, etc.), pauses the container *only* for the brief SQLite copy, and resumes for the rest.
-- **Redis & non-dumpable engines:** Runs `SAVE` + pause for Redis so memory-only instances aren't wiped by a stop, and clean stop/copy/start for engines like InfluxDB or Elasticsearch.
+- **Redis & non-dumpable engines:** Runs `SAVE` + pause for Redis so memory-only instances aren't wiped by a stop, and clean stop/copy/start for engines like MongoDB, InfluxDB, or Elasticsearch.
 - **Persisted post-hook recovery:** Custom pre/post hooks (such as Nextcloud `maintenance:mode --on` / `--off`) track pending post-hooks on disk (`.ddd/hooks/`). If DDD is killed mid-backup, the post-hook still runs on restart so your app isn't left stuck in maintenance mode. See [Backups, Databases & Hooks](backups.md).
 
 ### 4. Built-In Verification & Automated Isolated Restore Drills

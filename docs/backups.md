@@ -33,13 +33,22 @@ Leave media, downloads, and caches out in **Backup settings** rather than in a j
 
 DDD chooses the safest strategy each database supports (and you can override it per container):
 
-1. **PostgreSQL, MySQL, MariaDB, MongoDB:** Runs a consistent logical dump using the database's own tool while the server keeps running, plus captures the data files as a fallback. If a dump fails, the backup is marked incomplete and you are notified.
-2. **Apps with SQLite files** (e.g., Sonarr, Vaultwarden, Home Assistant): Detects SQLite databases by inspecting file headers, pauses the container briefly only while copying the SQLite files aside, and copies the rest of the container's data while it runs.
-3. **Databases without an online dump** (e.g., InfluxDB, Elasticsearch, MongoDB replica sets): Stops the container cleanly while copying its data files, then starts it again. **Redis** is asked to save first and then only paused, because stopping a Redis instance without persistence would lose in-memory data.
-4. **Never interrupt:** Available as an override when uptime matters more than consistency; copies that may be inconsistent are marked with a warning.
+1. **PostgreSQL, MySQL, MariaDB:** Runs a logical dump of the whole server using the database's own tool while the server keeps running, plus captures the data files as a fallback. If a dump fails, the backup is marked incomplete and you are notified.
+   - **PostgreSQL:** each database in the dump is a snapshot of one moment. Different databases of one server are dumped one after the other.
+   - **MySQL and MariaDB:** the whole dump is a snapshot of one moment (`--single-transaction`). If there are tables of an engine without snapshots (such as MyISAM or Aria), DDD locks all tables for the dump instead: reading goes on, writing waits until it is done.
+   - **Only a login for one database:** when the container does not reveal an administrator's login (for example with `MYSQL_RANDOM_ROOT_PASSWORD`, or a PostgreSQL role that is no superuser), a dump cannot have the other databases and users. DDD then stops the server briefly to copy its files, which have everything, keeps the dump of the one database as an extra, and says so in a warning.
+2. **MongoDB:** `mongodump` reads one collection after the other, so its dump of a standalone server is not of one moment. DDD stops the server cleanly while copying its data files, and keeps the dump as an extra. A restore uses the files; choose `--db dump` for the dump. Replica sets are stopped and copied without a dump.
+3. **Apps with SQLite files** (e.g., Sonarr, Vaultwarden, Home Assistant): Detects SQLite databases by inspecting file headers, pauses the container briefly only while copying the SQLite files aside, and copies the rest of the container's data while it runs.
+4. **Databases without an online dump** (e.g., InfluxDB, Elasticsearch): Stops the container cleanly while copying its data files, then starts it again. **Redis** is asked to save first and then only paused, because stopping a Redis instance without persistence would lose in-memory data.
+5. **Never interrupt:** Available as an override when uptime matters more than consistency; copies that may be inconsistent are marked with a warning.
 
 > [!NOTE]
 > Only the container being backed up is paused. If another container writes to the same SQLite file at the same time, that copy can still be damaged.
+
+> [!WARNING]
+> **Mount the folder of an SQLite database, not the single file.** In WAL mode, SQLite keeps the newest changes in a second file beside the database (`app.db-wal`). With `-v /srv/app/app.db:/data/app.db`, that file is inside the container and not in the mount. DDD marks such a backup as incomplete; use `-v /srv/app:/data` instead.
+
+**When something else interferes:** DDD checks that a container it stopped or paused stayed that way until everything was copied. If Compose, Watchtower, or a person started or unpaused it in the meantime, the backup is marked incomplete and says why. A container that keeps restarting is stopped for its backup. Files and folders that exist but cannot be read (no permission, a disconnected network drive) also make a backup incomplete.
 
 ---
 
@@ -60,7 +69,7 @@ Each backup runs inside an ephemeral sister container (`/ddd worker backup`) spa
 A job (or CLI run with `--changes`) can save only files that changed since the last full backup:
 
 - If no full backup exists yet, the first run automatically creates one.
-- A changed file is stored whole; databases are captured as a fresh dump rather than raw data files.
+- A changed file is stored whole; a PostgreSQL, MySQL, or MariaDB server is captured as a fresh dump of everything rather than raw data files. Settings, TLS certificates, and other files that you put into its data folder come along. (With a login for only one database, and for MongoDB, the changed data files are saved.)
 - Incremental archives include the timestamp of their base full backup in their filename (e.g. `web_1798210044~1798210042.tar.gz` depends on `web_1798210042.tar.gz`).
 - Retention automatically keeps a full backup for as long as any incremental backup still depends on it.
 - Only full-scope backups (not config-only backups) support incremental mode.

@@ -2,7 +2,7 @@ Package {
     name: "ddd"
     entry: "ddd.main"
     ffi: Ffi {
-        symbols: ["chown", "lchown", "chmod", "utimensat", "umask", "statvfs"]
+        symbols: ["chown", "lchown", "chmod", "utimensat", "umask", "statvfs", "syncfs"]
     }
     deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

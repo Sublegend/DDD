@@ -128,7 +128,7 @@ Most backup tools back up **files and volumes** (Restic, Kopia, Duplicati) or ru
 
 - **Golden Record capture** — Saves Compose files, `.env`, networks, limits, DB versions, and unpullable/local images alongside your data so a stack can be reconstructed from scratch (even across a major DB upgrade).
 - **Transactional, crash-safe restore** — Pre-flight conflict checks, all-or-nothing stack rollback across crashes or power cuts, `--app-folder` relocation across hosts/OSes, and live single-file restore.
-- **Zero-config app-aware quiescing** — Live dumps for Postgres/MySQL/MariaDB/MongoDB, automatic SQLite header detection (pausing *only* for the SQLite copy), `SAVE` + pause for Redis, and crash-safe post-hooks.
+- **Zero-config app-aware quiescing** — Live dumps for Postgres/MySQL/MariaDB, a clean stop for MongoDB, automatic SQLite header detection (pausing *only* for the SQLite copy), `SAVE` + pause for Redis, and crash-safe post-hooks.
 - **Proof that backups boot** — Immediate read-back SHA-256 verification, monthly bit-rot checks, and scheduled isolated restore drills (no ports, privileges, or outbound internet) that verify containers start healthy.
 - **Zero lock-in** — Plain `.tar.gz` + standard `age` encryption (`age -d | tar xz` works without DDD), append-only S3 / Object Lock support, and a built-in safety-tiered MCP server.
 
@@ -176,7 +176,7 @@ https://github.com/user-attachments/assets/907560fb-438c-4191-ac38-95b801ec0030
 <td width="50%" valign="top">
 
 **Database-Aware Backups**
-Live dumps for Postgres, MySQL, MariaDB & MongoDB; brief pause for SQLite & Redis; clean stop/start for others. [Details →](docs/backups.md)
+Live dumps for Postgres, MySQL & MariaDB; brief pause for SQLite & Redis; clean stop/start for others. [Details →](docs/backups.md)
 
 **Guided 4-Step Restore & Rollback**
 Pre-flight conflict checks, Compose + Data export or direct/sandbox restore with `UID:GID` preserved, all-or-nothing stack rollback, and `--app-folder` relocation. [Details →](docs/restore.md)

@@ -57,8 +57,10 @@ pub struct Memory {
     copies: Vec<Copy> = [],
     half: Half = Half {},
     refused: Vec<Refused> = [], // archives that cannot be copied
+    again: Vec<str> = [],       // those of them that get another chance, until it is known how that ended
     to_delete: Vec<str> = [],   // deleted here by the rules of a job, and there next
     configs: Vec<Copy> = [],    // copies of the jobs and settings, the newest first
+    own_configs: Vec<str> = [], // those of them that this DDD put there. Another one may use the same folder
     config_sent: str = "",      // the fingerprint of the last one that DDD put there
     looked: u64 = 0u64,         // when `copies` was last read from the bucket
     fails: u64 = 0u64,          // in a row
@@ -66,6 +68,8 @@ pub struct Memory {
     error: str = "",
     next_try: u64 = 0u64,
     told: bool = false,         // the user got a message about it
+    upload_failed: bool = false, // an archive did not get there, and none has since
+    no_room: bool = false,      // because the storage is full
 }
 
 // ---------------------------------------------------------------- settings
@@ -307,7 +311,7 @@ fn ask(p: Place, roots: tls.TrustStore, r: Ask, tell: |u64| -> bool) -> ddd.outb
     if r.file is .Some(f) {
         match sums_of(f) {
             .Some((sha, md)) => { hash = sha; headers.push(("content-md5", md)) }
-            .None => return ddd.outbound.failed("${f.path} cannot be read"),
+            .None => return ddd.outbound.unreadable("${f.path} cannot be read"),
         }
     } else if !r.body.is_empty() {
         let md = Md5.new()
@@ -507,7 +511,11 @@ pub fn load_memory(backup_dir: str, p: Place) -> Memory needs { std.sys.Fs } {
     // Another bucket has none of it. A start is also a good moment to look again and to try again.
     if m.place != p.label() { m = Memory { place: p.label() } }
     m.looked = 0u64
-    m.worked()
+    m.next_try = 0u64
+    // Versions before this one planned to delete the copies of others too.
+    let own = m.own_configs.clone()
+    m.to_delete.retain { (n: str) -> bool => ddd.config.made_at(n) == 0u64 || own.contains(n) }
+    m.reached()
     m
 }
 
@@ -521,13 +529,27 @@ fn Memory.refuses(m: Memory, name: str) -> bool {
     false
 }
 
+/// Does an archive that goes offsite build on this one? Then it is of use there, even when it stays here otherwise.
+fn is_needed_there(items: Vec<ddd.orchestrator.BackupArchiveItem>, m: Memory, left_out: Vec<str>, name: str) -> bool {
+    for it in items { if it.base == name && !m.has(it.filename, it.size_bytes) && !m.refuses(it.filename) && !left_out.contains(it.filename) { return true } }
+    false
+}
+
+/// Has an upload begun that must not go on? Its archive is gone, or stays here by now.
+pub fn half_is_unwanted(items: Vec<ddd.orchestrator.BackupArchiveItem>, m: Memory, left_out: Vec<str>) -> bool {
+    if m.half.name.is_empty() { return false }
+    let there = false
+    for it in items { if it.filename == m.half.name { there = true } }
+    !there || (left_out.contains(m.half.name) && !is_needed_there(items, m, left_out, m.half.name))
+}
+
 /// The archives that still need a copy, the most urgent one first: what has begun, then the newest, each after the full
 /// backup that it builds on. `left_out` are those of jobs that stay here.
 pub fn waiting(items: Vec<ddd.orchestrator.BackupArchiveItem>, m: Memory, left_out: Vec<str>) -> Vec<ddd.orchestrator.BackupArchiveItem> {
     let out = Vec.new<ddd.orchestrator.BackupArchiveItem>()
     let names = Vec.new<str>()
     for it in items {
-        if it.filename != m.half.name || it.size_bytes != m.half.size || m.has(it.filename, it.size_bytes) || m.refuses(it.filename) { continue }
+        if it.filename != m.half.name || it.size_bytes != m.half.size || m.has(it.filename, it.size_bytes) || m.refuses(it.filename) || half_is_unwanted(items, m, left_out) { continue }
         names.push(it.filename.clone())
         out.push(it.clone())
     }
@@ -565,7 +587,44 @@ pub fn Memory.failed(mut m: Memory, why: str, lasting: bool, now_s: u64) {
     m.next_try = now_s + retry_delay(m.fails)
 }
 
+/// The storage answers. That says nothing about an archive that it did not take: only another try of that does.
+pub fn Memory.reached(mut m: Memory) { if !m.upload_failed { m.worked() } }
+
+/// An archive did not get there. `status`: of the answer.
+pub fn Memory.not_sent(mut m: Memory, why: str, lasting: bool, status: u64, now_s: u64) {
+    m.failed(why, lasting, now_s)
+    m.upload_failed = true
+    m.no_room = status == 507u64
+    // Perhaps somebody deleted the folder. The next look makes it again.
+    if status == 404u64 || status == 409u64 { m.looked = 0u64 }
+}
+
+/// This archive cannot be copied, so the others go on without it. It gets another chance after the next look.
+pub fn Memory.refuse(mut m: Memory, name: str, why: str) {
+    if !m.refuses(name) { m.refused.push(Refused { name: name.clone(), why: why.clone() }) }
+    m.again.retain { (n: str) -> bool => n != name }
+    m.half = Half {}
+    m.worked()
+}
+
+/// Is it certain that all is well again? Not while an archive that was refused has not been tried once more.
+pub fn Memory.is_mended(mut m: Memory, waiting: Vec<ddd.orchestrator.BackupArchiveItem>) -> bool {
+    let names = Vec.new<str>()
+    for it in waiting { names.push(it.filename.clone()) }
+    m.again.retain { (n: str) -> bool => names.contains(n) }
+    m.again.is_empty()
+}
+
+/// Is this answer about the size of the one file, and not about the storage?
+/// The end of an upload in parts can fail with the status of a success.
+pub fn is_too_large(a: ddd.outbound.Answer) -> bool {
+    let failed = (a.status >= 400u64 && a.status < 500u64) || (a.is_ok() && a.body.contains("<Error>"))
+    a.status == 413u64 || (failed && tag(a.body, "Code") == "EntityTooLarge")
+}
+
 pub fn Memory.worked(mut m: Memory) {
+    m.upload_failed = false
+    m.no_room = false
     m.fails = 0u64
     m.lasting = false
     m.error = ""
@@ -598,13 +657,23 @@ fn settle(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestrator.B
         .Err((why, lasting)) => { m.failed(why, lasting, now_s); true }
         .Ok(.None) => false,
         .Ok(.Some(n)) => {
+            if n != it.size_bytes { m.refuse(it.filename, "another file with this name is already there (${n} bytes instead of ${it.size_bytes})"); return true }
             m.half = Half {}
-            if n == it.size_bytes { m.copies.push(Copy { name: it.filename.clone(), size: n, epoch: it.modified_epoch }) }
-            else { m.refused.push(Refused { name: it.filename.clone(), why: "another file with this name is already there (${n} bytes instead of ${it.size_bytes})" }) }
+            m.copies.push(Copy { name: it.filename.clone(), size: n, epoch: it.modified_epoch })
             m.worked()
             true
         }
     }
+}
+
+/// An archive, or a part of it, did not go up. When that is because of the archive itself, the others go on without it.
+fn upload_trouble(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestrator.BackupArchiveItem, a: ddd.outbound.Answer, now_s: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let (why, lasting) = trouble(a, p)
+    // One that was deleted here meanwhile is not unreadable. Whoever looks next finds it gone.
+    let lost = a.unreadable && (try { std.sys.Fs.exists(it.path)? } catch { _ => true })
+    if !lost && !is_too_large(a) { m.not_sent(why, lasting, a.status, now_s); return }
+    if !m.half.name.is_empty() { give_up_half(p, roots, mut m) }
+    m.refuse(it.filename, why)
 }
 
 /// Do the next step for one archive: look whether it is there, begin, send a part, or finish. `tell` hears how much of a
@@ -618,19 +687,12 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
         if p.dav { m.half = Half { name: it.filename.clone(), size: it.size_bytes }; return }
         if it.size_bytes <= WHOLE_BYTES {
             let a = ask(p, roots, Ask { method: "PUT", key: key, file: .Some(ddd.outbound.FilePart { path: it.path.clone(), from: 0u64, len: it.size_bytes }) }, go_on)
-            if !a.is_ok() {
-                let (why, lasting) = trouble(a, p)
-                m.failed(why, lasting, now_s)
-            } else if !settle(p, roots, mut m, it, now_s) { m.failed("${p.address.host} took ${it.filename} but does not have it", false, now_s) }
+            if !a.is_ok() { upload_trouble(p, roots, mut m, it, a, now_s) } else if !settle(p, roots, mut m, it, now_s) { m.not_sent("${p.address.host} took ${it.filename} but does not have it", false, 0u64, now_s) }
             return
         }
         let a = ask(p, roots, Ask { method: "POST", key: key, query: [("uploads", "")] }, go_on)
         let id = tag(a.body, "UploadId")
-        if !a.is_ok() || id.is_empty() {
-            let (why, lasting) = trouble(a, p)
-            m.failed(why, lasting, now_s)
-            return
-        }
+        if !a.is_ok() || id.is_empty() { upload_trouble(p, roots, mut m, it, a, now_s); return }
         m.half = Half { name: it.filename.clone(), size: it.size_bytes, upload_id: id, part_bytes: part_size(it.size_bytes), etags: [] }
         return
     }
@@ -638,13 +700,18 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
     if p.dav {
         // DDD may have been stopped right after the last upload arrived.
         if settle(p, roots, mut m, it, now_s) { ddd.webdav.remove_part(p, roots, it.filename); return }
-        let (why, lasting) = ddd.webdav.upload(p, roots, it.path, it.filename, it.size_bytes, tell)
-        if why == "stopped" { return } // the archive was deleted here
-        if !why.is_empty() {
-            m.failed(why, lasting, now_s)
-            // Perhaps somebody deleted the folder. The next look makes it again.
-            if lasting { m.looked = 0u64 }
-        } else if !settle(p, roots, mut m, it, now_s) { m.failed("${p.address.host} took ${it.filename} but does not have it", false, now_s) }
+        let r = ddd.webdav.upload(p, roots, it.path, it.filename, it.size_bytes, tell)
+        if r.why == "stopped" { return } // the archive was deleted here
+        if !r.why.is_empty() {
+            if r.status == 413u64 || (r.unreadable && (try { std.sys.Fs.exists(it.path)? } catch { _ => true })) {
+                ddd.webdav.remove_part(p, roots, it.filename)
+                m.refuse(it.filename, r.why)
+            } else {
+                // Its beginning is gone from there, so another archive may have its turn.
+                if r.status == 507u64 { m.half = Half {} }
+                m.not_sent(r.why, r.lasting, r.status, now_s)
+            }
+        } else if !settle(p, roots, mut m, it, now_s) { m.not_sent("${p.address.host} took ${it.filename} but does not have it", false, 0u64, now_s) }
         else if m.refuses(it.filename) { ddd.webdav.remove_part(p, roots, it.filename) }
         return
     }
@@ -660,9 +727,12 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
             return
         }
         // The service forgets an upload that stopped for long. Then it starts over.
-        if a.status == 404u64 { m.half = Half {} }
-        let (why, lasting) = trouble(a, p)
-        m.failed(why, lasting && a.status != 404u64, now_s)
+        if a.status == 404u64 {
+            m.half = Half {}
+            m.not_sent(trouble(a, p).0, false, 0u64, now_s)
+            return
+        }
+        upload_trouble(p, roots, mut m, it, a, now_s)
         return
     }
 
@@ -672,9 +742,15 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
     // This one can fail with the status of a success. And an answer that got lost may have been one: the file tells.
     let bad = !a.is_ok() || a.body.contains("<Error>")
     if settle(p, roots, mut m, it, now_s) { return }
+    if is_too_large(a) {
+        // The parts are still there, and cost money.
+        give_up_half(p, roots, mut m)
+        m.refuse(it.filename, trouble(a, p).0)
+        return
+    }
     if a.status == 404u64 || !bad || (a.status >= 400u64 && a.status < 500u64) { m.half = Half {} }
     let (why, _) = trouble(a, p)
-    m.failed(if bad { why } else { "${p.address.host} took ${it.filename} but does not have it" }, false, now_s)
+    m.not_sent(if bad { why } else { "${p.address.host} took ${it.filename} but does not have it" }, false, 0u64, now_s)
 }
 
 /// Tell the service that the rest of an upload will not come, so that it does not keep (and charge for) the parts.
@@ -691,13 +767,21 @@ pub fn give_up_half(p: Place, roots: tls.TrustStore, mut m: Memory) needs { std.
 /// This many copies of the jobs and settings stay when DDD may delete there, and the web page is told of no more.
 pub const CONFIGS_KEPT: u64 = 50u64
 
-/// Plan to delete the oldest copies of the jobs and settings. Asked after each new one, so that a bucket that refuses is
-/// not asked all the time.
+/// Plan to delete the oldest copies of the jobs and settings that this DDD put there. Asked after each new one, so that a
+/// bucket that refuses is not asked all the time.
 pub fn Memory.drop_old_configs(mut m: Memory) {
-    for i in CONFIGS_KEPT..m.configs.len() {
-        let name = m.configs[i].name.clone()
-        if !m.to_delete.contains(name) { m.to_delete.push(name) }
+    let mine: u64 = 0u64
+    for c in m.configs.clone() {
+        if !m.own_configs.contains(c.name) { continue }
+        mine = mine + 1u64
+        if mine > CONFIGS_KEPT && !m.to_delete.contains(c.name) { m.to_delete.push(c.name.clone()) }
     }
+}
+
+/// The rules of a job deleted this archive here: plan to delete its copy too. Another DDD may have a different backup of
+/// the same name in the same folder. That one is not a copy of this, and stays.
+pub fn Memory.follow(mut m: Memory, name: str, size: u64) {
+    if m.has(name, size) && !m.refuses(name) && !m.to_delete.contains(name) { m.to_delete.push(name.clone()) }
 }
 
 /// The next copy to delete: one whose archive a job has deleted here, and which no other copy builds on.
@@ -723,7 +807,8 @@ pub fn delete_copy(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, no
     if refused { return if p.dav { "The server keeps it" } else { "The bucket keeps it" } }
     m.copies.retain { (c: Copy) -> bool => c.name != name }
     m.configs.retain { (c: Copy) -> bool => c.name != name }
-    m.worked()
+    m.own_configs.retain { (n: str) -> bool => n != name }
+    m.reached()
     ""
 }
 
@@ -733,11 +818,18 @@ pub fn Memory.wants_look(m: Memory, now_s: u64) -> bool { m.looked + LOOK_AGAIN_
 pub fn look(p: Place, roots: tls.TrustStore, mut m: Memory, now_s: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let l = list(p, roots)
     if !l.error.is_empty() { m.failed(l.error, l.lasting, now_s); return }
-    m.copies = l.copies.clone()
-    m.configs = l.configs.clone()
+    m.seen(l.copies, l.configs, now_s)
+}
+
+/// Note what a look found. Archives that were refused get another chance.
+pub fn Memory.seen(mut m: Memory, copies: Vec<Copy>, configs: Vec<Copy>, now_s: u64) {
+    m.copies = copies.clone()
+    m.configs = configs.clone()
+    m.own_configs.retain { (n: str) -> bool => { for c in configs { if c.name == n { return true } }; false } }
+    for r in m.refused { if !m.again.contains(r.name) { m.again.push(r.name.clone()) } }
     m.refused = []
     m.looked = now_s
-    m.worked()
+    m.reached()
 }
 
 // ---------------------------------------------------------------- the jobs and settings
@@ -756,9 +848,10 @@ pub fn send_config(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, te
     }
     if !why.is_empty() { m.failed(why, lasting, now_s); return }
     m.configs.push(Copy { name: name.clone(), size: text.len(), epoch: now_s })
+    m.own_configs.push(name.clone())
     m.configs.sort_by { (a: Copy, b: Copy) -> std.Ordering => b.epoch.cmp(a.epoch) }
     m.config_sent = fingerprint.clone()
-    m.worked()
+    m.reached()
 }
 
 /// Read one of them.
@@ -858,6 +951,8 @@ pub fn bring_back(p: Place, backup_dir: str, name: str, tell: |u64, u64| -> bool
     let todo = match needed_for(name, l.copies, here) { .Ok(v) => move v, .Err(e) => return (move got, e) }
     let all: u64 = 0u64
     for c in todo { all = all + c.size }
+    // What came back is only safe from the rules of its job once that is noted, together with what was noted before.
+    if ddd.state.read_brought_back(backup_dir) is .Err(u) { return (move got, u.why.clone()) }
     let done: u64 = 0u64
     for c in todo {
         let from = done
@@ -865,9 +960,8 @@ pub fn bring_back(p: Place, backup_dir: str, name: str, tell: |u64, u64| -> bool
         if !err.is_empty() { return (move got, err) }
         got.push(c.name.clone())
         // It is the user's now: the job that once made it does not delete it again.
-        let kept = ddd.state.load_brought_back(backup_dir)
-        kept.insert(c.name.clone(), "1")
-        let _ = ddd.state.save_brought_back(backup_dir, kept)
+        let noted = match ddd.state.read_brought_back(backup_dir) { .Ok(kept) => { let all = kept.clone(); all.insert(c.name.clone(), "1"); ddd.state.save_brought_back(backup_dir, all) }, .Err(_) => false }
+        if !noted { return (move got, "${c.name} is back, but that could not be noted. The rules of the job that made it may delete it again") }
         done = done + c.size
     }
     (move got, "")

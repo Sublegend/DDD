@@ -102,7 +102,7 @@ fn forget(backup_dir: str, container_id: str) needs { std.sys.Fs } {
 }
 
 /// Is it worth trying again later? Only a command that never started: one that did may have done half of its work.
-pub fn try_later(bad: str, begun: bool) -> bool { !bad.is_empty() && !begun && !ddd.docker_api.is_gone(bad) }
+pub fn try_later(bad: str, begun: bool) -> bool { !bad.is_empty() && !begun && !ddd.docker_api.is_missing(bad) }
 
 /// Run the command after the backup, if it is still owed. Returns what went wrong. When the command could not even be
 /// started, it stays owed, and `make_up` tries again.
@@ -163,7 +163,7 @@ pub fn make_up(sock_path: str, backup_dir: str, o: Owed) -> MadeUp needs { ddd.p
     let .Some(owed) = is_owed(backup_dir, o.container_id) else { return MadeUp.Later }
     if !owed { return MadeUp.Dropped }
     let v = try { ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(o.container_id)}/json")? } catch { _ => return MadeUp.Later }
-    if ddd.docker_api.is_gone(ddd.orchestrator.get_jstr(v, "message")) {
+    if ddd.docker_api.is_missing(ddd.orchestrator.get_jstr(v, "message")) {
         forget(backup_dir, o.container_id)
         return MadeUp.Done { bad: "The command after the backup of '${o.name}' could not run, because the container is gone" }
     }

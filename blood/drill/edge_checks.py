@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Cases that seldom happen and must not cost a backup: a full disk, a drive that goes away while DDD runs, a changed
-encryption key, newer MySQL and MariaDB servers, and the image for ARM.
+encryption key, newer MySQL and MariaDB servers, databases whose dump does not have everything, containers that somebody
+starts in the middle of their backup, and the image for ARM.
 
 Each case has a throwaway Docker host of its own (`ddd-edge-<case>`), and they run side by side.
 
     docker build -t ddd:drill -f blood/Dockerfile blood
-    python blood/drill/edge_checks.py [disk target_disk drive key mysql80 mysql84 mariadb11 arm64]
+    python blood/drill/edge_checks.py [disk target_disk drive key mysql80 mysql84 mariadb11 arm64 held lone_file deep one_login
+                                       postgres_tls standalone_mongo locked_tables]
 
 `arm64` needs an image for ARM (DDD_ARM_IMAGE, otherwise ddd:drill-arm64) and a computer that can run it, also emulated.
 """
@@ -439,6 +441,178 @@ def case_arm64(h):
     h.helpers_gone()
 
 
+def manifest(h, archive):
+    return json.loads(h.docker("run", "--rm", "-v", "ddd_backups:/b:ro", "alpine:3.19", "tar", "-xzOf", f"/b/{archive}", "backup_manifest.json"))
+
+
+def case_held(h):
+    """Somebody else starts or unpauses a container in the middle of its backup, or it restarts all the time."""
+    h.ddd()
+    h.app("app", "app")
+    h.inside("app", "head -c 400000000 /dev/urandom > /data/f")
+    for how, quiet, act, was in (("stop", "false false", "start", "stopped"), ("pause", "true true", "unpause", "paused")):
+        r = h.back_up("app", quiesce=how)
+        h.check(f"{how}: a backup that nobody disturbs is complete", r.get("ok") and r.get("status") == "complete", r)
+        h.expect(f"{how}: and says how it was made", manifest(h, r["archive_name"])["consistency"], was)
+        h.expect(f"{how}: the container runs again", h.state("app"), "true false")
+        done = {}
+        t = threading.Thread(target=lambda: done.update(h.back_up("app", quiesce=how)))
+        t.start()
+        wait("the container to stand still", lambda: h.state("app") == quiet, 60)
+        wait("the copy to begin", lambda: h.docker("ps", "-q", "-f", "name=ddd-worker"), 60)
+        h.docker(act, "app")
+        t.join()
+        h.check(f"{how}: one that is disturbed is not", done.get("ok") and done.get("status") == "partial" and "was to stand still" in str(done.get("warnings")), done)
+        h.expect(f"{how}: and the archive says so", manifest(h, done["archive_name"])["consistency"], "live")
+        h.expect(f"{how}: the container still runs", h.state("app"), "true false")
+    h.docker("run", "-d", "--name", "loop", "--restart", "always", "-v", "loop:/data", "alpine:3.19", "sh", "-c", "echo x >> /data/log; exit 1")
+    wait("a container that waits for its next start", lambda: h.docker("inspect", "-f", "{{.State.Status}} {{.RestartCount}}", "loop").split()[0] == "restarting" and int(h.docker("inspect", "-f", "{{.RestartCount}}", "loop")) > 6, 60)
+    r = h.back_up("loop")
+    h.check("one that keeps restarting is stopped for its backup", r.get("ok") and r.get("status") == "complete" and manifest(h, r["archive_name"])["consistency"] == "stopped", r)
+    wait("it to go on", lambda: h.docker("inspect", "-f", "{{.State.Status}}", "loop") in ("restarting", "running"), 30)
+    h.helpers_gone()
+
+
+LONE = """
+import sqlite3, time
+c = sqlite3.connect('/data/app.db', isolation_level=None)
+c.execute('pragma journal_mode=MODE'); c.execute('create table if not exists t(v)')
+while True: c.execute('insert into t values (1)'); time.sleep(0.05)
+"""
+
+
+def case_lone_file(h):
+    """An SQLite database that is mounted as a single file, so its WAL is outside of the mount."""
+    h.ddd()
+    for mode in ("wal", "delete"):
+        h.on(f"mkdir -p /srv/{mode}; touch /srv/{mode}/app.db")
+        h.docker("run", "-d", "--init", "--name", mode, "-v", f"/srv/{mode}/app.db:/data/app.db", "python:3.12-alpine", "python", "-c", LONE.replace("MODE", mode))
+    wait("the WAL", lambda: int(h.inside("wal", "stat -c %s /data/app.db-wal")) > 0)
+    r = h.back_up("wal")
+    h.check("with a WAL the backup is not complete, and says what to do", r.get("ok") and r.get("status") == "partial" and "Mount the folder /data" in str(r.get("warnings")), r)
+    h.expect("the archive says so", manifest(h, r["archive_name"])["files_missed"], 1)
+    r = h.back_up("delete")
+    h.check("with a journal it is", r.get("ok") and r.get("status") == "complete" and not r.get("warnings"), r)
+    h.docker("stop", "-t", "1", "wal")
+    r = h.back_up("wal")
+    h.check("a WAL that a killed app left behind is missed too", r.get("status") == "partial", r)
+    h.helpers_gone()
+
+
+def case_deep(h):
+    """Folders that nobody can open by their path are missing, not deleted."""
+    h.ddd()
+    h.app("deep", "deep")
+    h.inside("deep", "cd /data; echo top > top; n=$(printf %0200d 0); for i in $(seq 22); do mkdir $n; cd ./$n; done; echo x > f")
+    r = h.back_up("deep")
+    h.check("the backup is not complete", r.get("ok") and r.get("status") == "partial" and "cannot be read" in str(r.get("warnings")), r)
+    h.helpers_gone()
+
+
+def case_one_login(h):
+    """DDD only knows a login for one of several databases. The files have to bring back the others."""
+    h.ddd()
+    h.docker("run", "-d", "--name", "pg", "-v", "pg:/var/lib/postgresql/data", "-e", "POSTGRES_USER=app", "-e", "POSTGRES_PASSWORD=x", "postgres:15-alpine")
+    psql = lambda db, q, user="app": h.docker("exec", "pg", "psql", "-h", "127.0.0.1", "-U", user, "-d", db, "-Atc", q, check=False)
+    wait("postgres", lambda: psql("app", "select 1") == "1")
+    psql("app", "create table t(v text); insert into t values ('mine')")
+    psql("app", "create role boss superuser login password 'y'")
+    psql("app", "create database other", "boss")
+    psql("other", "create table t(v text); insert into t values ('theirs')", "boss")
+    psql("app", "alter role app nosuperuser", "boss")
+    h.docker("run", "-d", "--name", "my", "-v", "my:/var/lib/mysql", "-e", "MYSQL_RANDOM_ROOT_PASSWORD=yes", "-e", "MYSQL_DATABASE=crm", "-e", "MYSQL_USER=me", "-e", "MYSQL_PASSWORD=pw", "mysql:8.4")
+    root = ""
+
+    def sql(q, user="me", pw="pw"):
+        return h.docker("exec", "-i", "-e", f"MYSQL_PWD={pw}", "my", "mysql", f"-u{user}", "-h127.0.0.1", "-N", inp=q.encode(), check=False)
+    wait("mysql", lambda: sql("select 1") == "1", 180)
+    root = next(line.split("PASSWORD:")[1].strip() for line in sh("docker", "exec", h.name, "sh", "-c", "docker logs my 2>&1").splitlines() if "GENERATED ROOT PASSWORD" in line)
+    sql("create database other; create table other.t(v text); insert into other.t values ('theirs'); set global log_bin_trust_function_creators = 1", "root", root)
+    sql("use crm; create table t(v text); insert into t values ('mine'); create procedure hello() select 'hi'; create event tidy on schedule every 1 day do delete from t where v = ''")
+    for name, look in (("pg", lambda: (psql("app", "select v from t"), psql("other", "select v from t", "boss"))),
+                       ("my", lambda: (sql("select v from crm.t"), sql("select v from other.t", "root", root)))):
+        h.expect(f"{name}: both databases are filled", look(), ("mine", "theirs"))
+        r = h.back_up(name)
+        h.check(f"{name}: the server was stopped for its files", r.get("ok") and r.get("status") == "complete" and "while it was stopped; also a dump of one database" in r.get("db_method", ""), r)
+        h.check(f"{name}: a warning says what the dump has", "only the one database" in str(r.get("warnings")) and "without its" not in str(r.get("warnings")), r.get("warnings"))
+        wait(name, lambda: look()[0] == "mine", 60)
+        x = h.restore(r["archive_name"])
+        h.check(f"{name}: a restore uses the files", x.get("ok") and not x.get("db_imported"), x)
+        wait(name, lambda: look()[0] == "mine", 120)
+        h.expect(f"{name}: and brings both databases", look(), ("mine", "theirs"))
+    h.expect("the dump has routines and events", h.docker("run", "--rm", "-v", "ddd_backups:/b:ro", "alpine:3.19", "sh", "-c", f"tar -xzOf /b/{r['archive_name']} db_dumps/all_databases.sql | grep -cE 'PROCEDURE `hello`|EVENT `tidy`' >/dev/null && echo yes"), "yes")
+    h.helpers_gone()
+
+
+def case_postgres_tls(h):
+    """Certificates and settings in the data folder come along with a dump."""
+    h.ddd()
+    data = "/var/lib/postgresql/data"
+    h.docker("run", "-d", "--name", "pg", "-v", f"pg:{data}", "-e", "POSTGRES_PASSWORD=x", "postgres:16-alpine")
+    sql = lambda q: h.docker("exec", "-e", "PGSSLMODE=require", "pg", "psql", "-h", "127.0.0.1", "-U", "postgres", "-Atc", q, check=False)
+    wait("postgres", lambda: h.docker("exec", "pg", "psql", "-h", "127.0.0.1", "-U", "postgres", "-Atc", "select 1") == "1")
+    h.on("apk add -q openssl; cd /srv; openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -days 30 -subj /CN=pg 2>/dev/null")
+    for f in ("server.key", "server.crt"):
+        h.docker("cp", f"/srv/{f}", f"pg:{data}/{f}")
+    h.docker("exec", "pg", "sh", "-c", f"cd {data}; chown postgres:postgres server.*; chmod 600 server.key; mkdir conf.d; echo 'work_mem = 7MB' > conf.d/mine.conf; chown -R postgres:postgres conf.d; printf \"ssl = on\\ninclude_dir 'conf.d'\\n\" >> postgresql.conf")
+    h.docker("restart", "pg")
+    wait("postgres with TLS", lambda: sql("show ssl") == "on")
+    sql("create table t(v text); insert into t values ('one')")
+    full = h.back_up("pg")
+    h.check("a full backup", full.get("status") == "complete" and full.get("db_method", "").endswith("dump and files"), full)
+    sql("insert into t values ('two')")
+    small = h.back_up("pg", style="changes")
+    h.check("a small one has the database as a dump", small.get("status") == "complete" and small.get("db_method", "").endswith(": dump"), small)
+    for name, r, want in (("the small one", small, "one,two"), ("the full one, by its dump", full, "one")):
+        x = h.restore(r["archive_name"], db_source="dump")
+        h.check(f"{name} is restored", x.get("ok") and x.get("db_imported"), x)
+        wait("postgres", lambda: sql("select 1") == "1", 60)
+        h.expect(f"{name}: rows, over TLS, with the settings", (sql("select string_agg(v, ',') from t"), sql("show ssl"), sql("show work_mem")), (want, "on", "7MB"))
+        h.expect(f"{name}: the key is still closed", h.docker("exec", "pg", "stat", "-c", "%a %U", f"{data}/server.key"), "600 postgres")
+    h.helpers_gone()
+
+
+def case_standalone_mongo(h):
+    """A dump of a MongoDB without a replica set is not of one moment, so its files are."""
+    h.ddd()
+    h.docker("run", "-d", "--name", "mongo", "-v", "mongo:/data/db", "mongo:7")
+    js = lambda q: h.docker("exec", "mongo", "mongosh", "--quiet", "--eval", q, "shop", check=False)
+    wait("mongo", lambda: js("db.runCommand({ping:1}).ok") == "1")
+    js("db.o.insertMany([...Array(500).keys()].map(i=>({_id:i})))")
+    r = h.back_up("mongo")
+    h.check("it was stopped and has a dump as well", r.get("status") == "complete" and "while it was stopped; also a dump" in r.get("db_method", "") and r.get("db_dump_bytes", 0) > 0 and not r.get("warnings"), r)
+    live = h.back_up("mongo", quiesce="live")
+    h.check("never interrupted, it warns", "may not be from the same moment" in str(live.get("warnings")), live)
+    for source, by_dump in (("auto", False), ("dump", True)):
+        js("db.o.drop()")
+        x = h.restore(r["archive_name"], db_source=source)
+        h.check(f"restore ({source})", x.get("ok") and bool(x.get("db_imported")) == by_dump, x)
+        wait("mongo", lambda: js("db.runCommand({ping:1}).ok") == "1")
+        h.expect(f"restore ({source}): the rows", js("db.o.countDocuments()"), "500")
+    h.helpers_gone()
+
+
+def case_locked_tables(h):
+    """Tables that keep no snapshots are locked for the dump, so that they fit together."""
+    h.ddd()
+    h.docker("run", "-d", "--name", "db", "-v", "data:/var/lib/mysql", "-e", "MARIADB_ROOT_PASSWORD=x", "mariadb:11")
+    sql = lambda q: h.docker("exec", "-i", "-e", "MYSQL_PWD=x", "db", "mariadb", "-uroot", "-h127.0.0.1", "-N", inp=q.encode(), check=False)
+    wait("the database", lambda: sql("select 1") == "1", 180)
+    sql("create database shop; use shop; create table a(id int primary key auto_increment) engine=MyISAM; create table b(id int primary key auto_increment, x longtext) engine=InnoDB; create table z(id int primary key auto_increment) engine=Aria;"
+        + "insert into b(x) values " + ",".join(["(repeat('x', 1000000))"] * 60) + ";")
+    h.docker("exec", "-d", "-e", "MYSQL_PWD=x", "db", "sh", "-c", "while :; do echo 'insert into shop.a values (); insert into shop.z values ();'; done | mariadb -uroot")
+    wait("rows", lambda: int(sql("select count(*) from shop.z")) > 100)
+    started = h.docker("inspect", "-f", "{{.State.StartedAt}}", "db")
+    r = h.back_up("db")
+    h.check("a dump, without a stop", r.get("status") == "complete" and r.get("db_method", "").endswith("dump and files") and h.docker("inspect", "-f", "{{.State.StartedAt}}", "db") == started, r)
+    x = h.restore(r["archive_name"], db_source="dump")
+    h.check("restore", x.get("ok") and x.get("db_imported"), x)
+    wait("the database", lambda: sql("select 1") == "1", 180)
+    a, z = (int(sql(f"select count(*) from shop.{t}")) for t in "az")
+    h.check("both tables are of the same moment", a >= 100 and a - z in (0, 1), (a, z))
+    h.helpers_gone()
+
+
 CASES = {
     "disk": (case_disk, []),
     "target_disk": (case_target_disk, []),
@@ -448,6 +622,13 @@ CASES = {
     "mysql84": (database_case("mysql:8.4", "mysql", "MYSQL"), ["mysql:8.4"]),
     "mariadb11": (database_case("mariadb:11", "mariadb", "MARIADB"), ["mariadb:11"]),
     "arm64": (case_arm64, ["postgres:15-alpine"]),
+    "held": (case_held, []),
+    "lone_file": (case_lone_file, ["python:3.12-alpine"]),
+    "deep": (case_deep, []),
+    "one_login": (case_one_login, ["postgres:15-alpine", "mysql:8.4"]),
+    "postgres_tls": (case_postgres_tls, ["postgres:16-alpine"]),
+    "standalone_mongo": (case_standalone_mongo, ["mongo:7"]),
+    "locked_tables": (case_locked_tables, ["mariadb:11"]),
 }
 
 

@@ -27,6 +27,7 @@ pub struct Answer {
     body: str,
     bytes: u64, // how many bytes of the body went into the file
     error: str,
+    unreadable: bool = false, // the file to send could not be read here: the other side has nothing to do with it
 }
 
 pub fn Answer.is_ok(a: Answer) -> bool { a.status >= 200u64 && a.status < 300u64 }
@@ -261,6 +262,12 @@ pub struct Call {
 
 pub fn failed(why: str) -> Answer { Answer { status: 0u64, headers: Map.new<str, str>(), body: "", bytes: 0u64, error: why.clone() } }
 
+pub fn unreadable(why: str) -> Answer {
+    let a = failed(why)
+    a.unreadable = true
+    a
+}
+
 /// No line may be smuggled into a request by a value the user entered.
 pub fn is_header_text(s: str) -> bool {
     let sb: [u8] = s
@@ -401,6 +408,8 @@ pub fn call(c: Call, roots: tls.TrustStore, tell: |u64| -> bool) -> Answer needs
     let (after, send_err) = send_call(move link, c, tell)
     link = move after
     if send_err == "stopped" { link.close(); return failed(send_err) }
+    // The other side still waits for the rest, so it has nothing to say.
+    if c.file is .Some(f) { if send_err.starts_with("${f.path} cannot be read") { link.close(); return unreadable(send_err) } }
 
     // Also after a failure to send: a server that refuses a long body says why and stops reading.
     let raw = std.bytes.Bytes.with_capacity(PIECE_BYTES)
