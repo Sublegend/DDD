@@ -571,6 +571,10 @@ from() { [ -n "$1" ] && printf %s "$1" || { [ -n "$2" ] && cat "$2"; }; }
 root=$(from "${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" "${MYSQL_ROOT_PASSWORD_FILE:-$MARIADB_ROOT_PASSWORD_FILE}")
 client=mysql; command -v mariadb >/dev/null 2>&1 && client=mariadb
 host=
+# Only tables of these kinds can be read as they were at one moment while others write. The rest has to be locked.
+all_innodb() {
+  [ "$("$client" $host -u "$user" -N -B -e "select count(*) from information_schema.tables where table_type = 'BASE TABLE' and engine is not null and lower(engine) not in ('innodb', 'rocksdb', 'tokudb') and lower(table_schema) not in ('mysql', 'sys', 'information_schema', 'performance_schema')" 2>/dev/null)" = 0 ]
+}
 can() { MYSQL_PWD="$2" "$client" $host -u "$1" -e 'select 1' >/dev/null 2>&1; }
 # Some images, such as LinuxServer's, let root in from inside the container without the password, and only without.
 # Try the local Unix socket first, then fall back to 127.0.0.1 when a server uses a non-default socket or TCP only.
@@ -581,8 +585,9 @@ for h in "" "-h 127.0.0.1"; do
 done
 if [ -n "$open$root" ] || [ -n "$MYSQL_ALLOW_EMPTY_PASSWORD$MARIADB_ALLOW_EMPTY_ROOT_PASSWORD" ]; then
   [ -n "$open" ] || host=
-  MYSQL_PWD="$root"; export MYSQL_PWD
-  exec "$dump" $host -u root --single-transaction --quick --routines --events --triggers --flush-privileges --all-databases
+  MYSQL_PWD="$root"; export MYSQL_PWD; user=root
+  how=--single-transaction; all_innodb || how=--lock-all-tables
+  exec "$dump" $host -u root $how --quick --routines --events --triggers --flush-privileges --all-databases
 fi
 user=$(from "${MYSQL_USER:-$MARIADB_USER}" "${MYSQL_USER_FILE:-$MARIADB_USER_FILE}")
 pw=$(from "${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" "${MYSQL_PASSWORD_FILE:-$MARIADB_PASSWORD_FILE}")
@@ -590,11 +595,20 @@ host=; for h in "" "-h 127.0.0.1"; do host="$h"; can "${user:-root}" "$pw" && br
 [ -n "$host" ] && ! can "${user:-root}" "$pw" && host=
 MYSQL_PWD="$pw"; export MYSQL_PWD
 echo 'ddd: not the whole server' >&2
-exec "$dump" $host -u "${user:-root}" --single-transaction --quick --triggers --no-tablespaces --databases "$(from "${MYSQL_DATABASE:-$MARIADB_DATABASE}" "${MYSQL_DATABASE_FILE:-$MARIADB_DATABASE_FILE}")"
+user="${user:-root}"; db=$(from "${MYSQL_DATABASE:-$MARIADB_DATABASE}" "${MYSQL_DATABASE_FILE:-$MARIADB_DATABASE_FILE}")
+# What this login may do shows without any data. A real dump that fails halfway could not be begun again.
+may() { "$dump" $host -u "$user" --no-data --no-create-info --skip-triggers --no-tablespaces "$@" --databases "$db" >/dev/null 2>&1; }
+how=--single-transaction
+if ! all_innodb; then
+  if may --lock-tables; then how=--lock-tables; else echo 'ddd: not of one moment' >&2; fi
+fi
+more=
+for o in --routines --events; do if may --single-transaction $o; then more="$more $o"; else echo "ddd: without $o" >&2; fi; done
+exec "$dump" $host -u "$user" $how --quick --triggers$more --no-tablespaces --databases "$db"
 "#
 
 // Exit code 98: a server is here, but a dump of it could not be loaded again as it was.
-const MONGO_DUMP_SCRIPT: str = r#"
+pub const MONGO_DUMP_SCRIPT: str = r#"
 command -v mongod >/dev/null 2>&1 || exit 97
 command -v mongodump >/dev/null 2>&1 || exit 98
 for p in /proc/[0-9]*/cmdline; do
@@ -602,6 +616,9 @@ for p in /proc/[0-9]*/cmdline; do
 done
 grep -qsE '^ *(replSetName|clusterRole):' /etc/mongod.conf /etc/mongo/*.conf && exit 98
 from() { [ -n "$1" ] && printf %s "$1" || { [ -n "$2" ] && cat "$2"; }; }
+# It reads one collection after the other. Only a replica set has the log that would bring them to the same moment, and
+# a lock on writes would hold up mongodump as well, as soon as an application waits to write.
+echo 'ddd: not of one moment' >&2
 user=$(from "$MONGO_INITDB_ROOT_USERNAME" "$MONGO_INITDB_ROOT_USERNAME_FILE")
 [ -n "$user" ] || exec mongodump --quiet --archive
 from "$MONGO_INITDB_ROOT_PASSWORD" "$MONGO_INITDB_ROOT_PASSWORD_FILE" | mongodump --quiet --archive -u "$user" --authenticationDatabase admin
@@ -632,9 +649,28 @@ pub struct DumpResult {
     error: str,
     note: str,
     whole: bool, // every database with its users, not only the one that this login can see
+    one_moment: bool, // everything in it is from the same moment
 }
 
-const PART_OF_IT: str = "ddd: not the whole server";
+/// Can this dump stand for the files of the database, so that the server can go on while these are copied?
+pub fn is_enough(d: DumpResult) -> bool { !d.file.is_empty() && d.whole && d.one_moment }
+
+const NO_DUMP: DumpResult = DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false, one_moment: false }
+
+// The scripts say these on stderr.
+const PART_OF_IT: str = "ddd: not the whole server"
+const NOT_ONE_MOMENT: str = "ddd: not of one moment"
+
+/// A dump that worked, with what the script said about it.
+pub fn dump_made(engine: str, file: str, bytes: u64, said: str) -> DumpResult {
+    let whole = !said.contains(PART_OF_IT)
+    let missing = Vec.new<str>()
+    for (o, what) in [("routines", "stored procedures and functions"), ("events", "events")] { if said.contains("ddd: without --${o}") { missing.push(what.clone()) } }
+    let note = if whole { "" } else {
+        "The dump of ${ddd.databases.title(engine)} has only the one database that DDD has a login for${if missing.is_empty() { "" } else { ", without its ${std.text.join(missing, " and ")}" }}. Other databases and all users are only in the files of the server. For a dump of everything, give the container the password of its administrator"
+    }
+    DumpResult { file: file.clone(), bytes: bytes, error: "", note: note, whole: whole, one_moment: !said.contains(NOT_ONE_MOMENT) }
+}
 
 fn dump_database_to_file(
     sock_path: str,
@@ -656,23 +692,23 @@ fn dump_database_to_file(
         filename = "${base}.sql"
         cmd = ["sqlite3", "-readonly", db.db_path.clone(), ".dump"].to_vec()
     } else {
-        return DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+        return NO_DUMP.clone()
     }
 
     let out_path = "${db_dir}/${filename}"
     let res = ddd.docker_api.exec_to_file(sock_path, container_id, cmd, out_path, cancel)
     if res.exit_code == 0i64 && res.bytes > 0u64 {
-        return DumpResult { file: filename, bytes: res.bytes, error: "", note: "", whole: !res.stderr.contains(PART_OF_IT) }
+        return dump_made(db.db_type, filename, res.bytes, res.stderr)
     }
     let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => () }
     if res.exit_code == 97i64 || res.exit_code == 98i64 {
-        return DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+        return NO_DUMP.clone()
     }
     if db.db_type == "sqlite" {
         // The database is a file in one of the mounts, so it is in the backup either way.
-        return DumpResult { file: "", bytes: 0u64, error: "", note: "No extra SQL dump of ${db.db_path}: sqlite3 could not run in the container", whole: false }
+        return DumpResult { file: "", bytes: 0u64, error: "", note: "No extra SQL dump of ${db.db_path}: sqlite3 could not run in the container", whole: false, one_moment: false }
     }
-    DumpResult { file: "", bytes: 0u64, error: "Database dump failed (exit ${res.exit_code}): ${res.stderr.trim()}", note: "", whole: false }
+    DumpResult { file: "", bytes: 0u64, error: "Database dump failed (exit ${res.exit_code}): ${res.stderr.trim()}", note: "", whole: false, one_moment: false }
 }
 
 /// A mount of a worker container. Unlike `Binds`, Docker refuses a bind whose source does not exist instead of
@@ -1124,10 +1160,10 @@ fn make_backup(
     let dump = if eff_scope != "config_only" && opts.include_db_dump && running {
         dump_database_to_file(sock_path, ext.container_id, ext.db, db_dir, cancel_mark(self_cfg.backup_dir, opts.job_id))
     } else {
-        DumpResult { file: "", bytes: 0u64, error: "", note: "", whole: false }
+        NO_DUMP.clone()
     }
     // The files of a database change all the time. In a small backup a complete dump stands for them.
-    let dumped: Option<(u64, str)> = if small && dump.whole && ddd.databases.has_dump_tool(ext.db.db_type) { ddd.databases.data_place(ext.db.db_type, ext.env, ext.mounts) } else { .None }
+    let dumped: Option<(u64, str)> = if small && is_enough(dump) && ddd.databases.has_dump_tool(ext.db.db_type) { ddd.databases.data_place(ext.db.db_type, ext.env, ext.mounts) } else { .None }
     if !eff_secrets {
         // Only of a backup that is meant to bring the container back
         let note = if eff_scope == "data_only" { "" } else { missing_note(ext.golden_record_json) }
@@ -1255,12 +1291,12 @@ fn make_backup(
         }
     }
 
-    // How to get a sound copy of the files. A database without a dump is stopped while its files are copied. Redis is
+    // How to get a sound copy of the files. A database is stopped while its files are copied, unless a dump has all of it. Redis is
     // only paused: stopping one that keeps everything in memory would empty it. Everything else keeps running, and only
     // freezes for the moment its SQLite files are copied.
     let is_self = ext.container_id == self_cfg.self_container_id
     let decide = opts.quiesce_mode.is_empty() || opts.quiesce_mode == "auto"
-    let unsafe_db = !ext.db.db_type.is_empty() && ext.db.db_type != "sqlite" && dump.file.is_empty()
+    let unsafe_db = !ext.db.db_type.is_empty() && ext.db.db_type != "sqlite" && !is_enough(dump)
     let quiesce = if eff_scope == "config_only" || !running || !has_data || opts.quiesce_mode == "live" {
         ""
     } else if is_self {
@@ -1278,12 +1314,16 @@ fn make_backup(
     let db_name = "${ddd.databases.title(ext.db.db_type)} ${ext.db.version}".trim()
     let db_method = ""
     if !ext.db.db_type.is_empty() {
-        db_method = if !dump.file.is_empty() {
+        db_method = if is_enough(dump) {
             if dumped is .Some(_) { "${db_name}: dump" } else { "${db_name}: dump and files" }
         } else if !has_data {
-            "${db_name}: not copied"
+            if dump.file.is_empty() { "${db_name}: not copied" } else { "${db_name}: dump" }
         } else {
             "${db_name}: files, copied ${if quiesce == "stop" { "while it was stopped" } else if quiesce == "pause" { "while it was paused" } else if !running { "while it was not running" } else { "while it ran" }}"
+        }
+        if has_data && !dump.file.is_empty() && !is_enough(dump) { db_method = "${db_method}; also a dump of ${if dump.whole { "all databases, not all from the same moment" } else { "one database" }}" }
+        if !dump.file.is_empty() && !dump.one_moment && quiesce.is_empty() {
+            warnings.push("The dump of ${db_name} was read while the server went on, one table or collection after the other, so what is in it may not be from the same moment")
         }
         if unsafe_db && has_data && running && quiesce.is_empty() {
             warnings.push("The files of ${db_name} were copied while it ran and may be damaged. Let DDD decide what happens during the backup, or choose Pause or Stop")
@@ -1321,6 +1361,7 @@ fn make_backup(
         compression_level: opts.compression_level,
         freeze: freeze.clone(),
         freeze_dir: "${staging_dir}/freeze",
+        dump_in_part: !dump.file.is_empty() && !dump.whole && ext.db.db_type != "sqlite",
         index_path: if whole && !small { "${index_dir}/${ext.name}.idx" } else { "" },
         base_archive: if small { base.archive.clone() } else { "" },
         base_member: if small && !opts.claim_dir.is_empty() { ext.name.clone() } else { "" },

@@ -44,6 +44,7 @@ pub struct BackupJobSpec {
     base_image: str = "",      // whose archive in there has the image
     base_index: str = "",
     base_started_ns: i64 = 0i64,
+    dump_in_part: bool = false, // the database dump has one database, not all of the server
     seal_header: str = "",     // the beginning of an encrypted archive; its key comes in a variable
     mounts: Vec<MountSpec>,
     host_files: Vec<HostFileCopySpec>,
@@ -784,6 +785,7 @@ fn build_manifest_json(
     let by_dump = false
     for m in job.mounts { if !m.dumped.is_empty() { by_dump = true } }
     if by_dump { b.push_str(",\n  \"database_by_dump\": true") }
+    if job.dump_in_part { b.push_str(",\n  \"database_dump_in_part\": true") }
     if left_out > 0u64 {
         let used = Vec.new<str>()
         for m in job.mounts { for p in m.leave_out { if !used.contains(p) { used.push(p.clone()) } } }

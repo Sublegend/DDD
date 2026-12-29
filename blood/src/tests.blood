@@ -5237,6 +5237,60 @@ test "a_dumped_data_folder_keeps_what_people_put_there" {
     }
 }
 
+fn plan_of(archived: bool, consistency: str, in_part: bool, source: str) -> ddd.restore.DbPlan {
+    let gr = try { std.json.Value.parse(r#"{"database":{"type":"mysql"},"host_config":{"mounts":[{"type":"volume","source":"data","destination":"/var/lib/mysql"}]}}"#)? } catch { _ => std.json.Value.Null }
+    let scan = ddd.tar_gzip.scan_failure("")
+    scan.db_dumps = ["db_dumps/all_databases.sql"].to_vec()
+    if archived { scan.dir_mounts = ["data/volumes/d"].to_vec() }
+    scan.manifest_json = "{\"consistency\":\"${consistency}\"${if in_part { ",\"database_dump_in_part\":true" } else { "" }}}"
+    ddd.restore.plan_database(gr, scan, ["d"].to_vec(), ddd.restore.RestoreRequest { archive_filename: "", db_source: source.clone() })
+}
+
+test "only_a_dump_of_everything_replaces_the_files" {
+    let all = ddd.orchestrator.dump_made("postgres", "all_databases.sql", 9u64, "")
+    assert ddd.orchestrator.is_enough(all) && all.note.is_empty()
+    let one = ddd.orchestrator.dump_made("mysql", "all_databases.sql", 9u64, "ddd: not the whole server\nddd: without --events\n")
+    assert !ddd.orchestrator.is_enough(one) && one.note.contains("only the one database") && one.note.contains("without its events")
+    let mongo = ddd.orchestrator.dump_made("mongodb", "all_databases.archive", 9u64, "ddd: not of one moment\n")
+    assert mongo.whole && !ddd.orchestrator.is_enough(mongo)
+    assert ddd.orchestrator.MONGO_DUMP_SCRIPT.contains("ddd: not of one moment")
+
+    assert plan_of(true, "live", false, "auto").use_dump
+    assert !plan_of(true, "live", true, "auto").use_dump && plan_of(true, "live", true, "auto").message.contains("only one of its databases")
+    assert !plan_of(true, "stopped", true, "auto").use_dump
+    // When there is nothing else, or when it is asked for
+    assert plan_of(false, "live", true, "auto").in_part && plan_of(true, "stopped", true, "dump").in_part && !plan_of(true, "stopped", false, "dump").in_part
+}
+
+fn put_tool(root: str, name: str, text: str) needs { std.sys.Fs, std.os.Libc, ddd.posix.PosixPerm } fails { std.sys.IoError } {
+    std.sys.write_text("${root}/${name}", "#!/bin/sh\n${text}\n")?
+    let me = ddd.posix.stat_meta_ids(root)
+    let _ = ddd.posix.apply_metadata("${root}/${name}", me.uid, me.gid, 493u32, 1000000u64, false)
+}
+
+test "tables_without_snapshots_are_locked_for_the_dump" {
+    provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_engines")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        put_tool(root, "mysqld", "")?
+        let script = ddd.orchestrator.MYSQL_DUMP_SCRIPT
+        for (count, how) in [("0", "--single-transaction"), ("2", "--lock-all-tables"), ("", "--lock-all-tables")] {
+            put_tool(root, "mysql", "case \"$$*\" in *information_schema*) echo ${count};; esac")?
+            put_tool(root, "mysqldump", "echo \"$$*\" > ${root}/said")?
+            assert dump_says(root, script, ["MYSQL_ROOT_PASSWORD=pw"].to_vec()) == "-u root ${how} --quick --routines --events --triggers --flush-privileges --all-databases"
+        }
+        // A login for one database: it gets what it may read.
+        for (count, denied, how) in [
+            ("0", "nothing", "--single-transaction --quick --triggers --routines --events"), ("0", "--events", "--single-transaction --quick --triggers --routines"),
+            ("1", "nothing", "--lock-tables --quick --triggers --routines --events"), ("1", "--lock-tables", "--single-transaction --quick --triggers --routines --events"),
+        ] {
+            put_tool(root, "mysql", "[ \"$$2\" = me ] || exit 1; case \"$$*\" in *information_schema*) echo ${count};; esac")?
+            put_tool(root, "mysqldump", "case \"$$*\" in *--no-data*${denied}*) exit 2;; esac; echo \"$$*\" > ${root}/said")?
+            assert dump_says(root, script, ["MYSQL_USER=me", "MYSQL_DATABASE=crm"].to_vec()) == "-u me ${how} --no-tablespaces --databases crm"
+        }
+    }
+}
 
 fn dump_says(root: str, script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let _ = try { std.sys.Fs.remove("${root}/said")? } catch { _ => () }

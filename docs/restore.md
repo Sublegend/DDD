@@ -43,7 +43,7 @@ Every restore follows the same safe sequence (available in both the Web UI and `
 
 ## Database & Image Version Matching
 
-- **Databases:** If a PostgreSQL, MySQL, MariaDB, or MongoDB container was backed up live, DDD rebuilds the database from its logical dump in a private helper container. If it was paused or stopped for the backup, its raw data files are restored directly. (`db_source` overrides this choice.)
+- **Databases:** If a PostgreSQL, MySQL, MariaDB, or MongoDB container was backed up live, DDD rebuilds the database from its logical dump in a private helper container (unless that dump has only one of its databases, and the files are there). If it was paused or stopped for the backup, its raw data files are restored directly. (`db_source` overrides this choice.)
 - **Database version differences:** DDD compares the database version recorded in the Golden Record against the image available on the target host:
   1. If the available image cannot open the old data files, DDD pulls the exact recorded image (giving it its own tag so existing local tags stay untouched).
   2. Failing that, DDD loads the logical dump into the newer version.

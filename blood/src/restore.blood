@@ -491,7 +491,7 @@ fn set_out(archive_path: str, req: RestoreRequest, part: StackPart, stage: str) 
         archive_path: archive_path.clone(),
         stage: stage.clone(),
         gr: std.json.Value.Null,
-        db: DbPlan { use_dump: false, engine: "", mount: 0u64, skip: "", message: "", error: "" },
+        db: DbPlan { use_dump: false, in_part: false, engine: "", mount: 0u64, skip: "", message: "", error: "" },
         safe: [],
         orig_name: "",
         target: "",
@@ -516,8 +516,9 @@ fn set_out(archive_path: str, req: RestoreRequest, part: StackPart, stage: str) 
 }
 
 /// Where a database server's data comes from.
-struct DbPlan {
+pub struct DbPlan {
     use_dump: bool,
+    in_part: bool,   // the dump has one database, not all of the server
     engine: str,
     mount: u64,      // index of the mount that holds the data folder
     skip: str,       // the data folder below that mount, "." when they are the same
@@ -1297,7 +1298,9 @@ fn get_ready(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd
         if req.db_source == "auto" {
             let by_dump = req.clone()
             by_dump.db_source = "dump"
-            db = plan_database(gr, scan, safe, by_dump)
+            let instead = plan_database(gr, scan, safe, by_dump)
+            // One of several databases is not what was asked for.
+            if !instead.in_part { db = instead }
         }
         if db.use_dump {
             warn(mut u.r, "${what}. The database was rebuilt from its dump instead")
@@ -1498,8 +1501,8 @@ fn networks_when_alone(gr: view std.json.Value, req: RestoreRequest, sandbox: bo
 }
 
 /// The data folder of a database server and what to do with it.
-fn plan_database(gr: view std.json.Value, scan: ddd.tar_gzip.TarScanResult, safe: Vec<str>, req: RestoreRequest) -> DbPlan {
-    let none = DbPlan { use_dump: false, engine: "", mount: 0u64, skip: "", message: "", error: "" }
+pub fn plan_database(gr: view std.json.Value, scan: ddd.tar_gzip.TarScanResult, safe: Vec<str>, req: RestoreRequest) -> DbPlan {
+    let none = DbPlan { use_dump: false, in_part: false, engine: "", mount: 0u64, skip: "", message: "", error: "" }
     let engine = match gr.get_view("database") { .Some(dv) => ddd.orchestrator.get_jstr(dv, "type"), .None => "" }
     let dump_file = ddd.databases.dump_file(engine)
     let has_dump = scan.db_dumps.contains("db_dumps/${dump_file}")
@@ -1529,9 +1532,13 @@ fn plan_database(gr: view std.json.Value, scan: ddd.tar_gzip.TarScanResult, safe
     let archived = scan.dir_mounts.contains("data/${kind}/${safe[idx]}")
     let manifest = try { std.json.Value.parse(scan.manifest_json)? } catch { _ => std.json.Value.Null }
     let copied_live = ddd.orchestrator.get_jstr(manifest, "consistency") == "live"
-    let want = req.import_db_dump && req.db_source != "files" && (req.db_source == "dump" || !archived || copied_live || scan.database_by_dump)
+    // A dump of one database is no replacement for the files, which have all of them.
+    let in_part = ddd.golden_record.get_bool_field(manifest, "database_dump_in_part", false)
+    let want = req.import_db_dump && req.db_source != "files" && (req.db_source == "dump" || !archived || (copied_live && !in_part) || scan.database_by_dump)
     if !want {
-        none.message = if copied_live {
+        none.message = if copied_live && in_part {
+            "Database restored from files that were copied while it ran and may be damaged. The dump db_dumps/${dump_file} in the archive has only one of its databases, without the users."
+        } else if copied_live {
             "Database restored from files that were copied while it ran. The dump db_dumps/${dump_file} in the archive is the safer copy."
         } else {
             "Database restored from its files, which were copied while it was paused or stopped."
@@ -1540,6 +1547,7 @@ fn plan_database(gr: view std.json.Value, scan: ddd.tar_gzip.TarScanResult, safe
     }
     DbPlan {
         use_dump: true,
+        in_part: in_part,
         engine: engine.clone(),
         mount: idx,
         skip: below,
@@ -2269,7 +2277,11 @@ fn load_dump(
         err = ddd.docker_api.stop_container(sock_path, cid, 300u64)
     }
     ddd.docker_api.remove_helper(sock_path, cid)
-    if err.is_empty() { r.db_import_message = "Database rebuilt from its dump (roles, users and all databases)." }
+    if err.is_empty() {
+        r.db_import_message = if db.in_part {
+            "Database rebuilt from its dump, which has only the one database that DDD had a login for. Other databases and users are not in it."
+        } else { "Database rebuilt from its dump (roles, users and all databases)." }
+    }
     err
 }
 
