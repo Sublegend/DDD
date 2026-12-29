@@ -1085,17 +1085,14 @@ pub fn other_spelling(dir: str, name: str) -> str needs { std.sys.Fs } {
     found
 }
 
-/// Would this name take the place of something else from the same archive, because the folder does not tell upper and lower
-/// case apart? Both passed their checksum, so nobody would notice that one of them is gone. `beside`: the folder in the
-/// archive, when it is known.
-fn is_case_clash(mut m: TarStreamMachine, root: str, dir: str, name: str, beside: str) -> bool needs { std.sys.Fs } {
+/// Would this name lead to something else, because the folder does not tell upper and lower case apart? Both can be from
+/// this backup, or from the full one it builds on, and have passed their checksum, so nobody would notice that one of them
+/// is gone. Whose it is does not matter: nothing is lost by stopping. `beside`: the folder in the archive, when it is known.
+fn is_case_clash(mut m: TarStreamMachine, dir: str, name: str, beside: str) -> bool needs { std.sys.Fs } {
     let there = other_spelling(dir, name)
     if there.is_empty() { return false }
-    // Where nothing old is left, all that is there came out of this archive.
-    let ours = !beside.is_empty() && m.file_hashes.contains("${beside}/${there}")
-    for t in m.targets { if (t.replace_existing || t.vacant) && ddd.posix.is_within(root, t.dest_dir) { ours = true } }
-    if ours { set_error(mut m, "'${name}' and '${there}'${if beside.is_empty() { "" } else { " in ${beside}" }} differ only in upper and lower case, and the folder they go to can hold only one of them. Restore into a Docker volume or a folder that can hold both") }
-    ours
+    set_error(mut m, "'${name}' and '${there}'${if beside.is_empty() { "" } else { " in ${beside}" }} differ only in upper and lower case, and the folder they go to can hold only one of them. Restore into a Docker volume or a folder that can hold both")
+    true
 }
 
 /// Create the directory `rel` below `root` and open it as `safe_fd`, refusing to pass through a symlink. A link or file left there by an
@@ -1105,9 +1102,11 @@ fn ensure_real_dir(mut m: TarStreamMachine, root: str, rel: str, replace: bool) 
     if m.safe_dir == full && m.safe_fd >= 0i32 { return true }
     let made = try { std.sys.Fs.make_dir_all(root)?; true } catch { _ => false }
     if !made { return false }
+    // The way to the last folder was looked at already, and most of it is the same.
+    let before = std.mem.take(mut m.safe_dir)
+    let walked = root.clone()
     ddd.posix.close_dir(m.safe_fd)
     m.safe_fd = -1i32
-    m.safe_dir = ""
     let at = ddd.posix.open_dir("${root}/.")
     for seg in rel.split("/") {
         if at < 0i32 { return false }
@@ -1115,14 +1114,17 @@ fn ensure_real_dir(mut m: TarStreamMachine, root: str, rel: str, replace: bool) 
         let here = at
         defer ddd.posix.close_dir(here)
         let cur = "${ddd.posix.via(here)}/${seg}"
+        walked = "${walked}/${seg}"
         at = -1i32
         let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.lstat(cur)?.kind) } catch { _ => .None }
         if kind is .Some(k) {
+            // Also a folder: the files of two that become one would replace each other.
+            if !ddd.posix.is_within(before, walked) && is_case_clash(mut m, ddd.posix.via(here), seg, "") { return false }
             if k is std.sys.FileKind.Dir {
                 at = ddd.posix.open_dir(cur)
                 continue
             }
-            if !replace || is_case_clash(mut m, root, ddd.posix.via(here), seg, "") { return false }
+            if !replace { return false }
             let removed = try { std.sys.Fs.remove(cur)?; true } catch { _ => false }
             if !removed { return false }
         }
@@ -1304,7 +1306,7 @@ fn open_output(mut m: TarStreamMachine, root: str, rel: str) needs { std.sys.Fs 
         return
     }
     let dest = if rel.is_empty() { root.clone() } else { "${ddd.posix.via(m.safe_fd)}/${split_rel(rel).1}" }
-    if !rel.is_empty() && is_case_clash(mut m, root, ddd.posix.via(m.safe_fd), split_rel(rel).1, ddd.posix.parent_dir(m.cur_path)) { return }
+    if !rel.is_empty() && is_case_clash(mut m, ddd.posix.via(m.safe_fd), split_rel(rel).1, ddd.posix.parent_dir(m.cur_path)) { return }
     let _ = try { std.sys.Fs.remove(dest)? } catch { _ => () }
     // CreateNew never follows a link that is still in the way.
     let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(dest, std.sys.OpenHow.CreateNew)?) } catch { _ => .None }
@@ -1631,7 +1633,8 @@ fn create_links(mut m: TarStreamMachine) needs { std.sys.Fs, ddd.posix.PosixPerm
         // A folder of the same name stays: its owner and mode are set later, and that must not reach through a link.
         let ready = !l.rel.is_empty() && ensure_real_dir(mut m, l.root, dir, false)
         let dest = "${ddd.posix.via(m.safe_fd)}/${name}"
-        if ready && is_case_clash(mut m, l.root, ddd.posix.via(m.safe_fd), name, "") { return }
+        if ready { let _ = is_case_clash(mut m, ddd.posix.via(m.safe_fd), name, "") }
+        if !m.error.is_empty() { return }
         let made = ready && !is_real_dir(dest) && try {
             let _ = try { std.sys.Fs.remove(dest)? } catch { _ => () }
             std.sys.Fs.symlink(l.target, dest)?

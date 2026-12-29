@@ -902,7 +902,7 @@ fn files_steps(job: FilesJob, roots: Vec<OpenRoot>, mut r: FilesResult) needs { 
         let k = root_of(roots, job.picks[i].root) ?? 0u64
         tops.push(ddd.posix.via(roots[k].fd))
         made.push("${ddd.posix.via(roots[k].stage)}/${i}")
-        targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: job.picks[i].path.clone(), dest_dir: made[i].clone(), on_host: job.picks[i].on_host, vacant: true })
+        targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: job.picks[i].path.clone(), dest_dir: made[i].clone(), on_host: job.picks[i].on_host })
     }
     let base = Vec.new<ddd.tar_gzip.ListedFile>()
     let between = Vec.new<ddd.tar_gzip.ListedEntry>() // folders on the way to what was chosen

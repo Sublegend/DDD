@@ -6101,3 +6101,105 @@ test "names_that_differ_only_in_case_do_not_replace_each_other" {
         }
     }
 }
+
+/// A disk that does not tell upper and lower case apart: a name also leads to what is there under another spelling.
+layer CaseBlind: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let dir = ddd.posix.parent_dir(path)
+        let there = path.clone()
+        if !dir.is_empty() && !std.sys.Fs.exists(path)? {
+            let entries = try { std.sys.Fs.list("${dir}/")? } catch { std.sys.IoError { .. } => [] }
+            for e in entries { if std.text.lower("${dir}/${e.name}") == std.text.lower(path) { there = "${dir}/${e.name}" } }
+        }
+        std.sys.Fs.stat(there)?
+    }
+    ..
+}
+
+/// Unpack `entries` into `out` on such a disk. A path that ends in "/" is a folder, and one with "->" is a link.
+fn unpack_case_blind(root: str, out: str, entries: Vec<str>) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let tar = std.bytes.Bytes.new()
+    for e in entries {
+        let parts = e.split("->")
+        let path = "containers/${parts[0u64]}"
+        if parts.len() > 1u64 {
+            tar.push_bytes(ddd.tar_gzip.build_entry_header(path, 511u32, 0u32, 0u32, 0u64, 0u64, 50u8, parts[1u64]).view_of())
+        } else if e.ends_with("/") {
+            tar.push_bytes(ddd.tar_gzip.build_entry_header(path, 493u32, 0u32, 0u32, 0u64, 0u64, 53u8, "").view_of())
+        } else {
+            tar.push_bytes(ddd.tar_gzip.build_entry_header(path, 420u32, 0u32, 0u32, 4u64, 0u64, 48u8, "").view_of())
+            tar.push_str("text")
+            tar.push_bytes([0u8; 508])
+        }
+    }
+    tar.push_bytes([0u8; 1024])
+    let _ = try { std.sys.Fs.write("${root}/blind.tar", tar.view_of().to_vec())? } catch { _ => () }
+    // Neither replaced nor known to be empty: whose files these are must not matter.
+    provide { CaseBlind } {
+        ddd.tar_gzip.scan_or_extract_archive("${root}/blind.tar", [ddd.tar_gzip.ExtractTarget { arc_prefix: "containers", dest_dir: out.clone() }], false, false)
+    }
+}
+
+test "nothing_that_differs_only_in_case_is_lost_on_a_disk_that_cannot_tell" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_blind")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let n: u64 = 0u64
+        let bad = Vec.new<str>()
+        for (what, entries) in [
+            ("the same file in two folders", ["App/a", "app/a"].to_vec()),
+            ("other files in two folders", ["App/a", "app/b"].to_vec()),
+            ("two folders by themselves", ["App/", "app/"].to_vec()),
+            ("a folder further up", ["x/App/y/a", "x/app/y/a"].to_vec()),
+            ("two files", ["x/Makefile", "x/makefile"].to_vec()),
+            ("a file and a folder", ["foo", "Foo/a"].to_vec()),
+            ("a file and a link", ["README", "readme->a"].to_vec()),
+            ("a folder and a link", ["App/a", "app->a"].to_vec()),
+            ("two links", ["Now->a", "now->b"].to_vec()),
+        ] {
+            n = n + 1u64
+            let scan = unpack_case_blind(root, "${root}/out${n}", entries)
+            if scan.ok || !scan.error.contains("differ only in upper and lower case") { bad.push("${what}: ${scan.error}") }
+        }
+        assert std.text.join(bad, "; ") == ""
+        // The way back into a folder is the same folder, and names that are alike in no other way are fine.
+        let fine = unpack_case_blind(root, "${root}/fine", ["App/", "App/a", "b/c", "App/d/e", "App/f", "now->App", "App/link->a"].to_vec())
+        assert !fine.error.contains("upper and lower") && fine.warnings.is_empty()
+        for f in ["App/a", "b/c", "App/d/e", "App/f"] { assert std.sys.Fs.read_text("${root}/fine/${f}")? == "text" }
+        assert std.sys.Fs.read_link("${root}/fine/App/link")? == "a"
+    }
+}
+
+test "a_small_backup_does_not_replace_a_file_of_its_full_one_that_differs_in_case" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_blind_base")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/src/Makefile", "upper")?
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"app\"}}")?
+        let mount = ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }
+        let full_job = test_job(root, "full", [mount.clone()])
+        full_job.index_path = "${root}/idx"
+        let full = run_test_backup(root, full_job)
+        assert full.ok
+        std.sys.write_text("${root}/src/other", "new")?
+        for name in ["same", "clash"] {
+            if name == "clash" { std.sys.write_text("${root}/src/makefile", "lower")? }
+            let job = test_job(root, name, [mount.clone()])
+            job.base_archive = "full.tar.gz"
+            job.base_sha256 = full.archive_sha256.clone()
+            job.base_index = "${root}/idx"
+            job.base_started_ns = full.started_ns + 3600000000000i64
+            let small = run_test_backup(root, job)
+            assert small.ok && small.base_files == 1u64
+            let res = provide { CaseBlind } {
+                restore_with(root, ddd.worker.RestoreJobSpec { archive_path: "${root}/${name}.tar.gz", base_path: "${root}/full.tar.gz", targets: [ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/d", dest_dir: "${root}/${name}" }] })
+            }
+            assert res.ok == (name == "same")
+            if !res.ok { assert res.error.contains("differ only in upper and lower case") }
+            assert std.sys.Fs.read_text("${root}/${name}/Makefile")? == "upper"
+        }
+    }
+}
