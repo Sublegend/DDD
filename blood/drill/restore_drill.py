@@ -1938,7 +1938,7 @@ def scenario_beside():
     r = api("src", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": ARCHIVES["stack"], "mode": "direct"})
     check("in-place restore over a running stack is refused", not r.get("ok") and "RUNNING" in r.get("error", ""), r.get("error"))
     r = api("src", "POST", "/api/restore/stack/execute?sync=1", {"archive_filename": ARCHIVES["stack"], "mode": "compose", "target_suffix": ""})
-    check("export into live volumes is refused", not r.get("ok") and "live volume" in r.get("error", ""), r.get("error"))
+    check("export into live volumes is refused", not r.get("ok") and "RUNNING" in r.get("error", ""), r.get("error"))
     expect("original still runs", docker("src", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", "shop-web-1", "shop-db-1"), before)
 
 

@@ -126,6 +126,7 @@ pub struct RestoreWorkerOutput {
     held: Vec<Aside> = [],
     loading: bool = false, // the folder for the database was made
     stuck: bool = false,   // it failed, and not all old contents could be put back
+    kept_in: Vec<Aside> = [], // folders with files the backup left out, which could not be brought back from there
 }
 
 /// The lines of `checksums.sha256`. They wait in a file next to the archive: with a million files they are 100 MB, and
@@ -1055,6 +1056,20 @@ fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError }
     out
 }
 
+/// Names that are not valid UTF-8 count as well.
+fn holds_nothing(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() { return false }
+    for e in listing.entries { if e.name != "lost+found" { return false } }
+    true
+}
+
+/// Is a place still as empty as it was when the restore was planned?
+fn is_vacant(t: ddd.tar_gzip.ExtractTarget) -> bool needs { std.sys.Fs } {
+    if !is_present(t.dest_dir) { return true }
+    !t.single_file && (try { holds_nothing(t.dest_dir)? } catch { std.sys.IoError { .. } => false })
+}
+
 fn delete_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Dir {
         std.sys.Fs.remove_tree(path)?
@@ -1233,13 +1248,15 @@ pub fn kept_of(t: ddd.tar_gzip.ExtractTarget, old: str) -> Vec<Kept> needs { std
     out
 }
 
-fn note_kept(t: ddd.tar_gzip.ExtractTarget, old: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Returns whether anything is to stay.
+fn note_kept(t: ddd.tar_gzip.ExtractTarget, old: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     // The application can have put anything there.
     if is_present("${old}/${KEEP_LIST}") { delete_path("${old}/${KEEP_LIST}")? }
     let kept = kept_of(t, old)?
-    if kept.is_empty() { return }
+    if kept.is_empty() { return false }
     std.sys.Fs.close_quiet(std.sys.Fs.open("${old}/${KEEP_LIST}", std.sys.OpenHow.CreateNew)?)
     if !ddd.orchestrator.write_file("${old}/${KEEP_LIST}", std.json.encode(kept)) { fail std.sys.io_of(28i32, old) }
+    true
 }
 
 fn is_folder_at(path: str) -> bool needs { std.sys.Fs } {
@@ -1253,7 +1270,7 @@ pub fn around_what_stays(t: ddd.tar_gzip.ExtractTarget) -> ddd.tar_gzip.ExtractT
     for s in t.stays {
         let at = "${t.dest_dir}/${s}"
         // An empty folder is nothing to keep.
-        let is_empty = is_folder_at(at) && (try { names_in(at)?.is_empty() } catch { std.sys.IoError { .. } => false })
+        let is_empty = is_folder_at(at) && (try { holds_nothing(at)? } catch { std.sys.IoError { .. } => false })
         if is_present(at) && !is_empty { out.skip_inner.push(s.clone()) }
     }
     out
@@ -1265,13 +1282,40 @@ fn merge(from: str, to: str, as_is: bool) needs { std.sys.Fs } fails { std.sys.I
     if !is_present(to) { std.sys.Fs.rename(from, to)?; return }
     if as_is {
         // An empty folder is nothing to keep.
-        if is_folder_at(from) && names_in(from)?.is_empty() { return }
+        if is_folder_at(from) && holds_nothing(from)? { return }
         delete_path(to)?
         std.sys.Fs.rename(from, to)?
         return
     }
     if !is_folder_at(from) || !is_folder_at(to) { return }
+    // The backup has a folder it left the contents of out as an empty one. The old one takes its place as a whole, so
+    // nothing in it has to be listed: a name that is not valid UTF-8 cannot be moved by itself.
+    if is_bare(to)? {
+        std.sys.Fs.remove_tree(to)?
+        std.sys.Fs.rename(from, to)?
+        return
+    }
     for n in names_in(from)? { merge("${from}/${n}", "${to}/${n}", false)? }
+}
+
+fn is_bare(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    listing.entries.is_empty() && listing.invalid.is_empty()
+}
+
+/// Would [merge] get through? It fails where that one would have to move a name it cannot say.
+fn try_merge(from: str, to: str, as_is: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if as_is || !is_folder_at(from) || !is_folder_at(to) || is_bare(to)? { return }
+    for n in names_in(from)? { try_merge("${from}/${n}", "${to}/${n}", false)? }
+}
+
+/// Can all that stays come over from `old` into `dir`, where the new files are by now? Asked while the old contents can
+/// still go back as a whole.
+pub fn can_bring_over(dir: str, old: str) -> bool needs { std.sys.Fs } {
+    try {
+        for k in read_kept(old)? { if is_plain_path(k.path) { try_merge("${old}/${k.path}", "${dir}/${k.path}", k.as_is)? } }
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Bring over what stays. Can be done again when it was cut off. Returns what the folder with the rest is called now.
@@ -1317,6 +1361,15 @@ fn drop_old(a: Aside) -> str needs { std.sys.Clock, std.os.Libc, ddd.posix.Posix
     try { std.sys.Fs.remove_tree("${a.dir}/${gone}")?; "" } catch { std.sys.IoError { .. } => "Old files are still in ${gone} and can be deleted" }
 }
 
+/// After [drop_old] failed: the folder that still holds files the backup had left out. Empty when only old files are left
+/// that nobody needs.
+fn still_kept_in(a: Aside) -> str needs { std.sys.Fs } {
+    if a.name == FILE_OLD { return "" }
+    let keeping = std.text.replace(a.name, ASIDE_PREVIOUS, ASIDE_KEEPING)
+    if is_present("${a.dir}/${keeping}") { return keeping }
+    if is_present("${a.dir}/${a.name}/${KEEP_LIST}") { a.name.clone() } else { "" }
+}
+
 fn copy_owner(from: str, to: str) needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let m = ddd.posix.stat_meta_ids(from)
     let _ = ddd.posix.apply_metadata(to, m.uid, m.gid, m.mode, ddd.posix.now_epoch_secs(), false)
@@ -1326,6 +1379,7 @@ fn copy_owner(from: str, to: str) needs { std.sys.Clock, std.os.Libc, ddd.posix.
 pub struct Aside {
     dir: str,
     name: str,
+    keeps: bool = false, // something in there was left out of the backup and has to come back
 }
 
 @derive(std.Json)
@@ -1501,7 +1555,7 @@ pub fn run_probe_job(job_path: str) -> Vec<PathState> needs { std.sys.Fs } {
         let real = path_on_host(p)
         let state = try {
             if std.sys.Fs.lstat(real)?.kind is std.sys.FileKind.Dir {
-                if std.sys.Fs.list_lossless(real)?.entries.is_empty() { "empty" } else { "used" }
+                if is_bare(real)? { "empty" } else { "used" }
             } else { "file" }
         } catch { std.sys.IoError { .. } => if is_present(real) { "used" } else { "missing" } }
         let at: view str = real["/host".len()..real.len()]
@@ -1571,7 +1625,9 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
             let left = try { drop_old(a)? } catch {
                 std.sys.IoError { .. } => {
                     out.ok = false
-                    out.error = "'${a.name}' could not be removed"
+                    let kept = still_kept_in(a)
+                    out.error = if kept.is_empty() { "'${a.name}' could not be removed" } else { "What the backup had left out could not be brought back from '${kept}'" }
+                    if !kept.is_empty() { out.kept_in.push(Aside { dir: a.dir.clone(), name: kept, keeps: true }) }
                     ""
                 }
             }
@@ -1606,7 +1662,12 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
     let warnings = Vec.new<str>()
     let asides = Vec.new<Aside>()
     let problem = ""
+    // Getting an image can take minutes, and somebody may have begun to use the folder meanwhile.
     for t in job.targets {
+        if problem.is_empty() && t.vacant && !is_vacant(t) { problem = "Files have appeared where ${t.arc_prefix} goes since that was checked, so nothing was changed. Look at them, then restore again" }
+    }
+    for t in job.targets {
+        if !problem.is_empty() { break }
         let nothing = t.mark_empty && !t.replace_existing && (try { names_in(t.dest_dir)?.is_empty() } catch { std.sys.IoError { .. } => false })
         if t.single_file {
             let done = try { set_aside_file(t.dest_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -1624,7 +1685,7 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
             }
             if !name.is_empty() {
                 asides.push(Aside { dir: t.dest_dir.clone(), name: name.clone() })
-                let noted = try { note_kept(t, "${t.dest_dir}/${name}")?; true } catch { std.sys.IoError { .. } => false }
+                let noted = try { asides[asides.len() - 1u64].keeps = note_kept(t, "${t.dest_dir}/${name}")?; true } catch { std.sys.IoError { .. } => false }
                 if !noted {
                     problem = "What the backup left out of ${t.arc_prefix} could not be kept"
                     break
@@ -1661,6 +1722,11 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
         scan.error = problem
     }
     let final_ok = scan.ok
+    for a in asides {
+        if !final_ok || !a.keeps || can_bring_over(a.dir, "${a.dir}/${a.name}") { continue }
+        final_ok = false
+        scan.error = "What the backup left out could not be brought back: it would have to be merged with files of the backup, and it has names that are not valid UTF-8 or a folder that cannot be read"
+    }
     let held = Vec.new<Aside>()
     let loading = false
     for a in asides {
@@ -1673,12 +1739,17 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
         }
     }
     if !final_ok { asides.reverse() }
+    let kept_in = Vec.new<Aside>()
     let stuck = false
     for a in asides {
         if final_ok && job.hold.contains(a.dir) {
             held.push(a.clone())
         } else if final_ok {
-            let left = try { drop_old(a)? } catch { std.sys.IoError { .. } => "Old files are still in ${a.name} and can be deleted" }
+            let left = try { drop_old(a)? } catch { std.sys.IoError { .. } => {
+                let kept = still_kept_in(a)
+                if !kept.is_empty() { kept_in.push(Aside { dir: a.dir.clone(), name: kept.clone(), keeps: true }) }
+                if kept.is_empty() { "Old files are still in ${a.name} and can be deleted" } else { "" }
+            } }
             if !left.is_empty() { warnings.push(left) }
         } else {
             let _ = try { if a.name == FILE_OLD { let _ = recover_file(a.dir)? } else { put_back(a.dir, a.name)? } } catch {
@@ -1704,5 +1775,6 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
         held: move held,
         loading: loading,
         stuck: stuck,
+        kept_in: move kept_in,
     }
 }

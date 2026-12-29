@@ -20,6 +20,8 @@ Every restore follows the same safe sequence (available in both the Web UI and `
 ### Mode A — Safe Default (Compose + Data)
 - Restores volume data with numeric **`UID:GID`** (`lchown`) and POSIX permissions (`chmod`) preserved.
 - Generates a clean, downloadable `docker-compose.yml` and `.env` so you can review and start the workload yourself.
+- **Volumes that already hold files are not replaced unasked:** the restore stops before changing anything until you allow it with `--replace-volumes` (`replace_volumes: true` in the REST API), or restore under another name.
+- **Under the original names**, the original container has to be removed first, even when it is stopped. Otherwise the restore is refused.
 
 ### Mode B — Direct (In-Place) or Sandbox Clone
 - **Sandbox Clone (default for CLI `/ddd restore <archive>`):**
@@ -28,7 +30,8 @@ Every restore follows the same safe sequence (available in both the Web UI and `
 - **In-Place Restore (`--mode direct`):**
   - Restores one-to-one: container name, networks & aliases, published ports, limits, tmpfs, read-only root, security options, ulimits, sysctls, logging, labels, shared volumes, host bind folders at their original paths, and Compose/`.env` files in their project folder.
   - Requires the existing container to be removed first (DDD will not silently delete a running container).
-  - Never overwrites a non-empty host folder unasked — pre-flight stops before changing anything until you explicitly allow replacing it or pick another path.
+  - Never overwrites a non-empty host folder unasked — pre-flight stops before changing anything until you explicitly allow replacing it or pick another path. A folder that cannot be checked is never written to, even with `replace_folders`.
+  - Looks again right before it writes: if a container has started on a folder meanwhile, or files have appeared in one that was empty, nothing is changed.
   - Because in-place restore reapplies container privileges, **only restore in place from archives you trust**.
 
 ---
@@ -44,6 +47,7 @@ Every restore follows the same safe sequence (available in both the Web UI and `
 ## Incomplete Backups & Excluded Files
 
 - **Files a backup missed:** When DDD cannot read a file, the backup says so (`files_missed`, and the first 100 paths in `missed_paths`), and pre-flight shows a warning. An in-place restore from it is refused, because replacing the old contents would delete the only copy of those files. Restore a sandbox clone instead, or accept it with `--allow-incomplete` (`allow_incomplete: true`, or the checkbox in the wizard).
+- **Files you excluded:** They stay on this computer when a volume or folder is replaced. DDD checks that they can be brought back before it deletes anything old, and otherwise undoes the restore. If bringing them back fails after that point, the restore reports an error, names the `.ddd-keeping-*` folder they are in, and does not start the container.
 
 ---
 

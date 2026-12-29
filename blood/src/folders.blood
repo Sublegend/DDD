@@ -130,12 +130,32 @@ pub fn plan_binds(
 
 /// What is at these host paths now. Only the host can say, so a worker looks. Paths it could not check are missing.
 pub fn probe(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, paths: Vec<str>) -> Vec<ddd.worker.PathState> needs { std.sys.Net, std.sys.Fs } {
+    probe_in(sock_path, self_cfg, ["/:/host:ro"].to_vec(), paths)
+}
+
+/// The same for volumes: "missing", "empty", "used" or "unknown" for each name.
+pub fn probe_volumes(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, names: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Fs } {
+    let binds = Vec.new<str>()
+    let paths = Vec.new<str>()
+    for i in 0u64..names.len() {
+        binds.push("${names[i]}:/host/${i}:ro")
+        paths.push("/${i}")
+    }
+    let states = probe_in(sock_path, self_cfg, binds, paths)
+    let out = Vec.new<str>()
+    for p in paths { out.push(state_of(states, p)) }
+    out
+}
+
+fn probe_in(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, binds: Vec<str>, paths: Vec<str>) -> Vec<ddd.worker.PathState> needs { std.sys.Net, std.sys.Fs } {
     let out = Vec.new<ddd.worker.PathState>()
     if paths.is_empty() { return out }
     let job = "${ddd.state.ensure_meta_dir(self_cfg.backup_dir)}/probe_${std.perf.now_ns()}.json"
     if !ddd.orchestrator.write_file(job, std.json.encode(paths)) { return out }
     let body = std.bytes.Bytes.with_capacity(1024u64)
-    ddd.orchestrator.push_worker_container(mut body, self_cfg, "probe", job, "host folders", [ddd.orchestrator.build_backup_mount_entry(self_cfg), "/:/host:ro"].to_vec(), [], "", "fast", "")
+    let all = [ddd.orchestrator.build_backup_mount_entry(self_cfg)].to_vec()
+    for b in binds { all.push(b.clone()) }
+    ddd.orchestrator.push_worker_container(mut body, self_cfg, "probe", job, "host folders", all, [], "", "fast", "")
     let (id, _) = ddd.docker_api.create_container_checked(sock_path, "ddd-worker-probe-${std.perf.now_ns()}", try { body.to_str()? } catch { _ => "{}" })
     if !id.is_empty() {
         let (started, _) = ddd.docker_api.start_container_checked(sock_path, id)
@@ -237,6 +257,18 @@ pub fn in_use(busy: Vec<InUse>, host: str, holds_files: bool) -> str {
     ""
 }
 
+/// The same for all that a restore is about to fill, asked again right before it does: a container may have been started
+/// while the image was downloaded. `vacant`: those that held nothing. `own`: containers this restore made itself.
+pub fn still_free(busy: Vec<InUse>, hosts: Vec<str>, vacant: Vec<str>, own: Vec<str>) -> str {
+    let others = Vec.new<InUse>()
+    for b in busy { if !own.contains(b.name) { others.push(b.clone()) } }
+    for h in hosts {
+        let taken = in_use(others, h, !vacant.contains(h))
+        if !taken.is_empty() { return "${taken}. Nothing was changed" }
+    }
+    ""
+}
+
 /// Where the backup folder is on the host, empty when it is a volume.
 fn own_folder(self_cfg: ddd.docker_api.SelfMountConfig) -> str {
     if self_cfg.backup_mount_type == "bind" { ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(self_cfg.backup_mount_source)) } else { "" }
@@ -309,8 +341,9 @@ pub fn left_alone(planned: Vec<Planned>, replace: bool) -> (Vec<str>, str) {
     (out, "")
 }
 
-/// Refuse a restore that would write where it must not, before it changes anything. Returns an error text.
-pub fn check(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, planned: Vec<Planned>, replace: bool) -> str needs { std.sys.Net, std.sys.Fs } {
+/// Refuse a restore that would write where it must not, before it changes anything. Returns an error text. `vacant` gets
+/// the folders and files that hold nothing yet.
+pub fn check(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, planned: Vec<Planned>, replace: bool, mut vacant: Vec<str>) -> str needs { std.sys.Net, std.sys.Fs } {
     let filled = Vec.new<Planned>()
     let used_as_is = Vec.new<Planned>()
     for p in planned {
@@ -337,22 +370,32 @@ pub fn check(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, planned: 
     for p in planned_paths(used_as_is) { if !paths.contains(p) { paths.push(p.clone()) } }
     for p in own_places(self_cfg) { if !paths.contains(p) { paths.push(p.clone()) } }
     let states = probe(sock_path, self_cfg, paths)
-    let used = Vec.new<str>()
     for p in used_as_is { if is_lost(states, p.place.host) { return no_drive(p) } }
+    refusal(self_cfg, states, busy, filled, replace, mut vacant)
+}
+
+/// What the host says about the folders and files that will be filled, and why that may not be done.
+pub fn refusal(self_cfg: ddd.docker_api.SelfMountConfig, states: Vec<ddd.worker.PathState>, busy: Vec<InUse>, filled: Vec<Planned>, replace: bool, mut vacant: Vec<str>) -> str {
+    let used = Vec.new<str>()
     for p in filled {
         let host = p.place.host
+        let st = state_of(states, host)
+        // Without an answer, nobody knows where links lead or whether the files would last. Consent to replace files says
+        // nothing about that.
+        if st == "unknown" { return "${shown(host)} could not be checked on this host, so nothing was changed. Try again, or choose another folder for ${p.destination}" }
         let why = leads_astray(self_cfg, states, Goal { folder: host.clone(), below: "", whole: !p.is_file })
         if !why.is_empty() { return why }
         if is_lost(states, host) { return no_drive(p) }
-        let st = state_of(states, host)
-        let taken = in_use(busy, host, st == "used" || st == "file" || st == "unknown")
+        let taken = in_use(busy, host, st == "used" || st == "file")
         if !taken.is_empty() { return "${taken}, or choose another folder for ${p.destination}" }
         if !p.is_file && st == "file" { return "${shown(host)} is a file on this host, but ${p.destination} needs a folder. Remove it or choose another folder" }
         if p.is_file && (st == "used" || st == "empty") { return "${shown(host)} is a folder on this host, but the backup has a file for ${p.destination}. Remove it or choose another path" }
-        if (st == "used" || st == "file" || st == "unknown") && !used.contains(shown(host)) { used.push(shown(host)) }
+        if st == "used" || st == "file" {
+            if !used.contains(shown(host)) { used.push(shown(host)) }
+        } else if !vacant.contains(host) { vacant.push(host.clone()) }
     }
     if used.is_empty() || replace { return "" }
-    "These already hold files on this host, or could not be checked: ${std.text.join(used, ", ")}. Allow replacing them (replace_folders), or choose other folders"
+    "These already hold files on this host: ${std.text.join(used, ", ")}. Allow replacing them (replace_folders), or choose other folders"
 }
 
 // ---------------------------------------------------------------- the guide

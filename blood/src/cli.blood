@@ -14,6 +14,7 @@ pub struct Args {
     changes: bool = false,
     no_start: bool = false,
     replace_folders: bool = false,
+    replace_volumes: bool = false,
     allow_incomplete: bool = false,
     app_folder: str = "",
     app_from: str = "",
@@ -72,7 +73,7 @@ fn knows(cmd: str, flag: str) -> bool {
         else if cmd == "list" { "--json --service" }
         else if cmd == "verify" { "--json --all" }
         else if cmd == "download" { "--all --to" }
-        else if cmd == "restore" { "--json --mode --name --service --db --image --folders --replace-folders --allow-incomplete --if-one-fails --app-folder --app-from --bind --no-start --file --to --overwrite" }
+        else if cmd == "restore" { "--json --mode --name --service --db --image --folders --replace-folders --replace-volumes --allow-incomplete --if-one-fails --app-folder --app-from --bind --no-start --file --to --overwrite" }
         else if cmd == "config" { "--json --secrets --dry-run --from-offsite" }
         else if cmd == "containers" { "--json --sizes" }
         else if cmd == "settings" { "--json ${SETTINGS_SET}" }
@@ -133,7 +134,7 @@ pub fn parse(args: Vec<str>) -> Args {
             return a
         }
         a.given.push(flag.clone())
-        let is_switch = ["--help", "-h", "--json", "--all", "--no-secrets", "--changes", "--no-start", "--replace-folders", "--allow-incomplete", "--overwrite", "--secrets", "--dry-run", "--from-offsite",
+        let is_switch = ["--help", "-h", "--json", "--all", "--no-secrets", "--changes", "--no-start", "--replace-folders", "--replace-volumes", "--allow-incomplete", "--overwrite", "--secrets", "--dry-run", "--from-offsite",
             "--skip-media", "--keep-media", "--clear-leave-out", "--no-wait", "--full", "--offsite", "--no-offsite", "--enabled", "--disabled", "--sizes"].to_vec().contains(flag)
         if is_switch && has_value { a.error = "${flag} takes no value"; return a }
         if !is_switch && !has_value {
@@ -150,6 +151,7 @@ pub fn parse(args: Vec<str>) -> Args {
         else if flag == "--changes" { a.changes = true }
         else if flag == "--no-start" { a.no_start = true }
         else if flag == "--replace-folders" { a.replace_folders = true }
+        else if flag == "--replace-volumes" { a.replace_volumes = true }
         else if flag == "--allow-incomplete" { a.allow_incomplete = true }
         else if flag == "--overwrite" { a.overwrite = true }
         else if flag == "--secrets" { a.secrets = true }
@@ -418,7 +420,7 @@ pub fn help_text(cmd: str) -> str {
         return "ddd unpack <file>\n\nTake a file from 'ddd download' or the web page apart that lies in the backup folder. The file is gone afterwards, and the\nbackups that were in it are there instead.${shared}"
     }
     if cmd == "restore" {
-        return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen. Under the original\n                              names\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n   with --mode compose: volumes that hold files may be replaced\n  --allow-incomplete  restore in place although files are known to be missing from the backup. What this\n                     computer still has of them is deleted\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
+        return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen. Under the original\n                              names, the old container has to be gone and its volumes empty\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --replace-volumes  with --mode compose: volumes that hold files may be replaced\n  --allow-incomplete  restore in place although files are known to be missing from the backup. What this\n                     computer still has of them is deleted\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
     }
     "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd download <archive>           copy a backup out, with the full backup it needs\n  ddd unpack <file>                bring the backups of such a file back\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
 }
@@ -570,7 +572,7 @@ fn restore(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.
         let r = ddd.restore.restore_stack_and_tell(ctx.sock_path, ctx.self_cfg, ddd.restore.StackRestoreRequest {
             archive_filename: file, mode: a.mode.clone(), selected_services: a.services.clone(),
             target_suffix: if a.mode == "direct" { "" } else if a.name.is_empty() { "-restored" } else { a.name.clone() },
-            image_source: a.image.clone(), bind_path_overrides: a.binds.clone(), start_containers: !a.no_start, db_source: a.db.clone(), folders: a.folders.clone(), replace_folders: a.replace_folders, allow_incomplete: a.allow_incomplete, app_folder: a.app_folder.clone(), app_from: a.app_from.clone(), if_one_fails: a.if_one_fails.clone(),
+            image_source: a.image.clone(), bind_path_overrides: a.binds.clone(), start_containers: !a.no_start, db_source: a.db.clone(), folders: a.folders.clone(), replace_folders: a.replace_folders, replace_volumes: a.replace_volumes, allow_incomplete: a.allow_incomplete, app_folder: a.app_folder.clone(), app_from: a.app_from.clone(), if_one_fails: a.if_one_fails.clone(),
         }) { (_: u64, step: str) -> () => if !a.json { complain("${step}…") } }
         ddd.mcp.record_mcp_stack_restore(ctx, r)
         if a.json { say(std.json.encode(r)) } else if r.ok {
@@ -587,7 +589,7 @@ fn restore(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.
     if !a.services.is_empty() { complain("--service belongs to stack archives"); return 2u8 }
     let r = ddd.restore.restore_archive(ctx.sock_path, ctx.self_cfg, ddd.restore.RestoreRequest {
         archive_filename: file, mode: a.mode.clone(), target_name: a.name.clone(), skip_port_bindings: a.mode == "sandbox", start_container: !a.no_start,
-        db_source: a.db.clone(), image_source: a.image.clone(), bind_path_overrides: a.binds.clone(), folders: a.folders.clone(), replace_folders: a.replace_folders, allow_incomplete: a.allow_incomplete, app_folder: a.app_folder.clone(), app_from: a.app_from.clone(),
+        db_source: a.db.clone(), image_source: a.image.clone(), bind_path_overrides: a.binds.clone(), folders: a.folders.clone(), replace_folders: a.replace_folders, replace_volumes: a.replace_volumes, allow_incomplete: a.allow_incomplete, app_folder: a.app_folder.clone(), app_from: a.app_from.clone(),
     })
     ddd.mcp.record_mcp_restore(ctx, r)
     if a.json { say(std.json.encode(r)) } else if r.ok {

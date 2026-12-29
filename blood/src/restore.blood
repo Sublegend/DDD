@@ -17,6 +17,7 @@ pub struct RestoreRequest {
     stack_label: str = "", // groups the members of a safe stack clone
     folders: str = "auto", // "auto" | "original" | "volumes": where host folders go; auto is original for an in-place restore
     replace_folders: bool = false, // host folders that hold files may be replaced
+    replace_volumes: bool = false, // mode compose: volumes that hold files may be replaced
     allow_incomplete: bool = false, // in place: also from a backup that is known to have missed files
     app_folder: str = "", // in place: where the folder of the app goes, with all that was in it and the compose files
     app_from: str = "",   // which folder that was; empty: the one of the compose files
@@ -73,6 +74,7 @@ pub struct StackRestoreRequest {
     db_source: str = "auto",
     folders: str = "auto",
     replace_folders: bool = false,
+    replace_volumes: bool = false, // see RestoreRequest
     allow_incomplete: bool = false,
     app_folder: str = "", // see RestoreRequest
     app_from: str = "",
@@ -472,11 +474,30 @@ pub fn remove_sandbox(sock_path: str, sandbox_id: str) -> SandboxRemoval needs {
 
 /// A volume or folder a restore has already prepared. Services of one stack share these, so what they shared before
 /// is shared again and is unpacked only once.
-struct Prepared {
+pub struct Prepared {
     fresh: bool = false, // this restore made the volume
     source: str, // volume name, or "bind:" and its original host path, or "host:" and a path on this host
     target: str,
     filled: bool,
+    kept_in: str = "", // files that the backup left out are still in this folder of it, and not in their place
+}
+
+/// These volumes were removed again. The next service that has one makes it anew, with its driver and labels: without
+/// that, Docker would put an empty one there by itself.
+pub fn forget_removed(mut shared: Vec<Prepared>, removed: Vec<str>) {
+    shared.retain { (p: Prepared) -> bool => p.source.starts_with("host:") || p.source.starts_with("project:") || !removed.contains(p.target) }
+}
+
+/// Why a container with these mounts must not start yet: files that belong into one of them are not in their place.
+pub fn held_back(shared: Vec<Prepared>, mounts: Vec<ddd.golden_record.TargetMount>) -> str {
+    for p in shared {
+        if p.kept_in.is_empty() { continue }
+        for m in mounts {
+            let same = m.source == p.target || (m.source.starts_with("/") && p.target.starts_with("/") && (ddd.posix.is_within(m.source, p.target) || ddd.posix.is_within(p.target, m.source)))
+            if same { return "The data is restored, but the files that the backup had left out could not be brought back into ${ddd.folders.shown(p.target)}. They are still there, in its folder ${p.kept_in}, and DDD tries again before the next restore and when it starts" }
+        }
+    }
+    ""
 }
 
 /// What a stack decides for each of its services.
@@ -490,6 +511,8 @@ struct StackPart {
     as_is: Vec<str>,    // folders of the host that no service of this restore writes to
     inside: Vec<ddd.tar_gzip.Inside>, // folders of the host that this restore fills, and what was left out of them
     leave: Vec<str>,    // volumes and folders that a service of this restore loads its database into: no other one fills them
+    vacant: Vec<str> = [], // folders and files of the host that held nothing when that was checked
+    own: Vec<str> = [],    // the names of the containers that this restore makes
 }
 
 /// One container on its way back, from the first check to its start.
@@ -519,6 +542,8 @@ struct Underway {
     turn: u64,             // as in `HalfDone`
     unfinished: bool,      // old contents are still set aside, and the note has to stay
     not_back: str,         // after it was undone: what is not as it was before
+    committed: bool,       // old contents may be deleted already: nothing is undone any more
+    kept: Vec<ddd.worker.Aside>, // folders with files the backup left out that could not be brought back from there
     moved: ddd.moving.Move,
 }
 
@@ -552,6 +577,8 @@ fn set_out(archive_path: str, req: RestoreRequest, part: StackPart, stage: str) 
         unfinished: false,
         moved: ddd.moving.Move { from: "", to: "" },
         not_back: "",
+        committed: false,
+        kept: [],
     }
 }
 
@@ -861,6 +888,7 @@ fn end_one(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDone
         let ro = try { std.json.decode<ddd.worker.RestoreWorkerOutput>(out.trim())? } catch {
             _ => return ("The worker did not finish: ${ddd.docker_api.worker_end(code, self_cfg)} ${err}".trim(), "")
         }
+        for k in ro.kept_in { return ("What the backup had left out is still in the folder ${k.name} in ${ddd.folders.shown(place_behind(all, k.dir))} and could not be brought back. Move it to its place yourself and delete that folder", "") }
         if !ro.ok { return ("Old files are still in a folder called .ddd-previous-* beside the new ones. Check that nothing is mounted inside", "") }
         back = ro.extracted_files
     }
@@ -1195,18 +1223,19 @@ fn restore_scanned(
     let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
     ddd.docker_api.remove_volume(sock_path, dump_volume(stage))
     if !u.unfinished { drop_note(stage) }
-    let undone = !err.is_empty() && u.cid.is_empty()
+    let undone = !err.is_empty() && u.cid.is_empty() && !u.committed
     for m in u.plan.mounts { out_mounts.push(m.clone()) }
     let r = u.r.clone()
     r.ok = err.is_empty()
     if !err.is_empty() {
         r.error = err.clone()
         r.logs.push(err)
-        if r.restored_container_id.is_empty() {
+        if r.restored_container_id.is_empty() && !u.committed {
             for v in u.plan.created {
                 ddd.docker_api.remove_volume(sock_path, v)
                 r.logs.push("Removed the unfinished volume '${v}'")
             }
+            forget_removed(mut shared, u.plan.created)
             if undone && u.unfinished { only_old_files(u) }
         }
     }
@@ -1236,7 +1265,9 @@ fn restore_steps(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan:
         drop_container(sock_path, mut u)
         return "${err}.${give_back(sock_path, self_cfg, mut u, mut shared)}"
     }
-    delete_old(sock_path, self_cfg, mut u)
+    delete_old(sock_path, self_cfg, mut u, mut shared)
+    let missing = held_back(shared, u.plan.mounts)
+    if !missing.is_empty() { return keep_down(sock_path, mut u, missing) }
     if !u.live {
         u.r.logs.push(if u.db.use_dump { "Data unpacked. Only a temporary database container ran, to load the dump." } else { "Data unpacked. No container was started." })
         return ""
@@ -1276,11 +1307,12 @@ fn get_ready(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd
     let incomplete = incomplete_error(scan.manifest_json, !clone || req.replace_folders, req.allow_incomplete)
     if !incomplete.is_empty() { return incomplete }
 
-    if live {
+    // Also without making a container: the volumes under these names belong to the one that is there.
+    if live || !clone {
         let pf = run_live_preflight(sock_path, self_cfg, scan.golden_record_json, target)
         for i in pf.issues {
             if i.code == "running_collision" || i.code == "name_collision" { return "Pre-flight blocked restore: ${i.message}" }
-            if i.code == "port_collision" && req.start_container && !sandbox && !req.skip_port_bindings { return "Pre-flight blocked restore: ${i.message}. ${FREE_THE_PORT}" }
+            if i.code == "port_collision" && live && req.start_container && !sandbox && !req.skip_port_bindings { return "Pre-flight blocked restore: ${i.message}. ${FREE_THE_PORT}" }
         }
     }
 
@@ -1307,8 +1339,14 @@ fn get_ready(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd
     }
     if !part.in_stack {
         let binds = ddd.folders.plan_binds(orig_name, gr, scan.dir_mounts, scan.file_mounts, dump_mount(gr, db), clone, ddd.folders.use_originals(req.folders, req.mode, clone), req.bind_path_overrides, self_cfg)
-        let err = ddd.folders.check(sock_path, self_cfg, binds, req.replace_folders)
+        let vacant = Vec.new<str>()
+        let err = ddd.folders.check(sock_path, self_cfg, binds, req.replace_folders, mut vacant)
         if !err.is_empty() { return err }
+        u.part.vacant = move vacant
+        if !live && !clone && !req.replace_volumes {
+            err = volumes_hold_files(sock_path, self_cfg, volumes_to_fill(gr, scan, safe, db, target, binds))
+            if !err.is_empty() { return err }
+        }
         let (alone, mixed_up) = ddd.folders.left_alone(binds, req.replace_folders)
         if !mixed_up.is_empty() { return mixed_up }
         u.part.as_is = alone
@@ -1405,15 +1443,18 @@ fn fill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd.tar_
         let err = ddd.docker_api.create_volume(sock_path, dump_volume(u.stage), helper_labels(self_cfg))
         if !err.is_empty() { return "The volume for the database dump could not be created: ${err}" }
     }
-    u.plan = plan_mounts(sock_path, self_cfg, u.req, u.gr, scan, u.safe, u.db, u.orig_name, u.target, u.clone, u.sandbox_id, u.part.leave, mut shared, mut u.r)
-    if !u.plan.error.is_empty() { return u.plan.error.clone() }
+    u.plan = plan_mounts(sock_path, self_cfg, u.req, u.gr, scan, u.safe, u.db, u.orig_name, u.target, u.clone, u.sandbox_id, u.part, mut shared, mut u.r)
+    if !u.plan.error.is_empty() { not_filled(u.plan, mut shared); return u.plan.error.clone() }
     keep_left_out(mut u.plan, u.gr, scan, u.safe, u.part, !u.group.is_empty())
-    if u.req.mode == "direct" && !u.clone { 
-        let first = add_project_files(sock_path, self_cfg, mut u.plan, u.gr, mut shared, mut u.r)
+    let first = false
+    if u.req.mode == "direct" && !u.clone {
+        first = add_project_files(sock_path, self_cfg, mut u.plan, u.gr, mut shared, mut u.r)
         for w in lines_to_change(self_cfg, u.gr, scan, u.moved, u.plan, first) { warn(mut u.r, w) }
     }
     let waits = older_in_way(u.part.older, "", [], places_in(u.plan))
-    if !waits.is_empty() { u.plan.targets = []; return waits }
+    if waits.is_empty() { waits = began_to_use(sock_path, u.plan, u.part) }
+    if !waits.is_empty() { not_filled(u.plan, mut shared); u.plan.targets = []; return waits }
+    allow_for_ours(mut u.plan, u.part, shared, first)
     if u.db.use_dump { u.plan.worker_binds.push("${dump_volume(u.stage)}:${DUMP_DIR}:rw") }
     let note = HalfDone { target: u.target.clone(), archive: u.req.archive_filename.clone(), live: u.live, binds: u.plan.worker_binds.clone(), folders: [], created: u.plan.created.clone(), group: u.group.clone(), networks: u.new_networks.clone(), made: ddd.posix.now_epoch_secs(), turn: u.turn }
     for t in u.plan.targets { if t.single_file { note.files.push(t.dest_dir.clone()) } else if keeps_old(t) { note.folders.push(t.dest_dir.clone()) } }
@@ -1422,7 +1463,7 @@ fn fill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd.tar_
     u.held = Held { folders: [], loading: false, note: note }
     let unpack_err = unpack(sock_path, self_cfg, mut u)
     if !unpack_err.is_empty() {
-        for p in mut shared { p.filled = p.filled && !plan_touches(u.plan, p.target) }
+        not_filled(u.plan, mut shared)
         u.plan.mounts = []
         // The worker put it back, or `not_back` says that it did not.
         u.plan.dump_fills = ""
@@ -1697,7 +1738,7 @@ fn plan_mounts(
     target_name: str,
     clone: bool,
     sandbox_id: str,
-    leave: Vec<str>, // as in `StackPart`
+    part: StackPart,
     mut shared: Vec<Prepared>,
     mut r: RestoreResult,
 ) -> MountPlan needs { std.sys.Net } {
@@ -1785,7 +1826,7 @@ fn plan_mounts(
             p.mounts.push(ddd.golden_record.TargetMount { kind: "bind", source: host.clone(), destination: m.destination.clone(), read_only: m.read_only || own, propagation: m.propagation.clone() })
             r.restored_volumes.push(host.clone())
             if place.as_is { continue }
-            if !is_db && leave.contains(host) { continue }
+            if !is_db && part.leave.contains(host) { continue }
             // Services can share a folder, or mount a folder and one inside it.
             let done = false
             let covered = false
@@ -1835,7 +1876,7 @@ fn plan_mounts(
             if covered { p.covered.push(wdst.clone()) }
             // Also into an empty folder: the worker leaves a note in it, and PostgreSQL does not start beside that.
             if is_db && db.skip == "." { p.dump_fills = wdst.clone() }
-            add_target(mut p, if is_file { parent } else { host.clone() }, wdst, if is_file { "${wdst}/${name}" } else { wdst.clone() }, root, replace, if is_db { db.skip.clone() } else { "" }, if is_db { db.conf.clone() } else { [] }, inner)
+            add_target(mut p, if is_file { parent } else { host.clone() }, wdst, if is_file { "${wdst}/${name}" } else { wdst.clone() }, root, replace, if is_db { db.skip.clone() } else { "" }, if is_db { db.conf.clone() } else { [] }, inner, !req.replace_folders && !covered && inner.is_empty())
             continue
         }
 
@@ -1898,14 +1939,14 @@ fn plan_mounts(
         if shared[slot].fresh { p.fresh.push(vol.clone()) }
         r.restored_volumes.push(vol.clone())
         if shared[slot].filled && is_db && (archived || db.skip == ".") { p.error = DUMP_TOO_LATE; return p }
-        if (archived || is_db) && !shared[slot].filled && (is_db || !leave.contains("${if is_volume { "volume" } else { "bind" }}:${m.source}")) {
+        if (archived || is_db) && !shared[slot].filled && (is_db || !part.leave.contains("${if is_volume { "volume" } else { "bind" }}:${m.source}")) {
             shared[slot].filled = true
             // Seen through a subpath, old contents beside it are out of the way.
             if is_db && db.skip == "." && m.subpath.is_empty() {
                 p.dump_fills = wdst.clone()
                 p.can_wait = subpaths || p.fresh.contains(vol)
             }
-            add_target(mut p, vol.clone(), wdst, if is_file { "${wdst}/${base}" } else { wdst.clone() }, root, true, if is_db { db.skip.clone() } else { "" }, if is_db { db.conf.clone() } else { [] }, [])
+            add_target(mut p, vol.clone(), wdst, if is_file { "${wdst}/${base}" } else { wdst.clone() }, root, true, if is_db { db.skip.clone() } else { "" }, if is_db { db.conf.clone() } else { [] }, [], req.mode == "compose" && !req.replace_volumes)
             // Docker mounts no part of a volume that is not there.
             if is_db && !m.subpath.is_empty() { for t in mut p.targets { if t.dest_dir == wdst { t.make = ddd.golden_record.strip_leading_slash(ddd.posix.plain_path("/${m.subpath}")) } } }
         }
@@ -1929,16 +1970,100 @@ fn conf_targets(from: str, conf: Vec<str>) -> Vec<ddd.tar_gzip.ExtractTarget> {
     out
 }
 
-/// `replace` applies to the whole worker mount, never to a file's folder on the host.
-fn add_target(mut p: MountPlan, source: str, wdst: str, dest: str, root: str, replace: bool, skip: str, conf: Vec<str>, inner: Vec<str>) {
+/// `replace` applies to the whole worker mount, never to a file's folder on the host. `vacant`: as in `ExtractTarget`.
+fn add_target(mut p: MountPlan, source: str, wdst: str, dest: str, root: str, replace: bool, skip: str, conf: Vec<str>, inner: Vec<str>, vacant: bool) {
     p.worker_binds.push("${source}:${wdst}:rw")
     // The first match wins, so single files of a skipped folder come before it.
     for c in conf_targets(if skip == "." { root.clone() } else { "${root}/${skip}" }, conf) { p.targets.push(c.clone()) }
     if replace && dest != wdst {
         // A single file in a volume of its own. Nothing in the archive matches this; it only clears the volume.
-        p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "the volume for ${root}", dest_dir: wdst.clone(), replace_existing: true, mark_empty: !p.fresh.contains(source) })
+        p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "the volume for ${root}", dest_dir: wdst.clone(), replace_existing: true, mark_empty: !p.fresh.contains(source), vacant: vacant })
     }
-    p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: root.clone(), dest_dir: dest.clone(), replace_existing: replace && dest == wdst, single_file: !replace && dest != wdst, mark_empty: dest == wdst && !p.fresh.contains(source), skip: skip.clone(), skip_inner: inner.clone(), on_host: source.starts_with("/") })
+    p.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: root.clone(), dest_dir: dest.clone(), replace_existing: replace && dest == wdst, single_file: !replace && dest != wdst, mark_empty: dest == wdst && !p.fresh.contains(source), skip: skip.clone(), skip_inner: inner.clone(), on_host: source.starts_with("/"), vacant: vacant && (dest == wdst || !replace) })
+}
+
+/// The volumes that exist already and that a restore under the original names would fill.
+fn volumes_to_fill(gr: view std.json.Value, scan: ddd.tar_gzip.TarScanResult, safe: Vec<str>, db: DbPlan, target: str, binds: Vec<ddd.folders.Planned>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let mounts = ddd.golden_record.read_mounts(gr)
+    for i in 0u64..mounts.len() {
+        let m = mounts[i]
+        if ddd.orchestrator.is_docker_socket(m) { continue }
+        let is_volume = m.mount_type == "volume"
+        let vol = if is_volume { m.source.clone() } else { bind_volume(ddd.golden_record.sanitize_docker_name(target), safe[i]) }
+        let root = "data/${if is_volume { "volumes" } else { "binds" }}/${safe[i]}"
+        let has = scan.dir_mounts.contains(root) || scan.file_mounts.contains(root) || (db.use_dump && db.mount == i)
+        // One that goes into a folder of the host is checked there.
+        for b in binds { if !is_volume && b.destination == m.destination && !b.place.host.is_empty() { has = false } }
+        if has && !out.contains(vol) { out.push(vol) }
+    }
+    out
+}
+
+/// Without consent, nothing is put in the place of files in a volume. Returns why these cannot be filled.
+fn volumes_hold_files(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, wanted: Vec<str>) -> str needs { std.sys.Net, std.sys.Fs } {
+    let .Some(existing) = list_existing_volume_names(sock_path) else { return if wanted.is_empty() { "" } else { NO_VOLUME_LIST } }
+    let vols = Vec.new<str>()
+    for v in wanted {
+        if !existing.contains(v) || vols.contains(v) { continue }
+        // Never written to, and [plan_mounts] says so. The computer behind it may not even be there.
+        if ddd.netdrives.here(sock_path, v) is .Some(d) { if ddd.netdrives.is_one(d) { continue } }
+        vols.push(v.clone())
+    }
+    if vols.is_empty() { return "" }
+    volumes_refusal(vols, ddd.folders.probe_volumes(sock_path, self_cfg, vols))
+}
+
+/// `states`: what is in each of these volumes.
+pub fn volumes_refusal(vols: Vec<str>, states: Vec<str>) -> str {
+    let full = Vec.new<str>()
+    for i in 0u64..vols.len() {
+        if states[i] == "empty" { continue }
+        if states[i] != "used" { return "The volume '${vols[i]}' could not be checked, so nothing was changed. Try again" }
+        full.push("'${vols[i]}'")
+    }
+    if full.is_empty() { return "" }
+    "These volumes already hold files: ${std.text.join(full, ", ")}. Allow replacing them (replace_volumes), or restore under another name"
+}
+
+/// The volume or folder of the host behind a place of the worker.
+fn place_behind(binds: Vec<str>, dir: str) -> str {
+    for b in binds {
+        let parts = b.split(":")
+        if parts.len() > 1u64 && parts[1u64] == dir { return parts[0u64].clone() }
+    }
+    ""
+}
+
+/// Nothing of this plan is in place, or not any more, so another service that shares one of these has to unpack it.
+fn not_filled(plan: MountPlan, mut shared: Vec<Prepared>) {
+    for p in mut shared { p.filled = p.filled && !plan_touches(plan, p.target) }
+}
+
+/// Did somebody start a container on one of the folders since they were checked? Getting the image can take minutes.
+/// Volumes are looked at in [plan_mounts], which comes right before.
+fn began_to_use(sock_path: str, plan: MountPlan, part: StackPart) -> str needs { std.sys.Net } {
+    let folders = Vec.new<str>()
+    let files = Vec.new<str>()
+    for t in plan.targets { if t.single_file { files.push(t.dest_dir.clone()) } else { folders.push(t.dest_dir.clone()) } }
+    let hosts = Vec.new<str>()
+    for h in places_of(plan.worker_binds, folders, files) { if h.starts_with("/") { hosts.push(h.clone()) } }
+    if hosts.is_empty() { return "" }
+    let .Some(busy) = ddd.folders.running_binds(sock_path) else { return ddd.folders.NO_LIST.clone() }
+    ddd.folders.still_free(busy, hosts, part.vacant, part.own)
+}
+
+/// A folder that was empty may hold something by now that this restore, or Docker for it, put there: the compose files of
+/// the project, or a folder inside it that is mounted too. The worker must not take that for files of somebody else.
+fn allow_for_ours(mut p: MountPlan, part: StackPart, shared: Vec<Prepared>, own_project: bool) {
+    let binds = p.worker_binds.clone()
+    for t in mut p.targets {
+        let at = place_behind(binds, t.dest_dir)
+        if !t.vacant || !at.starts_with("/") { continue }
+        for b in binds { if b.starts_with("${at}/") { t.vacant = false } }
+        for s in shared { if !own_project && s.source.starts_with("project:") && ddd.posix.is_within(s.target, at) { t.vacant = false } }
+        for a in part.as_is { if part.in_stack && a.starts_with("${at}/") { t.vacant = false } }
+    }
 }
 
 fn left_out_of(scan: ddd.tar_gzip.TarScanResult) -> Vec<str> {
@@ -2075,7 +2200,7 @@ fn undo_unpack(
 /// After the data was unpacked and something else went wrong: put the old contents back. Returns what to say about it.
 fn give_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, mut shared: Vec<Prepared>) -> str needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     // Another service that shares one of these has to unpack it again.
-    for p in mut shared { p.filled = p.filled && !plan_touches(u.plan, p.target) }
+    not_filled(u.plan, mut shared)
     let back = ""
     if !u.held.folders.is_empty() {
         if is_noted(u.stage) { let _ = save_note(u.stage, u.held.note) }
@@ -2098,12 +2223,26 @@ fn give_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Un
 }
 
 /// Everything new is in place, and the note says so. Some of the old contents may be gone after this even when it fails, so
-/// the way is only forward: what is left of them waits for the next restore or start.
-fn delete_old(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway) needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+/// the way is only forward: what is left of them waits for the next restore or start. Old files that nobody needs are no
+/// reason to stop. Files that the backup left out are: `shared` then says so for [held_back].
+fn delete_old(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, mut shared: Vec<Prepared>) needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+    u.committed = true
     let err = finish_held(sock_path, self_cfg, mut u)
-    if err.is_empty() { drop_note(u.stage); return }
+    if err.is_empty() && u.kept.is_empty() { drop_note(u.stage); return }
     u.unfinished = true
-    warn(mut u.r, "Its old files could not be deleted yet: ${err}. DDD tries that again before the next restore and when it starts")
+    for k in u.kept {
+        let place = place_behind(u.plan.worker_binds, k.dir)
+        for p in mut shared { if p.target == place { p.kept_in = k.name.clone() } }
+    }
+    if u.kept.is_empty() { warn(mut u.r, "Its old files could not be deleted yet: ${err}. DDD tries that again before the next restore and when it starts") }
+}
+
+/// The container is there, with its networks, but it does not start for this reason.
+fn keep_down(sock_path: str, mut u: Underway, why: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+    if !u.live { return why.clone() }
+    u.req.start_container = false
+    let _ = start(sock_path, mut u)
+    "${why}. The container '${u.target}' was not started"
 }
 
 /// Delete the old contents. `only_move`: not yet, but put everything new where it belongs. Returns an error text.
@@ -2111,11 +2250,15 @@ fn finish_held(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: 
     if u.held.folders.is_empty() { return "" }
     let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], finish: u.held.folders.clone(), only_move: only_move }
     let (code, out, err, problem) = run_unpacker(sock_path, self_cfg, job, u.target, u.plan.worker_binds, u.stage)
-    if !problem.is_empty() { return problem }
     let ro = try { std.json.decode<ddd.worker.RestoreWorkerOutput>(out.trim())? } catch {
-        _ => return "The restored files could not be put in place: ${ddd.docker_api.worker_end(code, self_cfg)} ${err}".trim()
+        _ => {
+            // How far it got is not known.
+            for a in u.held.folders { if a.keeps && !only_move { u.kept.push(ddd.worker.Aside { dir: a.dir.clone(), name: ".ddd-keeping-* or .ddd-previous-*", keeps: true }) } }
+            return if problem.is_empty() { "The restored files could not be put in place: ${ddd.docker_api.worker_end(code, self_cfg)} ${err}".trim() } else { problem }
+        }
     }
     for w in ro.warnings { warn(mut u.r, w) }
+    for k in ro.kept_in { u.kept.push(k.clone()) }
     ro.error
 }
 
@@ -2148,6 +2291,7 @@ fn unpack(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Under
     if ro.stuck { u.unfinished = true; u.not_back = " Not all old files could be put back" }
     if !ro.ok || code != 0i64 { return "Restore worker failed: ${ro.error} ${err}" }
     for h in ro.held { u.held.folders.push(h.clone()) }
+    for k in ro.kept_in { u.kept.push(k.clone()) }
     u.held.loading = ro.loading
     u.r.files_verified = ro.files_verified
     u.r.extracted_files = ro.extracted_files
@@ -3355,7 +3499,7 @@ fn restore_together(
     // The last one first, as in `end_interrupted`: what is left alone then comes back after all else that was kept.
     for k in 0u64..n {
         let i = order[n - 1u64 - k]
-        delete_old(sock_path, self_cfg, mut under[i])
+        delete_old(sock_path, self_cfg, mut under[i], mut shared)
         whole = whole && !under[i].unfinished
     }
     if whole { let _ = try { std.sys.Fs.remove(commit)? } catch { _ => () } }
@@ -3450,6 +3594,7 @@ fn restore_stack_steps(
     let existing = list_existing_volume_names(sock_path) ?? Vec.new<str>()
     let replaces = false
     let has_home = false
+    let filled_vols = Vec.new<str>()
 
     // Everything that can be refused is refused before the first change.
     let scans = Vec.new<ddd.tar_gzip.TarScanResult>()
@@ -3469,10 +3614,11 @@ fn restore_stack_steps(
         if !name_err.is_empty() { return stack_failure(req, stack_name, name_err) }
         let incomplete = incomplete_error(scan.manifest_json, suffix.is_empty() || req.replace_folders, req.allow_incomplete)
         if !incomplete.is_empty() { return stack_failure(req, stack_name, "${mem.name}: ${incomplete}") }
-        if live {
+        // Also without making containers: the volumes under these names belong to the ones that are there.
+        if live || suffix.is_empty() {
             for i in run_live_preflight(sock_path, self_cfg, scan.golden_record_json, target).issues {
                 if i.code == "running_collision" || i.code == "name_collision" { return stack_failure(req, stack_name, "Pre-flight blocked restore: ${i.message}") }
-                if i.code == "port_collision" && req.start_containers && !sandbox { return stack_failure(req, stack_name, "Pre-flight blocked restore: ${mem.name}: ${i.message}. ${FREE_THE_PORT}") }
+                if i.code == "port_collision" && live && req.start_containers && !sandbox { return stack_failure(req, stack_name, "Pre-flight blocked restore: ${mem.name}: ${i.message}. ${FREE_THE_PORT}") }
             }
         }
         let db = plan_database(gr, scan, ddd.orchestrator.mount_safe_names(ddd.golden_record.read_mounts(gr)), RestoreRequest { archive_filename: "", db_source: req.db_source.clone() })
@@ -3492,6 +3638,9 @@ fn restore_stack_steps(
         if !move_to.from.is_empty() { has_home = true }
         let placed = ddd.moving.places(self_cfg, gr, move_to, req.bind_path_overrides).0
         let planned = ddd.folders.plan_binds(mem.name, gr, scan.dir_mounts, scan.file_mounts, dump_mount(gr, db), !suffix.is_empty(), originals, placed, self_cfg)
+        if !live && suffix.is_empty() && !req.replace_volumes {
+            for v in volumes_to_fill(gr, scan, ddd.orchestrator.mount_safe_names(ddd.golden_record.read_mounts(gr)), db, target, planned) { filled_vols.push(v.clone()) }
+        }
         for b in planned {
             if b.has_data && req.replace_folders && !b.place.host.is_empty() && !b.place.as_is { replaces = true }
         }
@@ -3546,7 +3695,9 @@ fn restore_stack_steps(
     }
     if members.is_empty() { return stack_failure(req, stack_name, "No services selected to restore") }
     if !has_home && !req.app_folder.is_empty() { return stack_failure(req, stack_name, NO_APP_FOLDER) }
-    let binds_err = ddd.folders.check(sock_path, self_cfg, binds, req.replace_folders)
+    let vacant = Vec.new<str>()
+    let binds_err = ddd.folders.check(sock_path, self_cfg, binds, req.replace_folders, mut vacant)
+    if binds_err.is_empty() { binds_err = volumes_hold_files(sock_path, self_cfg, filled_vols) }
     if !binds_err.is_empty() { return stack_failure(req, stack_name, binds_err) }
     let (as_is, mixed_up) = ddd.folders.left_alone(binds, req.replace_folders)
     if !mixed_up.is_empty() { return stack_failure(req, stack_name, mixed_up) }
@@ -3602,6 +3753,8 @@ fn restore_stack_steps(
     let first_err = ""
     let kept_down = Vec.new<str>()
 
+    let own = Vec.new<str>()
+    for oi in ordered { own.push("${oi.name}${suffix}") }
     let jobs = Vec.new<StackJob>()
     for pos in 0u64..ordered.len() {
         let oi = ordered[pos]
@@ -3619,6 +3772,7 @@ fn restore_stack_steps(
             stack_label: if sandbox { "${stack_name}${suffix}" } else { "" },
             folders: req.folders.clone(),
             replace_folders: req.replace_folders,
+            replace_volumes: req.replace_volumes,
             allow_incomplete: req.allow_incomplete,
             app_folder: req.app_folder.clone(),
             app_from: req.app_from.clone(),
@@ -3656,7 +3810,7 @@ fn restore_stack_steps(
             record: records[pos].clone(),
             path: mem.path.clone(),
             sub: sub_req,
-            part: StackPart { in_stack: true, networks: move networks, network_mode: mode, image_archive: image_archive, base_path: base_file(self_cfg.backup_dir, bases, mem.scan.base_archive, mem.scan.base_member, "-"), older: older.clone(), as_is: as_is.clone(), inside: inside.clone(), leave: [] },
+            part: StackPart { in_stack: true, networks: move networks, network_mode: mode, image_archive: image_archive, base_path: base_file(self_cfg.backup_dir, bases, mem.scan.base_archive, mem.scan.base_member, "-"), older: older.clone(), as_is: as_is.clone(), inside: inside.clone(), leave: [], vacant: vacant.clone(), own: own.clone() },
             notes: notes,
         })
         svc_map.push(ddd.golden_record.SvcTargetMapping { service_name: mem.service.clone(), orig_name: oi.name.clone(), restored_name: target, restored_id: "" })
@@ -3702,7 +3856,8 @@ fn restore_stack_steps(
         let mounts = Vec.new<ddd.golden_record.TargetMount>()
         let res = if together {
             under[pos].req.start_container = sub_req.start_container
-            let err = if live { start(sock_path, mut under[pos]) } else { "" }
+            let missing = held_back(shared, under[pos].plan.mounts)
+            let err = if !missing.is_empty() { keep_down(sock_path, mut under[pos], missing) } else if live { start(sock_path, mut under[pos]) } else { "" }
             mounts = under[pos].plan.mounts.clone()
             under[pos].r.ok = err.is_empty()
             under[pos].r.error = err
