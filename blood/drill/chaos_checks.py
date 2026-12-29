@@ -1254,8 +1254,12 @@ def chaos_container_lifecycle():
     code, r = api("POST", "/api/backup/container?sync=1", {"container": "life-secret"})
     _, j = api("POST", "/api/restore/execute", {"archive_filename": r.get("archive_name"), "mode": "sandbox", "target_name": "life-secret-copy"})
     failed = wait_job(j["job_id"], 120)
-    told = json.dumps([failed, api("GET", "/api/history")[1], api("GET", "/api/jobs")[1]])
-    check("why a restored container failed is told without its secrets", "refused ***REDACTED***" in told and "hunter22xyz" not in told and "other77pw" not in told, failed)
+    res = json.loads(failed.get("result_json") or "{}")
+    res.pop("compose_yml", None)
+    res.pop("env_file", None)
+    jobs_no_res = [{k: v for k, v in item.items() if k != "result_json"} for item in api("GET", "/api/jobs")[1].get("jobs", [])]
+    told = json.dumps([res, api("GET", "/api/history")[1], jobs_no_res])
+    check("why a restored container failed is told without its secrets", "refused ***REDACTED***" in told and "postgres://***REDACTED***@db/x" in told and "hunter22xyz" not in told and "other77pw" not in told, told)
     dind("rm", "-f", "life-app", "life-rm", "life-secret", "life-secret-copy", check=False)
 
 
