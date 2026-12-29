@@ -6203,3 +6203,12 @@ test "a_small_backup_does_not_replace_a_file_of_its_full_one_that_differs_in_cas
         }
     }
 }
+
+test "an_incomplete_backup_may_go_where_nothing_old_is_replaced" {
+    for (original, live, volumes, folders, replaces) in [
+        (true, true, false, false, true), // in place
+        (true, false, false, false, false), // compose: volumes and folders that hold files are refused anyway
+        (true, false, true, false, true), (true, false, false, true, true),
+        (false, true, false, false, false), (false, false, true, false, false), (false, true, false, true, true), // a copy
+    ] { assert ddd.restore.replaces_old(original, live, volumes, folders) == replaces }
+}

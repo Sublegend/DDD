@@ -332,6 +332,12 @@ pub fn with_missed(pf: ddd.golden_record.PreflightReport, manifest_json: str) ->
     out
 }
 
+/// Can this restore put something in the place of old files? `original`: under the original names. Without making
+/// containers, volumes that hold files are refused unless `volumes` allows it, as folders are without `folders`.
+pub fn replaces_old(original: bool, live: bool, volumes: bool, folders: bool) -> bool {
+    folders || (original && (live || volumes))
+}
+
 /// What a backup missed can be nowhere else than in the old contents, which a restore in place deletes. Returns why that
 /// is refused. `replaces`: can this restore put something in the place of old files?
 pub fn incomplete_error(manifest_json: str, replaces: bool, allowed: bool) -> str {
@@ -1304,7 +1310,7 @@ fn get_ready(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd
     let waits = older_in_way(part.older, target, [], [])
     if !waits.is_empty() { return waits }
 
-    let incomplete = incomplete_error(scan.manifest_json, !clone || req.replace_folders, req.allow_incomplete)
+    let incomplete = incomplete_error(scan.manifest_json, replaces_old(!clone, live, req.replace_volumes, req.replace_folders), req.allow_incomplete)
     if !incomplete.is_empty() { return incomplete }
 
     // Also without making a container: the volumes under these names belong to the one that is there.
@@ -3612,7 +3618,7 @@ fn restore_stack_steps(
         let target = "${mem.name}${suffix}"
         let name_err = ddd.golden_record.validate_docker_name_reason(target)
         if !name_err.is_empty() { return stack_failure(req, stack_name, name_err) }
-        let incomplete = incomplete_error(scan.manifest_json, suffix.is_empty() || req.replace_folders, req.allow_incomplete)
+        let incomplete = incomplete_error(scan.manifest_json, replaces_old(suffix.is_empty(), live, req.replace_volumes, req.replace_folders), req.allow_incomplete)
         if !incomplete.is_empty() { return stack_failure(req, stack_name, "${mem.name}: ${incomplete}") }
         // Also without making containers: the volumes under these names belong to the ones that are there.
         if live || suffix.is_empty() {
