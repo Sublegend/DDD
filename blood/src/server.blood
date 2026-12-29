@@ -2772,7 +2772,7 @@ fn handle_connection(
             return .None
         }
         if checked_now { state_record_check(st_shared, ctx.backup_dir, fname, stamp, scan.ok) }
-        let pf = ddd.restore.run_live_preflight(ctx.sock_path, ctx.self_cfg, scan.golden_record_json, target_override)
+        let pf = ddd.restore.with_missed(ddd.restore.run_live_preflight(ctx.sock_path, ctx.self_cfg, scan.golden_record_json, target_override), scan.manifest_json)
         let (comp, envf) = ddd.golden_record.generate_compose_and_env(scan.golden_record_json, target_override, "")
         let guide = ddd.folders.build_guide(ctx.sock_path, ctx.self_cfg, [ddd.restore.guide_part(pf.original_name, scan)].to_vec())
         if role == ddd.auth.AuthRole.ReadOnly {

@@ -256,10 +256,15 @@ fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Load
 /// Files that are not in the archive as they should be. The text list is capped; the count is not.
 struct Misses {
     count: u64,
+    paths: Vec<str> = [], // the first of them, as they are called in the archive
 }
 
-fn note_missed(mut misses: Misses, mut warnings: Vec<str>, msg: str) {
+/// How many of them an archive names. It counts all.
+const MAX_MISSED_PATHS: u64 = 100u64
+
+fn note_missed(mut misses: Misses, mut warnings: Vec<str>, path: str, msg: str) {
     misses.count = misses.count + 1u64
+    if misses.paths.len() < MAX_MISSED_PATHS { misses.paths.push(ddd.posix.clip(path, 1024u64)) }
     add_note(mut warnings, msg)
 }
 
@@ -294,7 +299,7 @@ fn archive_one_file(
         return
     }
     if !res.problem.is_empty() {
-        note_missed(mut misses, mut warnings, "${arc_path} ${res.problem}")
+        note_missed(mut misses, mut warnings, arc_path, "${arc_path} ${res.problem}")
     } else if res.changed {
         add_note(mut warnings, "Written to while it was copied: ${arc_path}")
     }
@@ -581,13 +586,13 @@ fn walk_and_archive(
             std.sys.IoError { .. } => {
                 close_folder(pinned)
                 if is_present(cur_disk) {
-                    note_missed(mut misses, mut warnings, "Folder cannot be read: ${cur_arc}")
+                    note_missed(mut misses, mut warnings, cur_arc, "Folder cannot be read: ${cur_arc}")
                 }
                 continue
             }
         }
         for _ in listing.invalid {
-            note_missed(mut misses, mut warnings, "A file in ${cur_arc} has a name that is not valid UTF-8 and is not in the backup")
+            note_missed(mut misses, mut warnings, "${cur_arc}/ (a name that is not valid UTF-8)", "A file in ${cur_arc} has a name that is not valid UTF-8 and is not in the backup")
         }
         let names = Vec.with_capacity<str>(listing.entries.len())
         let folder: view str = if below.is_empty() { "." } else { below[1u64..below.len()] }
@@ -632,7 +637,7 @@ fn walk_and_archive(
                 }
                 if !e.found {
                     if is_present(child_disk) {
-                        note_missed(mut misses, mut warnings, "${child_arc} cannot be inspected")
+                        note_missed(mut misses, mut warnings, child_arc, "${child_arc} cannot be inspected")
                     } else {
                         add_note(mut warnings, "Deleted while the backup ran: ${child_arc}")
                     }
@@ -649,7 +654,7 @@ fn walk_and_archive(
                     }
                     std.sys.FileKind.Symlink => {
                         if e.link_target.is_empty() {
-                            note_missed(mut misses, mut warnings, "Link cannot be read: ${child_arc}")
+                            note_missed(mut misses, mut warnings, child_arc, "Link cannot be read: ${child_arc}")
                         } else {
                             writer.add_symlink(child_arc, e.link_target, e.uid, e.gid, e.mtime)?
                         }
@@ -696,7 +701,7 @@ fn build_manifest_json(
     total_bytes: u64,
     orig_compose: str,
     orig_env: str,
-    files_missed: u64,
+    misses: Misses,
     sqlite: FreezeResult,
     base_files: u64,
     base_bytes: u64,
@@ -723,7 +728,8 @@ fn build_manifest_json(
     b.push_str(",\n  \"sqlite_frozen\": ")
     b.push_str(if sqlite.frozen.dbs.is_empty() { "false" } else { "true" })
     b.push_str(",\n  \"files_missed\": ")
-    b.push_u64(files_missed)
+    b.push_u64(misses.count)
+    if !misses.paths.is_empty() { b.push_str(",\n  \"missed_paths\": ${std.json.encode(misses.paths)}") }
     b.push_str(",\n  \"files_count\": ")
     b.push_u64(total_files)
     b.push_str(",\n  \"uncompressed_bytes\": ")
@@ -927,7 +933,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
             total_bytes,
             orig_compose,
             orig_env,
-            misses.count,
+            misses,
             ice,
             base_files,
             base_bytes,

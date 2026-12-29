@@ -17,6 +17,7 @@ pub struct RestoreRequest {
     stack_label: str = "", // groups the members of a safe stack clone
     folders: str = "auto", // "auto" | "original" | "volumes": where host folders go; auto is original for an in-place restore
     replace_folders: bool = false, // host folders that hold files may be replaced
+    allow_incomplete: bool = false, // in place: also from a backup that is known to have missed files
     app_folder: str = "", // in place: where the folder of the app goes, with all that was in it and the compose files
     app_from: str = "",   // which folder that was; empty: the one of the compose files
     network_drives: Vec<ddd.netdrives.Choice> = [], // in place: volumes that are a folder of another computer
@@ -72,6 +73,7 @@ pub struct StackRestoreRequest {
     db_source: str = "auto",
     folders: str = "auto",
     replace_folders: bool = false,
+    allow_incomplete: bool = false,
     app_folder: str = "", // see RestoreRequest
     app_from: str = "",
     network_drives: Vec<ddd.netdrives.Choice> = [],
@@ -296,6 +298,44 @@ pub fn run_live_preflight(
         })
     }
     report
+}
+
+/// The files that a backup should hold and does not, as its manifest says. Older ones only say how many.
+pub struct Missed {
+    count: u64,
+    paths: Vec<str>,
+}
+
+pub fn missed_in(manifest_json: str) -> Missed {
+    let v = try { std.json.Value.parse(manifest_json)? } catch { _ => return Missed { count: 0u64, paths: [] } }
+    Missed { count: match v.get_view("files_missed") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }, paths: ddd.golden_record.read_str_array(v, "missed_paths") }
+}
+
+/// "3 files ... , such as a, b", empty when none are missing.
+fn missed_text(m: Missed) -> str {
+    if m.count == 0u64 { return "" }
+    let few = Vec.new<str>()
+    for p in m.paths { if few.len() < 3u64 { few.push(ddd.posix.clip(p, 200u64)) } }
+    "This backup is incomplete: ${m.count} item(s) could not be read when it was made${if few.is_empty() { "" } else { ", such as ${std.text.join(few, ", ")}" }}"
+}
+
+/// Say in a pre-flight what the backup is known to have missed.
+pub fn with_missed(pf: ddd.golden_record.PreflightReport, manifest_json: str) -> ddd.golden_record.PreflightReport {
+    let m = missed_in(manifest_json)
+    let out = pf.clone()
+    if m.count == 0u64 { return out }
+    out.issues.push(ddd.golden_record.PreflightIssue { severity: "warning", code: "files_missed", message: "${missed_text(m)}. A restore in place would delete what this computer still has of them" })
+    out.files_missed = m.count
+    out.missed_paths = m.paths.clone()
+    out
+}
+
+/// What a backup missed can be nowhere else than in the old contents, which a restore in place deletes. Returns why that
+/// is refused. `replaces`: can this restore put something in the place of old files?
+pub fn incomplete_error(manifest_json: str, replaces: bool, allowed: bool) -> str {
+    let text = missed_text(missed_in(manifest_json))
+    if text.is_empty() || !replaces || allowed { return "" }
+    "${text}. Restoring it in place would delete what this computer still has of them, so nothing was changed. Restore a copy (sandbox) instead, or allow it (allow_incomplete)"
 }
 
 /// Labels for a restored container. An in-place restore gets its original labels back, so it rejoins its
@@ -1232,6 +1272,9 @@ fn get_ready(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd
     if !name_err.is_empty() { return name_err }
     let waits = older_in_way(part.older, target, [], [])
     if !waits.is_empty() { return waits }
+
+    let incomplete = incomplete_error(scan.manifest_json, !clone || req.replace_folders, req.allow_incomplete)
+    if !incomplete.is_empty() { return incomplete }
 
     if live {
         let pf = run_live_preflight(sock_path, self_cfg, scan.golden_record_json, target)
@@ -2982,7 +3025,7 @@ pub fn preflight_stack_archive(
         }
         if !scan.ok && !read[i].locked { hurt = true }
         parts.push(guide_part(mem.name, scan))
-        let pf = run_live_preflight(sock_path, self_cfg, scan.golden_record_json, "")
+        let pf = with_missed(run_live_preflight(sock_path, self_cfg, scan.golden_record_json, ""), scan.manifest_json)
         let img = ""
         let svc_name = mem.name.clone()
         let dbt = mem.db_type.clone()
@@ -3424,6 +3467,8 @@ fn restore_stack_steps(
         let target = "${mem.name}${suffix}"
         let name_err = ddd.golden_record.validate_docker_name_reason(target)
         if !name_err.is_empty() { return stack_failure(req, stack_name, name_err) }
+        let incomplete = incomplete_error(scan.manifest_json, suffix.is_empty() || req.replace_folders, req.allow_incomplete)
+        if !incomplete.is_empty() { return stack_failure(req, stack_name, "${mem.name}: ${incomplete}") }
         if live {
             for i in run_live_preflight(sock_path, self_cfg, scan.golden_record_json, target).issues {
                 if i.code == "running_collision" || i.code == "name_collision" { return stack_failure(req, stack_name, "Pre-flight blocked restore: ${i.message}") }
@@ -3574,6 +3619,7 @@ fn restore_stack_steps(
             stack_label: if sandbox { "${stack_name}${suffix}" } else { "" },
             folders: req.folders.clone(),
             replace_folders: req.replace_folders,
+            allow_incomplete: req.allow_incomplete,
             app_folder: req.app_folder.clone(),
             app_from: req.app_from.clone(),
             network_drives: req.network_drives.clone(),

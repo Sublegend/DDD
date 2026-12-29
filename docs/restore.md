@@ -41,6 +41,12 @@ Every restore follows the same safe sequence (available in both the Web UI and `
 
 ---
 
+## Incomplete Backups & Excluded Files
+
+- **Files a backup missed:** When DDD cannot read a file, the backup says so (`files_missed`, and the first 100 paths in `missed_paths`), and pre-flight shows a warning. An in-place restore from it is refused, because replacing the old contents would delete the only copy of those files. Restore a sandbox clone instead, or accept it with `--allow-incomplete` (`allow_incomplete: true`, or the checkbox in the wizard).
+
+---
+
 ## Database & Image Version Matching
 
 - **Databases:** If a PostgreSQL, MySQL, MariaDB, or MongoDB container was backed up live, DDD rebuilds the database from its logical dump in a private helper container. If it was paused or stopped for the backup, its raw data files are restored directly. (`db_source` overrides this choice.)

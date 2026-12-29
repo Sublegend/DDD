@@ -1536,6 +1536,8 @@ test "unreadable_file_leaves_a_valid_archive_that_reports_it" {
         assert bres.ok
         assert bres.files_missed == 1u64
         assert bres.warnings[0u64].contains("data/volumes/d/b")
+        let missed = ddd.restore.missed_in(ddd.worker.run_verify_job(bres.archive_path).manifest_json)
+        assert missed.count == 1u64 && missed.paths == ["data/volumes/d/b"].to_vec()
         let scan = ddd.worker.run_verify_job(bres.archive_path)
         assert scan.ok
         assert scan.files_verified == 3u64 // golden record, a, c
@@ -5890,6 +5892,27 @@ test "the_readme_explains_incremental_backups_only" {
         said = ddd.sets.keep_readme(root, plain, utc, said)
         assert std.sys.Fs.read_text(path)? == "mine"
     }
+}
+
+test "a_backup_says_which_files_it_missed" {
+    let manifest = "{\"files_missed\":2,\"missed_paths\":[\"data/volumes/d/b\",\"data/volumes/d/c\"]}"
+    let m = ddd.restore.missed_in(manifest)
+    assert m.count == 2u64 && m.paths.len() == 2u64
+    // Backups of earlier versions have only the number.
+    assert ddd.restore.missed_in("{\"files_missed\":3}").count == 3u64 && ddd.restore.missed_in("{}").count == 0u64 && ddd.restore.missed_in("").count == 0u64
+
+    assert ddd.restore.incomplete_error(manifest, true, false).contains("data/volumes/d/b")
+    assert ddd.restore.incomplete_error("{\"files_missed\":3}", true, false).contains("allow_incomplete")
+    for (json, replaces, allowed) in [(manifest.clone(), true, true), (manifest.clone(), false, false), ("{\"files_missed\":0}", true, false), ("{}", true, false)] {
+        assert ddd.restore.incomplete_error(json, replaces, allowed).is_empty()
+    }
+}
+
+test "consent_to_replace_is_asked_for_by_name" {
+    assert !std.json.decode<ddd.restore.RestoreRequest>("{\"archive_filename\":\"a.tar.gz\"}")?.allow_incomplete
+    assert !std.json.decode<ddd.restore.StackRestoreRequest>("{\"archive_filename\":\"stack_a.tar\"}")?.allow_incomplete
+    let a = test_args("restore a_1.tar.gz --mode direct --allow-incomplete")
+    assert a.error == "" && a.allow_incomplete && !test_args("restore a_1.tar.gz --mode direct").allow_incomplete
 }
 
 test "names_that_differ_only_in_case_do_not_replace_each_other" {

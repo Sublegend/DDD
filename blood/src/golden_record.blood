@@ -156,6 +156,8 @@ pub struct PreflightReport {
     planned_volumes: Vec<str> = [],
     bind_mounts: Vec<MountInfo>,
     issues: Vec<PreflightIssue>,
+    files_missed: u64 = 0u64,       // files that could not be read when the backup was made, so they are not in it
+    missed_paths: Vec<str> = [],    // the first of them
 }
 
 fn is_ascii_alnum(c: u8) -> bool {
