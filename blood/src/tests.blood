@@ -6219,3 +6219,33 @@ test "a_worker_notes_where_old_files_are_deleted" {
         assert n.ended == ["${root}/vol"].to_vec() && n.had == n.ended && n.begun
     }
 }
+
+test "a_note_keeps_what_its_worker_added" {
+    let had = ["/dst/vol_0"].to_vec()
+    // The copy here is older than what the worker wrote.
+    let left = ddd.restore.what_is_left(note_of([]), .Some(note_of(had)), ["more"].to_vec())
+    assert left.begun && left.had == had && !left.is_untouched()
+    // A volume that could not be removed is still to be removed. The rest belongs to somebody else by now.
+    assert left.created == ["more"].to_vec() && left.networks.is_empty() && left.group.is_empty() && !left.live && left.finish.is_empty()
+    let known = ddd.restore.what_is_left(note_of(had), .Some(note_of([])), [])
+    assert known.begun && known.had == had && known.created.is_empty()
+    assert !ddd.restore.what_is_left(note_of([]), .None, []).is_untouched()
+    for status in [200u64, 204u64, 404u64] { assert ddd.docker_api.is_gone(status) }
+    // In use, an error, and no answer
+    for status in [409u64, 500u64, 0u64] { assert !ddd.docker_api.is_gone(status) }
+}
+
+test "a_note_that_cannot_be_read_does_not_say_that_nothing_began" {
+    let start = ddd.restore.WorkerEnd { problem: "timeout" }
+    let unread = ddd.restore.after_a_worker(note_of([]), .None)
+    assert unread.begun && ddd.restore.after_worker(start, .None, unread.is_untouched()) is .Undo
+    let same = ddd.restore.after_a_worker(note_of([]), .Some(note_of([])))
+    assert ddd.restore.after_worker(start, .None, same.is_untouched()) is .Nothing
+}
+
+test "a_worker_that_was_not_stopped_is_left_alone" {
+    let lost = ddd.restore.WorkerEnd { gone: false }
+    assert lost.is_at_work(false)
+    // The result is the last thing it prints.
+    assert !lost.is_at_work(true) && !ddd.restore.WorkerEnd {}.is_at_work(false)
+}

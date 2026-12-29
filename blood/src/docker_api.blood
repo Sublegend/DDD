@@ -961,7 +961,7 @@ pub fn remove_helper(sock_path: str, id: str) needs { std.sys.Net } {
 pub fn remove_for_sure(sock_path: str, id: str) -> bool needs { std.sys.Net } {
     for _ in 0u64..3u64 {
         let status = try { delete_req(sock_path, "/containers/${url_encode_segment(id)}?force=1&v=1")?.status } catch { _ => 0u64 }
-        if (status >= 200u64 && status < 300u64) || status == 404u64 { return true }
+        if is_gone(status) { return true }
     }
     false
 }
@@ -1104,9 +1104,13 @@ pub fn create_volume(sock_path: str, name: str, labels_json: str) -> str needs {
     post_checked(sock_path, "/volumes/create", try { b.to_str()? } catch { _ => "{}" })
 }
 
-pub fn remove_volume(sock_path: str, name: str) needs { std.sys.Net } {
-    let _ = try { let _ = delete_req(sock_path, "/volumes/${url_encode_segment(name)}")? } catch { _ => () }
+/// Returns whether it is gone for sure.
+pub fn remove_volume(sock_path: str, name: str) -> bool needs { std.sys.Net } {
+    is_gone(try { delete_req(sock_path, "/volumes/${url_encode_segment(name)}")?.status } catch { _ => 0u64 })
 }
+
+/// What Docker answers when it deleted something, or when there is nothing to delete. 0: no answer
+pub fn is_gone(status: u64) -> bool { (status >= 200u64 && status < 300u64) || status == 404u64 }
 
 /// POST a body to Docker. Returns an error text, empty on success.
 pub fn post_checked(sock_path: str, path: str, body: str) -> str needs { std.sys.Net } {
@@ -1365,7 +1369,7 @@ pub fn cleanup_orphans(sock_path: str, own: str) -> u64 needs { std.sys.Net, std
     if vols.get_view("Volumes") is .Some(vv) {
         for i in 0u64..vv.len() {
             if vv.at_view(i) is .Some(v) {
-                if is_worker_volume(v) && !is_owner_at_work(owner_of(v), own, states) { remove_volume(sock_path, get_jstr(v, "Name")) }
+                if is_worker_volume(v) && !is_owner_at_work(owner_of(v), own, states) { let _ = remove_volume(sock_path, get_jstr(v, "Name")) }
             }
         }
     }

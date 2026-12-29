@@ -175,7 +175,7 @@ fn try_out(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, m: ddd.gold
         if started { let _ = try { ddd.docker_api.wait_container(sock_path, id)? } catch { _ => -1i64 } } else { why = text }
         ddd.docker_api.remove_helper(sock_path, id)
     }
-    ddd.docker_api.remove_volume(sock_path, name)
+    let _ = ddd.docker_api.remove_volume(sock_path, name)
     let _ = try { std.sys.Fs.remove(job)? } catch { std.sys.IoError { .. } => () }
     without_password(why, m)
 }

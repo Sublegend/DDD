@@ -401,7 +401,7 @@ pub fn remove_sandbox(sock_path: str, sandbox_id: str) -> SandboxRemoval needs {
         return SandboxRemoval { ok: false, error: "No DDD sandbox clone found for '${sandbox_id}'", sandbox_id: sandbox_id.clone() }
     }
     for id in cids { ddd.docker_api.remove_helper(sock_path, id) }
-    for v in vols { ddd.docker_api.remove_volume(sock_path, v) }
+    for v in vols { let _ = ddd.docker_api.remove_volume(sock_path, v) }
     for n in nets {
         let _ = try { let _ = ddd.docker_api.delete_req(sock_path, "/networks/${ddd.docker_api.url_encode_segment(n)}")? } catch { _ => () }
     }
@@ -478,6 +478,7 @@ struct Underway {
     new_networks: Vec<str>,
     turn: u64,             // as in `HalfDone`
     unfinished: bool,      // old contents are still set aside, and the note has to stay
+    worker_alive: bool,    // one of its workers could not be stopped: it may still write, so nothing it uses is touched
     not_back: str,         // after it was undone: what is not as it was before
     moved: ddd.moving.Move,
 }
@@ -510,6 +511,7 @@ fn set_out(archive_path: str, req: RestoreRequest, part: StackPart, stage: str) 
         new_networks: [],
         turn: 0u64,
         unfinished: false,
+        worker_alive: false,
         moved: ddd.moving.Move { from: "", to: "" },
         not_back: "",
     }
@@ -610,15 +612,39 @@ fn save_note(stage: str, n: HalfDone) -> bool needs { std.sys.Fs } {
 }
 
 /// Undoing did not work for all old files, so the note stays for those. Everything else of the restore is gone, and what has
-/// the same name later belongs to somebody else.
-fn only_old_files(u: Underway) needs { std.sys.Fs } {
+/// the same name later belongs to somebody else. `volumes`: new ones that may still be there.
+fn only_old_files(u: Underway, volumes: Vec<str>) needs { std.sys.Fs } {
     if !is_noted(u.stage) { return }
-    let n = u.held.note.clone()
+    let _ = save_note(u.stage, what_is_left(u.held.note, read_note(note_path(u.stage)), volumes))
+}
+
+/// `ours`: the note as it was last known here. `there`: as it is now, with what the worker added; None when it cannot be read.
+pub fn what_is_left(ours: HalfDone, there: Option<HalfDone>, volumes: Vec<str>) -> HalfDone {
+    let n = ours.clone()
+    let now = after_a_worker(ours, there)
+    n.begun = n.begun || now.begun
+    for h in now.had { if !n.had.contains(h) { n.had.push(h.clone()) } }
     n.live = false
-    n.created = []
+    n.created = volumes.clone()
     n.networks = []
     n.group = ""
-    let _ = save_note(u.stage, n)
+    n.finish = []
+    n
+}
+
+/// A worker has added to the note. When that cannot be read, it may have changed something.
+pub fn after_a_worker(ours: HalfDone, there: Option<HalfDone>) -> HalfDone {
+    if there is .Some(n) { return n.clone() }
+    let n = ours.clone()
+    n.begun = true
+    n
+}
+
+/// Remove what a restore that failed had made. Returns the volumes that may still be there.
+fn remove_created(sock_path: str, names: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let left = Vec.new<str>()
+    for v in names { if !ddd.docker_api.remove_volume(sock_path, v) { left.push(v.clone()) } }
+    left
 }
 
 fn is_noted(stage: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(note_path(stage))? } catch { _ => false } }
@@ -1066,7 +1092,7 @@ fn end_one(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDone
         return ("", if n.live { "Its data was complete and is in place. The container '${n.target}' was not started: start it, or remove it and restore again" } else { "Its data was complete and is in place" })
     }
     if n.live { remove_unstarted(sock_path, n) }
-    for v in n.created { ddd.docker_api.remove_volume(sock_path, v) }
+    for v in n.created { let _ = ddd.docker_api.remove_volume(sock_path, v) }
     for w in n.networks { remove_network(sock_path, w) }
     ("", if back > 0u64 { "The old files were put back. Restore again if you still want to" } else { "No old files had to be put back. Restore again if you still want to" })
 }
@@ -1391,7 +1417,7 @@ fn restore_scanned(
     let u = set_out(archive_path, req, part, stage)
     let err = restore_steps(sock_path, self_cfg, scan, mut shared, mut u)
     let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
-    ddd.docker_api.remove_volume(sock_path, dump_volume(stage))
+    let _ = ddd.docker_api.remove_volume(sock_path, dump_volume(stage))
     if !u.unfinished { drop_note(stage) }
     let undone = !err.is_empty() && u.cid.is_empty()
     for m in u.plan.mounts { out_mounts.push(m.clone()) }
@@ -1400,12 +1426,11 @@ fn restore_scanned(
     if !err.is_empty() {
         r.error = err.clone()
         r.logs.push(err)
-        if r.restored_container_id.is_empty() {
-            for v in u.plan.created {
-                ddd.docker_api.remove_volume(sock_path, v)
-                r.logs.push("Removed the unfinished volume '${v}'")
-            }
-            if undone && u.unfinished { only_old_files(u) }
+        // A worker that is still at it has these volumes in use, and the note says what to do once it has ended.
+        if r.restored_container_id.is_empty() && !u.worker_alive {
+            let left = remove_created(sock_path, u.plan.created)
+            for v in u.plan.created { r.logs.push(if left.contains(v) { "The unfinished volume '${v}' could not be removed" } else { "Removed the unfinished volume '${v}'" }) }
+            if undone && u.unfinished { only_old_files(u, left) }
         }
     }
     r.files_verified = if r.files_verified == 0u64 { scan.files_verified } else { r.files_verified }
@@ -2265,10 +2290,14 @@ pub fn run_worker(
     WorkerEnd { code: code, out: out, err: err, gone: gone }
 }
 
+/// May it still write? One whose result is known has done its last step.
+pub fn WorkerEnd.is_at_work(w: WorkerEnd, has_result: bool) -> bool { !w.gone && !has_result }
+
 const PUT_BACK: str = " The old files were put back"
+const STILL_AT_WORK: str = " The worker could not be stopped, so the old files may still be in a folder called .ddd-previous-* beside the new ones. DDD puts them back before the next restore and when it starts, as soon as that worker has ended"
 
 /// After a worker was killed: put the old contents back with a second one, which needs hardly any memory. Returns whether
-/// that worked and what to say.
+/// that worked, what to say, and whether that second one may still be at work.
 fn undo_unpack(
     sock_path: str,
     self_cfg: ddd.docker_api.SelfMountConfig,
@@ -2276,14 +2305,14 @@ fn undo_unpack(
     target: str,
     binds: Vec<str>,
     stage: str,
-) -> (bool, str) needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+) -> (bool, str, bool) needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let undo = ddd.worker.RestoreJobSpec { archive_path: "", targets: targets.clone(), undo: true, after: number_in(stage) }
     let w = run_unpacker(sock_path, self_cfg, undo, target, binds, stage)
     let r = try { std.json.decode<ddd.worker.RestoreWorkerOutput>(w.out.trim())? } catch {
-        _ => return (false, " Old files may still be in a folder called .ddd-previous-* beside the new ones; DDD tries to put them back before the next restore and when it starts")
+        _ => return (false, " Old files may still be in a folder called .ddd-previous-* beside the new ones; DDD tries to put them back before the next restore and when it starts", w.is_at_work(false))
     }
-    if !r.ok { return (false, " Not all old files could be put back; they are in a folder called .ddd-previous-* beside the new ones. DDD tries it again before the next restore and when it starts") }
-    (true, if r.extracted_files > 0u64 { PUT_BACK.clone() } else { "" })
+    if !r.ok { return (false, " Not all old files could be put back; they are in a folder called .ddd-previous-* beside the new ones. DDD tries it again before the next restore and when it starts", false) }
+    (true, if r.extracted_files > 0u64 { PUT_BACK.clone() } else { "" }, false)
 }
 
 /// After the data was unpacked and something else went wrong: put the old contents back. Returns what to say about it.
@@ -2291,11 +2320,16 @@ fn give_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Un
     // Another service that shares one of these has to unpack it again.
     for p in mut shared { p.filled = p.filled && !plan_touches(u.plan, p.target) }
     let back = ""
-    if !u.held.folders.is_empty() {
+    if u.worker_alive {
+        // Two workers must not write to the same place, and this one uses the note.
+        back = STILL_AT_WORK.clone()
+        u.unfinished = true
+        u.not_back = back.clone()
+    } else if !u.held.folders.is_empty() {
         if is_noted(u.stage) { let _ = save_note(u.stage, u.held.note) }
-        let (worked, text) = undo_unpack(sock_path, self_cfg, u.plan.targets, u.target, u.plan.worker_binds, u.stage)
+        let (worked, text, alive) = undo_unpack(sock_path, self_cfg, u.plan.targets, u.target, u.plan.worker_binds, u.stage)
         back = text.clone()
-        if !worked { u.unfinished = true; u.not_back = text.clone() }
+        if !worked { u.unfinished = true; u.worker_alive = alive; u.not_back = text.clone() }
     }
     let lost = ""
     if !u.plan.can_wait && !u.plan.dump_fills.is_empty() { lost = " What the database's volume held before is gone: keeping it while a dump is loaded needs Docker 26" }
@@ -2325,9 +2359,9 @@ fn finish_held(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: 
     if u.held.folders.is_empty() { return "" }
     let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], finish: u.held.folders.clone(), only_move: only_move, note: if is_noted(u.stage) { note_path(u.stage) } else { "" } }
     let w = run_unpacker(sock_path, self_cfg, job, u.target, u.plan.worker_binds, u.stage)
-    if !w.problem.is_empty() { return w.problem.clone() }
+    if !w.problem.is_empty() { u.worker_alive = w.is_at_work(false); return w.problem.clone() }
     let ro = try { std.json.decode<ddd.worker.RestoreWorkerOutput>(w.out.trim())? } catch {
-        _ => return "The restored files could not be put in place: ${ddd.docker_api.worker_end(w.code, self_cfg)} ${w.err}".trim()
+        _ => { u.worker_alive = w.is_at_work(false); return "The restored files could not be put in place: ${ddd.docker_api.worker_end(w.code, self_cfg)} ${w.err}".trim() }
     }
     for w in ro.warnings { warn(mut u.r, w) }
     ro.error
@@ -2367,8 +2401,7 @@ fn unpack(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Under
     // Until it is known that all is well or as it was before, the note stays.
     u.unfinished = true
     let w = run_unpacker(sock_path, self_cfg, job, u.target, u.plan.worker_binds, u.stage)
-    // The worker has added to it.
-    if !job.note.is_empty() { if read_note(job.note) is .Some(n) { u.held.note = n } }
+    if !job.note.is_empty() { u.held.note = after_a_worker(u.held.note, read_note(job.note)) }
     let result: Option<ddd.worker.RestoreWorkerOutput> = try { .Some(std.json.decode<ddd.worker.RestoreWorkerOutput>(w.out.trim())?) } catch { _ => .None }
     let said: Option<(bool, bool)> = match result { .Some(r) => .Some((r.ok, r.stuck)), .None => .None }
     let what = if !w.problem.is_empty() { w.problem.clone() } else if result is .Some(r) && !r.ok { "Restore worker failed: ${r.error} ${w.err}".trim() } else {
@@ -2381,8 +2414,9 @@ fn unpack(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Under
         .Nothing => { u.unfinished = false; return what }
         .Undo => {
             // Two workers must not write to the same place.
-            let (worked, back) = if w.gone { undo_unpack(sock_path, self_cfg, u.plan.targets, u.target, u.plan.worker_binds, u.stage) } else { (false, " The worker could not be stopped, so the old files may still be in a folder called .ddd-previous-* beside the new ones. DDD puts them back before the next restore and when it starts") }
+            let (worked, back, alive) = if w.gone { undo_unpack(sock_path, self_cfg, u.plan.targets, u.target, u.plan.worker_binds, u.stage) } else { (false, STILL_AT_WORK.clone(), true) }
             u.unfinished = !worked
+            u.worker_alive = alive
             if !worked { u.not_back = back.clone() }
             return "${what}.${back}"
         }
@@ -3586,8 +3620,10 @@ fn restore_together(
             if !under[i].not_back.is_empty() { left = "${left} ${under[i].target}:${under[i].not_back}." }
         }
         for i in 0u64..n {
-            for v in under[i].plan.created { ddd.docker_api.remove_volume(sock_path, v) }
-            if under[i].unfinished { only_old_files(under[i]) } else { drop_note(under[i].stage) }
+            // As for a single container
+            if under[i].worker_alive { continue }
+            let volumes = remove_created(sock_path, under[i].plan.created)
+            if under[i].unfinished { only_old_files(under[i], volumes) } else { drop_note(under[i].stage) }
         }
         for w in made { remove_network(sock_path, w) }
         return (at, "${why}. ${if left.is_empty() { "The whole stack was put back as it was before" } else { "The stack was put back, except:${left}" }}", left.is_empty())
@@ -3917,7 +3953,7 @@ fn restore_stack_steps(
         let (who, err, undone) = restore_together(sock_path, self_cfg, jobs, scans, existing, mut nets, mut shared, mut under, on_step)
         for u in under {
             let _ = try { std.sys.Fs.remove_tree(u.stage)? } catch { _ => () }
-            ddd.docker_api.remove_volume(sock_path, dump_volume(u.stage))
+            let _ = ddd.docker_api.remove_volume(sock_path, dump_volume(u.stage))
         }
         if !err.is_empty() {
             let failed = stack_failure(req, stack_name, "${jobs[who].sub.target_name}: ${err}")
