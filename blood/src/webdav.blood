@@ -244,6 +244,8 @@ pub fn upload(p: ddd.offsite.Place, roots: tls.TrustStore, path: str, name: str,
     }
     if there != size { return if late { not_sent(a, p) } else { Sent { why: "${p.address.host} has ${there} bytes of ${name} instead of ${size}", lasting: false } } }
     let b = rename(p, roots, part, name)
+    // Some servers count the room only now.
+    if b.status == 413u64 || b.status == 507u64 { remove_part(p, roots, name) }
     if b.is_ok() { Sent { why: "", lasting: false } } else { not_sent(b, p) }
 }
 

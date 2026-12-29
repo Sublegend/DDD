@@ -4117,6 +4117,54 @@ test "a_file_that_cannot_be_read_here_does_not_hold_up_the_queue" {
     }
 }
 
+/// A server that gives these answers, each a status and a body, one after the other. Returns what it was asked for.
+fn serve_answers(listener: std.os.Fd, answers: Vec<(str, str)>) -> Vec<str> needs { std.sys.Net, std.os.Libc } {
+    let asked = Vec.new<str>()
+    for (status, body) in answers {
+        if !ddd.outbound.wait_for(std.os.Fd.borrow(listener), false, 5000i32) { break }
+        let fd = try { std.sys.Net.accept(listener)? } catch { _ => break }
+        let got = std.bytes.Bytes.new()
+        while ddd.outbound.wait_for(std.os.Fd.borrow(fd), false, 5000i32) {
+            if try { std.sys.Net.recv_upto(fd, mut got, 65536u64)? == 0u64 } catch { _ => true } { break }
+            let parts = (try { got.to_str()? } catch { _ => "" }).split("\r\n\r\n")
+            if parts.len() < 2u64 { continue }
+            let sizes = ddd.golden_record.ascii_lower(parts[0u64]).split("content-length: ")
+            let size = if sizes.len() < 2u64 { 0u64 } else { try { std.num.parse_u64(sizes[1u64].split("\r\n")[0u64])? } catch { _ => 0u64 } }
+            if parts[1u64].len() >= size { break }
+        }
+        let words = (try { got.to_str()? } catch { _ => "" }).split(" ")
+        asked.push(if words.len() < 2u64 { "" } else { "${words[0u64]} ${words[1u64]}" })
+        let answer = "HTTP/1.1 ${status}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let raw: [u8] = answer
+        let _ = try { std.sys.Net.send(fd, raw)?; () } catch { _ => () }
+        std.sys.Net.close_quiet(move fd)
+    }
+    asked
+}
+
+test "an_upload_that_gets_no_name_for_lack_of_room_leaves_nothing_there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_no_room")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = "${dir.path()}/web_1700000100.tar.gz"
+        std.sys.write_text(path, "hello")?
+        let there = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/a/web_1700000100.tar.gz.uploading</d:href><d:propstat><d:prop><d:getcontentlength>5</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"
+        for (status, code) in [("507 Insufficient Storage", 507u64), ("413 Too Large", 413u64)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.1")?, 0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let p = ddd.webdav.place_of("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/a", "u", "p", "")
+            let answers = [("201 Created", ""), ("207 Multi-Status", there.clone()), (status.clone(), ""), ("204 No Content", "")].to_vec()
+            let both = std.tasks.for_n_bounded(2u64, 2u64) { (i: u64) -> Vec<str> =>
+                if i == 0u64 { return serve_answers(listener, answers) }
+                let r = ddd.webdav.upload(p, tls.TrustStore.new(), path, "web_1700000100.tar.gz", 5u64, { (_: u64) -> bool => true })
+                ["${r.status}"].to_vec()
+            }
+            assert both[1u64] == ["${code}"].to_vec()
+            assert both[0u64] == ["PUT /a/web_1700000100.tar.gz.uploading", "PROPFIND /a/web_1700000100.tar.gz.uploading", "MOVE /a/web_1700000100.tar.gz.uploading", "DELETE /a/web_1700000100.tar.gz.uploading"].to_vec()
+        }
+    }
+}
+
 test "only_copies_of_this_ddd_are_deleted_offsite" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let m = ddd.offsite.Memory { copies: [ddd.offsite.Copy { name: "web_1700000100.tar.gz", size: 5u64 }, ddd.offsite.Copy { name: "web_1700000200.tar.gz", size: 5u64 }] }
