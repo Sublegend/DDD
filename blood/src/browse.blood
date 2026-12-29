@@ -958,6 +958,8 @@ fn files_steps(job: FilesJob, roots: Vec<OpenRoot>, mut r: FilesResult) needs { 
         return
     }
 
+    // A file that takes the place of another one has to be on the disk first, and in its place before anyone hears of it.
+    for root in roots { if !ddd.posix.sync_fs_of(root.stage) { r.error = "The files could not be written to the disk"; return } }
     for i in 0u64..job.picks.len() {
         let p = job.picks[i]
         let ok = try {
@@ -969,4 +971,5 @@ fn files_steps(job: FilesJob, roots: Vec<OpenRoot>, mut r: FilesResult) needs { 
         } catch { std.sys.IoError { .. } => false }
         if !ok { r.error = "${p.path} could not be put in place${if i > 0u64 { ". ${i} of the chosen files and folders were" } else { "" }}"; return }
     }
+    for root in roots { if !ddd.posix.sync_fs_of(root.fd) { r.error = "The files are in place, but could not be written to the disk"; return } }
 }

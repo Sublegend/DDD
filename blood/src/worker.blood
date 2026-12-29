@@ -1057,6 +1057,16 @@ fn delete_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
+/// Everything in this place is on the disk. One that the archive had nothing for may not exist.
+fn is_on_disk(path: str) -> bool needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let at = path.clone()
+    while !is_folder_at(at) {
+        if at.is_empty() || at == "/" { return false }
+        at = ddd.posix.parent_dir(at)
+    }
+    ddd.posix.sync_dir_fs(at)
+}
+
 fn move_back(dir: str, moving: str) needs { std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Fs } fails { std.sys.IoError } {
     if is_present("${dir}/${moving}/${KEEP_LIST}") { delete_path("${dir}/${moving}/${KEEP_LIST}")? }
     for n in names_in("${dir}/${moving}")? { std.sys.Fs.rename("${dir}/${moving}/${n}", "${dir}/${n}")? }
@@ -1288,6 +1298,8 @@ fn bring_over(dir: str, keeping: str) -> str needs { std.sys.Clock, std.os.Libc,
         }
         if open { merge("${old}/${k.path}", "${dir}/${k.path}", k.as_is)? }
     }
+    // The rest is deleted next.
+    if !ddd.posix.sync_dir_fs(dir) { fail std.sys.io_of(5i32, dir) }
     let gone = std.text.replace(keeping, ASIDE_KEEPING, ASIDE_TRASH)
     std.sys.Fs.rename(old, "${dir}/${gone}")?
     gone
@@ -1544,6 +1556,8 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
                 }
             }
             if back { out.extracted_files += 1u64 }
+            // Nothing says after this that there was something to undo.
+            if !is_on_disk(t.dest_dir) { out.ok = false }
         }
         return out
     }
@@ -1559,6 +1573,12 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
                 }
             }
             if !out.ok { return out }
+        }
+        for a in job.finish {
+            if is_on_disk(if a.name == FILE_OLD { ddd.posix.parent_dir(a.dir) } else { a.dir.clone() }) { continue }
+            out.ok = false
+            out.error = "The restored files could not be written to the disk"
+            return out
         }
         if job.only_move { return out }
         for a in job.finish {
@@ -1665,6 +1685,13 @@ pub fn run_restore_job(job_path: str) -> RestoreWorkerOutput needs { std.sys.Fs,
             final_ok = false
             scan.error = "The folder for the database could not be made"
         }
+    }
+    // Before anybody hears that the new files are there: the old ones are deleted then.
+    for t in job.targets {
+        if !final_ok { break }
+        if is_on_disk(if t.single_file { ddd.posix.parent_dir(t.dest_dir) } else { t.dest_dir.clone() }) { continue }
+        final_ok = false
+        scan.error = "The restored files for ${t.arc_prefix} could not be written to the disk"
     }
     if !final_ok { asides.reverse() }
     let stuck = false

@@ -5914,3 +5914,22 @@ test "only_labelled_containers_are_workers" {
     let made = std.json.Value.parse(body.to_str()?)?
     assert ddd.docker_api.owner_of(made) == "me" && body.to_str()?.contains("\"ddd.worker\":\"true\"")
 }
+
+test "what_is_written_reaches_the_disk" {
+    provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_sync")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        assert ddd.posix.sync_dir_fs(root) && ddd.posix.sync_dir(root)
+        // A folder that is gone or none at all is an error.
+        std.sys.write_text("${root}/file", "x")?
+        for bad in ["${root}/none", "${root}/file"] { assert !ddd.posix.sync_dir_fs(bad) && !ddd.posix.sync_dir(bad) }
+        assert !ddd.posix.sync_fs_of(-1i32)
+        // Only a disk that cannot do it is excused.
+        assert ddd.posix.cannot_sync(std.sys.io_of(22i32, "").kind) && ddd.posix.cannot_sync(std.sys.io_of(95i32, "").kind) && ddd.posix.cannot_sync(std.sys.io_of(38i32, "").kind)
+        for code in [5i32, 28i32, 30i32, 122i32] { assert !ddd.posix.cannot_sync(std.sys.io_of(code, "").kind) }
+        assert ddd.state.atomic_write_text("${root}/note.json", "one") && ddd.state.atomic_write_text("${root}/note.json", "two")
+        assert std.sys.Fs.read_text("${root}/note.json")? == "two" && std.sys.Fs.list(root)?.len() == 2u64
+        assert !ddd.state.atomic_write_text("${root}/none/note.json", "one")
+    }
+}

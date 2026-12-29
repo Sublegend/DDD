@@ -7,6 +7,38 @@ shareable extern service PosixPerm {
     fn umask(mask: u32) -> u32 = "umask"
     fn utimensat(dirfd: i32, path: std.ffi.CStr, mut times: std.os.FileTimes, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
     fn statvfs(path: std.ffi.CStr, mut buf: [u8]) -> i32 fails { std.os.Errno } = "statvfs"
+    fn syncfs(fd: i32) -> i32 fails { std.os.Errno } = "syncfs"
+}
+
+/// Everything written so far to the disk that holds this open file or folder is on it, also after a power cut.
+pub fn sync_fs_of(raw: i32) -> bool needs { PosixPerm } {
+    if raw < 0i32 { return false }
+    try { let _ = PosixPerm.syncfs(raw)?; true } catch { _ => false }
+}
+
+/// The same for the disk that holds the folder `path`.
+pub fn sync_dir_fs(path: str) -> bool needs { PosixPerm, std.sys.Fs } {
+    let dir = open_dir("${path}/.")
+    defer close_dir(dir)
+    sync_fs_of(dir)
+}
+
+/// The names in the folder `path` are on the disk: without this, a new or renamed file can be gone after a power cut.
+pub fn sync_dir(path: str) -> bool needs { std.sys.Fs } {
+    let raw = open_dir("${path}/.")
+    if raw < 0i32 { return false }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true } catch { std.sys.IoError { kind, .. } => cannot_sync(kind) }
+}
+
+/// Some network drives cannot do this for a folder at all, which says nothing about the disk. EINVAL, ENOSYS, ENOTSUP
+pub fn cannot_sync(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Invalid => true,
+        .Other { code } => code == 38i32 || code == 95i32,
+        _ => false,
+    }
 }
 
 fn u64_at(b: [u8], at: u64) -> u64 {

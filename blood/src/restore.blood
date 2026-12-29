@@ -578,7 +578,13 @@ fn note_path(stage: str) -> str { "${std.text.replace(stage, "/.restore_staging_
 
 fn save_note(stage: str, n: HalfDone) -> bool needs { std.sys.Fs } {
     let path = note_path(stage)
-    let _ = try { std.sys.Fs.make_dir_all(ddd.posix.parent_dir(path))? } catch { _ => () }
+    let dir = ddd.posix.parent_dir(path)
+    if !(try { std.sys.Fs.exists(dir)? } catch { _ => false }) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        // The folder itself has to outlive a power cut too.
+        let meta = ddd.posix.parent_dir(dir)
+        if !ddd.posix.sync_dir(meta) || !ddd.posix.sync_dir(ddd.posix.parent_dir(meta)) { return false }
+    }
     ddd.state.atomic_write_text(path, std.json.encode(n))
 }
 
@@ -3289,6 +3295,8 @@ fn restore_together(
     if failed is .None && !ddd.state.atomic_write_text(commit, "") {
         failed = .Some(0u64)
         why = "The backup folder is not writable"
+        // It may be there although it was not safe yet. Then the next start would finish what is undone now.
+        let _ = try { std.sys.Fs.remove(commit)? } catch { _ => () }
     }
     if failed is .Some(at) {
         on_step(65u64, "Putting everything back")
