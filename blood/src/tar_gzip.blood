@@ -604,6 +604,7 @@ pub struct ExtractTarget {
     stays: Vec<str> = [],      // paths below `dest_dir` that the restore uses as they are, whatever the backup has
     inside: Vec<Inside> = [],  // folders below `dest_dir` that are mounts too, and what was left out of these
     make: str = "",            // a folder below `dest_dir` that has to be there, also when the backup does not have it
+    vacant: bool = false,      // nothing was there when the restore was planned, and nobody agreed to replace anything
 }
 
 /// A folder below another one that has a place of its own in a container, with patterns of its own.
@@ -1066,6 +1067,37 @@ fn add_warning(mut m: TarStreamMachine, msg: str) {
     if m.warnings.len() < 50u64 { m.warnings.push(msg.clone()) }
 }
 
+fn is_there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false } }
+
+/// Some folders, such as those of Windows, hold only one of `Makefile` and `makefile`. When `name` leads to something in
+/// `dir` that is spelled another way there, this is how; empty when it is not so.
+pub fn other_spelling(dir: str, name: str) -> str needs { std.sys.Fs } {
+    if !is_there("${dir}/${name}") { return "" }
+    let low = std.text.lower(name)
+    let other = if low == name { std.text.upper(name) } else { low.clone() }
+    if other == name || !is_there("${dir}/${other}") { return "" }
+    // Either both of them are there, or they are the same.
+    let found = other
+    for e in try { std.sys.Fs.list_lossless("${dir}/")?.entries } catch { _ => return "" } {
+        if e.name == name { return "" }
+        if std.text.lower(e.name) == low { found = e.name.clone() }
+    }
+    found
+}
+
+/// Would this name take the place of something else from the same archive, because the folder does not tell upper and lower
+/// case apart? Both passed their checksum, so nobody would notice that one of them is gone. `beside`: the folder in the
+/// archive, when it is known.
+fn is_case_clash(mut m: TarStreamMachine, root: str, dir: str, name: str, beside: str) -> bool needs { std.sys.Fs } {
+    let there = other_spelling(dir, name)
+    if there.is_empty() { return false }
+    // Where nothing old is left, all that is there came out of this archive.
+    let ours = !beside.is_empty() && m.file_hashes.contains("${beside}/${there}")
+    for t in m.targets { if (t.replace_existing || t.vacant) && ddd.posix.is_within(root, t.dest_dir) { ours = true } }
+    if ours { set_error(mut m, "'${name}' and '${there}'${if beside.is_empty() { "" } else { " in ${beside}" }} differ only in upper and lower case, and the folder they go to can hold only one of them. Restore into a Docker volume or a folder that can hold both") }
+    ours
+}
+
 /// Create the directory `rel` below `root` and open it as `safe_fd`, refusing to pass through a symlink. A link or file left there by an
 /// earlier installation is replaced, because the archive says this is a directory.
 fn ensure_real_dir(mut m: TarStreamMachine, root: str, rel: str, replace: bool) -> bool needs { std.sys.Fs } {
@@ -1090,7 +1122,7 @@ fn ensure_real_dir(mut m: TarStreamMachine, root: str, rel: str, replace: bool) 
                 at = ddd.posix.open_dir(cur)
                 continue
             }
-            if !replace { return false }
+            if !replace || is_case_clash(mut m, root, ddd.posix.via(here), seg, "") { return false }
             let removed = try { std.sys.Fs.remove(cur)?; true } catch { _ => false }
             if !removed { return false }
         }
@@ -1272,6 +1304,7 @@ fn open_output(mut m: TarStreamMachine, root: str, rel: str) needs { std.sys.Fs 
         return
     }
     let dest = if rel.is_empty() { root.clone() } else { "${ddd.posix.via(m.safe_fd)}/${split_rel(rel).1}" }
+    if !rel.is_empty() && is_case_clash(mut m, root, ddd.posix.via(m.safe_fd), split_rel(rel).1, ddd.posix.parent_dir(m.cur_path)) { return }
     let _ = try { std.sys.Fs.remove(dest)? } catch { _ => () }
     // CreateNew never follows a link that is still in the way.
     let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(dest, std.sys.OpenHow.CreateNew)?) } catch { _ => .None }
@@ -1598,6 +1631,7 @@ fn create_links(mut m: TarStreamMachine) needs { std.sys.Fs, ddd.posix.PosixPerm
         // A folder of the same name stays: its owner and mode are set later, and that must not reach through a link.
         let ready = !l.rel.is_empty() && ensure_real_dir(mut m, l.root, dir, false)
         let dest = "${ddd.posix.via(m.safe_fd)}/${name}"
+        if ready && is_case_clash(mut m, l.root, ddd.posix.via(m.safe_fd), name, "") { return }
         let made = ready && !is_real_dir(dest) && try {
             let _ = try { std.sys.Fs.remove(dest)? } catch { _ => () }
             std.sys.Fs.symlink(l.target, dest)?

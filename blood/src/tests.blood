@@ -5891,3 +5891,36 @@ test "the_readme_explains_incremental_backups_only" {
         assert std.sys.Fs.read_text(path)? == "mine"
     }
 }
+
+test "names_that_differ_only_in_case_do_not_replace_each_other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_case")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        // Made by hand, because the folder the tests run in may not be able to hold both.
+        let tar = std.bytes.Bytes.new()
+        for (name, text) in [("Makefile", "upper"), ("makefile", "lower")] {
+            tar.push_bytes(ddd.tar_gzip.build_entry_header("containers/${name}", 420u32, 0u32, 0u32, text.len(), 0u64, 48u8, "").view_of())
+            tar.push_str(text)
+            tar.push_bytes([0u8; 507])
+        }
+        tar.push_bytes([0u8; 1024])
+        std.sys.Fs.write("${root}/stack_x.tar", tar.view_of().to_vec())?
+        std.sys.write_text("${root}/Probe", "")?
+        let same = std.sys.Fs.exists("${root}/probe")?
+        assert ddd.tar_gzip.other_spelling(root, "probe") == if same { "Probe" } else { "" }
+        assert ddd.tar_gzip.other_spelling(root, "Probe").is_empty() && ddd.tar_gzip.other_spelling(root, "none").is_empty()
+
+        let scan = ddd.tar_gzip.scan_or_extract_archive("${root}/stack_x.tar", [ddd.tar_gzip.ExtractTarget { arc_prefix: "containers", dest_dir: "${root}/out", vacant: true }], false, false)
+        if same {
+            assert !scan.ok && scan.error.contains("upper and lower case")
+        } else {
+            assert std.sys.Fs.read_text("${root}/out/Makefile")? == "upper" && std.sys.Fs.read_text("${root}/out/makefile")? == "lower"
+        }
+        // Where both are there, neither is another spelling.
+        if !same {
+            std.sys.write_text("${root}/probe", "")?
+            assert ddd.tar_gzip.other_spelling(root, "probe").is_empty()
+        }
+    }
+}
