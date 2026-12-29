@@ -1286,20 +1286,30 @@ fn offsite_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mut
         let gone = ""
         if !why.is_empty() {
             m.failed(why, true, now_s)
+            // Once this is put right, a look shows that all is well.
+            m.looked = 0u64
         } else if m.wants_look(now_s) {
             ddd.offsite.look(ctx.place, roots, mut m, now_s)
         } else if !m.half.name.is_empty() && !there {
             ddd.offsite.give_up_half(ctx.place, roots, mut m)
         } else {
             let todo = ddd.offsite.waiting(items, m, at_home)
-            if !todo.is_empty() {
+            if settings.offsite_delete != "follow" { m.to_delete = [] }
+            // When the storage is full, what may go has to go first.
+            if m.no_room { gone = ddd.offsite.next_deletion(m) }
+            if !gone.is_empty() {
+                kept = ddd.offsite.delete_copy(ctx.place, roots, mut m, gone, now_s)
+            } else if todo.is_empty() && m.upload_failed {
+                // What did not get there is not wanted any more. Whether the rest works shows a look.
+                m.upload_failed = false
+                ddd.offsite.look(ctx.place, roots, mut m, now_s)
+            } else if !todo.is_empty() {
                 let last: u64 = 0u64
                 ddd.offsite.advance(ctx.place, roots, mut m, todo[0u64], now_s) { (n: u64) -> bool => upload_goes_on(st_shared, n, todo[0u64].path, mut last) }
                 state_set_sent(st_shared, 0u64)
                 // Deleted while it was being read: nothing to copy, and nothing wrong.
                 if !m.error.is_empty() && !(try { std.sys.Fs.exists(todo[0u64].path)? } catch { _ => true }) { m.worked() }
             } else {
-                if settings.offsite_delete != "follow" { m.to_delete = [] }
                 gone = ddd.offsite.next_deletion(m)
                 if gone.is_empty() {
                     // Without a key the secrets stay here. So the content is another one once there is a key, and goes up again.
@@ -1326,9 +1336,10 @@ fn offsite_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mut
         if idle { have_roots = false }
         let end_s = ddd.posix.now_epoch_secs()
         if m.copies.len() > before && m.looked < now_s { state_record_audit(st_shared, ctx.backup_dir, "offsite", "ddd", m.copies[m.copies.len() - 1u64].name, true, "Copied to ${ctx.place.label()}", end_s) }
-        if !gone.is_empty() && m.error.is_empty() { state_record_audit(st_shared, ctx.backup_dir, "offsite", "ddd", gone, kept.is_empty(), if kept.is_empty() { if ddd.config.made_at(gone) > 0u64 { "Deleted an old copy of the jobs and settings" } else { "Deleted the copy, as its job says" } } else { kept }, end_s) }
+        if !gone.is_empty() && !m.to_delete.contains(gone) { state_record_audit(st_shared, ctx.backup_dir, "offsite", "ddd", gone, kept.is_empty(), if kept.is_empty() { if ddd.config.made_at(gone) > 0u64 { "Deleted an old copy of the jobs and settings" } else { "Deleted the copy, as its job says" } } else { kept }, end_s) }
         let bad = ddd.offsite.problem(ctx.place, m)
-        if bad.is_empty() != !m.told {
+        let mended = !m.told || (m.error.is_empty() && m.is_mended(ddd.offsite.waiting(items, m, at_home)))
+        if bad.is_empty() != !m.told && mended {
             m.told = !bad.is_empty()
             let (title, text) = if m.told { ("DDD offsite copy FAILED", bad) } else { ("DDD offsite copy works again", "Backups are copied to ${ctx.place.label()} again.") }
             state_record_audit(st_shared, ctx.backup_dir, "offsite", "ddd", ctx.place.label(), !m.told, text, end_s)

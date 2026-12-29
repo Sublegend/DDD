@@ -57,6 +57,7 @@ pub struct Memory {
     copies: Vec<Copy> = [],
     half: Half = Half {},
     refused: Vec<Refused> = [], // archives that cannot be copied
+    again: Vec<str> = [],       // those of them that get another chance, until it is known how that ended
     to_delete: Vec<str> = [],   // deleted here by the rules of a job, and there next
     configs: Vec<Copy> = [],    // copies of the jobs and settings, the newest first
     config_sent: str = "",      // the fingerprint of the last one that DDD put there
@@ -66,6 +67,8 @@ pub struct Memory {
     error: str = "",
     next_try: u64 = 0u64,
     told: bool = false,         // the user got a message about it
+    upload_failed: bool = false, // an archive did not get there, and none has since
+    no_room: bool = false,      // because the storage is full
 }
 
 // ---------------------------------------------------------------- settings
@@ -307,7 +310,7 @@ fn ask(p: Place, roots: tls.TrustStore, r: Ask, tell: |u64| -> bool) -> ddd.outb
     if r.file is .Some(f) {
         match sums_of(f) {
             .Some((sha, md)) => { hash = sha; headers.push(("content-md5", md)) }
-            .None => return ddd.outbound.failed("${f.path} cannot be read"),
+            .None => return ddd.outbound.unreadable("${f.path} cannot be read"),
         }
     } else if !r.body.is_empty() {
         let md = Md5.new()
@@ -507,7 +510,8 @@ pub fn load_memory(backup_dir: str, p: Place) -> Memory needs { std.sys.Fs } {
     // Another bucket has none of it. A start is also a good moment to look again and to try again.
     if m.place != p.label() { m = Memory { place: p.label() } }
     m.looked = 0u64
-    m.worked()
+    m.next_try = 0u64
+    m.reached()
     m
 }
 
@@ -565,7 +569,40 @@ pub fn Memory.failed(mut m: Memory, why: str, lasting: bool, now_s: u64) {
     m.next_try = now_s + retry_delay(m.fails)
 }
 
+/// The storage answers. That says nothing about an archive that it did not take: only another try of that does.
+pub fn Memory.reached(mut m: Memory) { if !m.upload_failed { m.worked() } }
+
+/// An archive did not get there. `status`: of the answer.
+pub fn Memory.not_sent(mut m: Memory, why: str, lasting: bool, status: u64, now_s: u64) {
+    m.failed(why, lasting, now_s)
+    m.upload_failed = true
+    m.no_room = status == 507u64
+    // Perhaps somebody deleted the folder. The next look makes it again.
+    if status == 404u64 || status == 409u64 { m.looked = 0u64 }
+}
+
+/// This archive cannot be copied, so the others go on without it. It gets another chance after the next look.
+pub fn Memory.refuse(mut m: Memory, name: str, why: str) {
+    if !m.refuses(name) { m.refused.push(Refused { name: name.clone(), why: why.clone() }) }
+    m.again.retain { (n: str) -> bool => n != name }
+    m.half = Half {}
+    m.worked()
+}
+
+/// Is it certain that all is well again? Not while an archive that was refused has not been tried once more.
+pub fn Memory.is_mended(mut m: Memory, waiting: Vec<ddd.orchestrator.BackupArchiveItem>) -> bool {
+    let names = Vec.new<str>()
+    for it in waiting { names.push(it.filename.clone()) }
+    m.again.retain { (n: str) -> bool => names.contains(n) }
+    m.again.is_empty()
+}
+
+/// Is this answer about the size of the one file, and not about the storage?
+fn is_too_large(a: ddd.outbound.Answer) -> bool { a.status == 413u64 || (a.status >= 400u64 && a.status < 500u64 && tag(a.body, "Code") == "EntityTooLarge") }
+
 pub fn Memory.worked(mut m: Memory) {
+    m.upload_failed = false
+    m.no_room = false
     m.fails = 0u64
     m.lasting = false
     m.error = ""
@@ -598,13 +635,23 @@ fn settle(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestrator.B
         .Err((why, lasting)) => { m.failed(why, lasting, now_s); true }
         .Ok(.None) => false,
         .Ok(.Some(n)) => {
+            if n != it.size_bytes { m.refuse(it.filename, "another file with this name is already there (${n} bytes instead of ${it.size_bytes})"); return true }
             m.half = Half {}
-            if n == it.size_bytes { m.copies.push(Copy { name: it.filename.clone(), size: n, epoch: it.modified_epoch }) }
-            else { m.refused.push(Refused { name: it.filename.clone(), why: "another file with this name is already there (${n} bytes instead of ${it.size_bytes})" }) }
+            m.copies.push(Copy { name: it.filename.clone(), size: n, epoch: it.modified_epoch })
             m.worked()
             true
         }
     }
+}
+
+/// An archive, or a part of it, did not go up. When that is because of the archive itself, the others go on without it.
+fn upload_trouble(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestrator.BackupArchiveItem, a: ddd.outbound.Answer, now_s: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let (why, lasting) = trouble(a, p)
+    // One that was deleted here meanwhile is not unreadable. Whoever looks next finds it gone.
+    let lost = a.unreadable && (try { std.sys.Fs.exists(it.path)? } catch { _ => true })
+    if !lost && !is_too_large(a) { m.not_sent(why, lasting, a.status, now_s); return }
+    if !m.half.name.is_empty() { give_up_half(p, roots, mut m) }
+    m.refuse(it.filename, why)
 }
 
 /// Do the next step for one archive: look whether it is there, begin, send a part, or finish. `tell` hears how much of a
@@ -618,19 +665,12 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
         if p.dav { m.half = Half { name: it.filename.clone(), size: it.size_bytes }; return }
         if it.size_bytes <= WHOLE_BYTES {
             let a = ask(p, roots, Ask { method: "PUT", key: key, file: .Some(ddd.outbound.FilePart { path: it.path.clone(), from: 0u64, len: it.size_bytes }) }, go_on)
-            if !a.is_ok() {
-                let (why, lasting) = trouble(a, p)
-                m.failed(why, lasting, now_s)
-            } else if !settle(p, roots, mut m, it, now_s) { m.failed("${p.address.host} took ${it.filename} but does not have it", false, now_s) }
+            if !a.is_ok() { upload_trouble(p, roots, mut m, it, a, now_s) } else if !settle(p, roots, mut m, it, now_s) { m.not_sent("${p.address.host} took ${it.filename} but does not have it", false, 0u64, now_s) }
             return
         }
         let a = ask(p, roots, Ask { method: "POST", key: key, query: [("uploads", "")] }, go_on)
         let id = tag(a.body, "UploadId")
-        if !a.is_ok() || id.is_empty() {
-            let (why, lasting) = trouble(a, p)
-            m.failed(why, lasting, now_s)
-            return
-        }
+        if !a.is_ok() || id.is_empty() { upload_trouble(p, roots, mut m, it, a, now_s); return }
         m.half = Half { name: it.filename.clone(), size: it.size_bytes, upload_id: id, part_bytes: part_size(it.size_bytes), etags: [] }
         return
     }
@@ -638,13 +678,18 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
     if p.dav {
         // DDD may have been stopped right after the last upload arrived.
         if settle(p, roots, mut m, it, now_s) { ddd.webdav.remove_part(p, roots, it.filename); return }
-        let (why, lasting) = ddd.webdav.upload(p, roots, it.path, it.filename, it.size_bytes, tell)
-        if why == "stopped" { return } // the archive was deleted here
-        if !why.is_empty() {
-            m.failed(why, lasting, now_s)
-            // Perhaps somebody deleted the folder. The next look makes it again.
-            if lasting { m.looked = 0u64 }
-        } else if !settle(p, roots, mut m, it, now_s) { m.failed("${p.address.host} took ${it.filename} but does not have it", false, now_s) }
+        let r = ddd.webdav.upload(p, roots, it.path, it.filename, it.size_bytes, tell)
+        if r.why == "stopped" { return } // the archive was deleted here
+        if !r.why.is_empty() {
+            if r.status == 413u64 || (r.unreadable && (try { std.sys.Fs.exists(it.path)? } catch { _ => true })) {
+                ddd.webdav.remove_part(p, roots, it.filename)
+                m.refuse(it.filename, r.why)
+            } else {
+                // Its beginning is gone from there, so another archive may have its turn.
+                if r.status == 507u64 { m.half = Half {} }
+                m.not_sent(r.why, r.lasting, r.status, now_s)
+            }
+        } else if !settle(p, roots, mut m, it, now_s) { m.not_sent("${p.address.host} took ${it.filename} but does not have it", false, 0u64, now_s) }
         else if m.refuses(it.filename) { ddd.webdav.remove_part(p, roots, it.filename) }
         return
     }
@@ -660,9 +705,12 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
             return
         }
         // The service forgets an upload that stopped for long. Then it starts over.
-        if a.status == 404u64 { m.half = Half {} }
-        let (why, lasting) = trouble(a, p)
-        m.failed(why, lasting && a.status != 404u64, now_s)
+        if a.status == 404u64 {
+            m.half = Half {}
+            m.not_sent(trouble(a, p).0, false, 0u64, now_s)
+            return
+        }
+        upload_trouble(p, roots, mut m, it, a, now_s)
         return
     }
 
@@ -673,8 +721,9 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
     let bad = !a.is_ok() || a.body.contains("<Error>")
     if settle(p, roots, mut m, it, now_s) { return }
     if a.status == 404u64 || !bad || (a.status >= 400u64 && a.status < 500u64) { m.half = Half {} }
+    if is_too_large(a) { m.refuse(it.filename, trouble(a, p).0); return }
     let (why, _) = trouble(a, p)
-    m.failed(if bad { why } else { "${p.address.host} took ${it.filename} but does not have it" }, false, now_s)
+    m.not_sent(if bad { why } else { "${p.address.host} took ${it.filename} but does not have it" }, false, 0u64, now_s)
 }
 
 /// Tell the service that the rest of an upload will not come, so that it does not keep (and charge for) the parts.
@@ -723,7 +772,7 @@ pub fn delete_copy(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, no
     if refused { return if p.dav { "The server keeps it" } else { "The bucket keeps it" } }
     m.copies.retain { (c: Copy) -> bool => c.name != name }
     m.configs.retain { (c: Copy) -> bool => c.name != name }
-    m.worked()
+    m.reached()
     ""
 }
 
@@ -733,11 +782,17 @@ pub fn Memory.wants_look(m: Memory, now_s: u64) -> bool { m.looked + LOOK_AGAIN_
 pub fn look(p: Place, roots: tls.TrustStore, mut m: Memory, now_s: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let l = list(p, roots)
     if !l.error.is_empty() { m.failed(l.error, l.lasting, now_s); return }
-    m.copies = l.copies.clone()
-    m.configs = l.configs.clone()
+    m.seen(l.copies, l.configs, now_s)
+}
+
+/// Note what a look found. Archives that were refused get another chance.
+pub fn Memory.seen(mut m: Memory, copies: Vec<Copy>, configs: Vec<Copy>, now_s: u64) {
+    m.copies = copies.clone()
+    m.configs = configs.clone()
+    for r in m.refused { if !m.again.contains(r.name) { m.again.push(r.name.clone()) } }
     m.refused = []
     m.looked = now_s
-    m.worked()
+    m.reached()
 }
 
 // ---------------------------------------------------------------- the jobs and settings
@@ -758,7 +813,7 @@ pub fn send_config(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, te
     m.configs.push(Copy { name: name.clone(), size: text.len(), epoch: now_s })
     m.configs.sort_by { (a: Copy, b: Copy) -> std.Ordering => b.epoch.cmp(a.epoch) }
     m.config_sent = fingerprint.clone()
-    m.worked()
+    m.reached()
 }
 
 /// Read one of them.

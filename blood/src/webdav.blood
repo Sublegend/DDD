@@ -209,31 +209,45 @@ pub fn size_there(p: ddd.offsite.Place, roots: tls.TrustStore, name: str) -> Res
 // Nextcloud refuses names that end in `.part`.
 fn part_name(name: str) -> str { "${name}.uploading" }
 
-/// Send the whole file, then give it its name. Returns what went wrong, and whether that lasts.
-pub fn upload(p: ddd.offsite.Place, roots: tls.TrustStore, path: str, name: str, size: u64, tell: |u64| -> bool) -> (str, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+/// How sending a file ended. `status` is that of the answer, 0 when there was none.
+pub struct Sent {
+    why: str, // what went wrong
+    lasting: bool,
+    status: u64 = 0u64,
+    unreadable: bool = false, // the file here
+}
+
+fn not_sent(a: ddd.outbound.Answer, p: ddd.offsite.Place) -> Sent {
+    let (why, lasting) = trouble(a, p)
+    Sent { why: why, lasting: lasting, status: a.status, unreadable: a.unreadable }
+}
+
+/// Send the whole file, then give it its name.
+pub fn upload(p: ddd.offsite.Place, roots: tls.TrustStore, path: str, name: str, size: u64, tell: |u64| -> bool) -> Sent needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let part = part_name(name)
     let sent: u64 = 0u64
     // A server may need minutes to put a large file together before it answers.
     let a = ask(p, roots, Ask { method: "PUT", name: part.clone(), headers: [("Content-Type", "application/octet-stream")], file: .Some(ddd.outbound.FilePart { path: path.clone(), from: 0u64, len: size }), patience_s: 600u64 }) { (n: u64) -> bool => { sent = n; tell(n) } }
     // A proxy in front of the server can lose patience, or the connection can break, after everything has arrived.
     // Only then can the file still be whole.
-    let late = !a.is_ok() && sent == size && (a.status == 0u64 || a.status == 502u64 || a.status == 504u64)
+    let late = !a.is_ok() && !a.unreadable && sent == size && (a.status == 0u64 || a.status == 502u64 || a.status == 504u64)
     if !a.is_ok() && !late {
         // Too large, or no room: what did arrive would only take more of it.
         if a.status == 413u64 || a.status == 507u64 { remove_part(p, roots, name) }
-        return trouble(a, p)
+        return not_sent(a, p)
     }
     let there: u64 = 0u64
     for i in 0u64..(if late { 12u64 } else { 1u64 }) {
         if i > 0u64 { std.sys.Clock.sleep(std.time.seconds(5i64)) }
-        there = match size_there(p, roots, part) { .Ok(n) => n ?? 0u64, .Err(e) => if late { 0u64 } else { return e } }
+        there = match size_there(p, roots, part) { .Ok(n) => n ?? 0u64, .Err(e) => if late { 0u64 } else { return Sent { why: e.0.clone(), lasting: e.1 } } }
         if there == size { break }
     }
-    if there != size { return if late { trouble(a, p) } else { ("${p.address.host} has ${there} bytes of ${name} instead of ${size}", false) } }
-    rename(p, roots, part, name)
+    if there != size { return if late { not_sent(a, p) } else { Sent { why: "${p.address.host} has ${there} bytes of ${name} instead of ${size}", lasting: false } } }
+    let b = rename(p, roots, part, name)
+    if b.is_ok() { Sent { why: "", lasting: false } } else { not_sent(b, p) }
 }
 
-fn rename(p: ddd.offsite.Place, roots: tls.TrustStore, from: str, to: str) -> (str, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+fn rename(p: ddd.offsite.Place, roots: tls.TrustStore, from: str, to: str) -> ddd.outbound.Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let path = "${p.address.path}/${ddd.offsite.encoded(to, false)}"
     let whole = "${if p.address.secure { "https" } else { "http" }}://${p.address.host_header()}${path}"
     let a = ddd.outbound.failed("")
@@ -243,7 +257,8 @@ fn rename(p: ddd.offsite.Place, roots: tls.TrustStore, from: str, to: str) -> (s
         if a.status != 502u64 && a.status != 400u64 { break }
     }
     // 412: the name is taken. Whoever asks next what is there finds out by what.
-    if a.is_ok() || a.status == 412u64 { ("", false) } else { trouble(a, p) }
+    if a.status == 412u64 { a.status = 200u64 }
+    a
 }
 
 pub fn remove(p: ddd.offsite.Place, roots: tls.TrustStore, name: str) -> ddd.outbound.Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
@@ -259,8 +274,8 @@ pub fn remove_part(p: ddd.offsite.Place, roots: tls.TrustStore, name: str) needs
 pub fn send_text(p: ddd.offsite.Place, roots: tls.TrustStore, name: str, text: str) -> (str, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let a = ask(p, roots, Ask { method: "PUT", name: part_name(name), headers: [("Content-Type", "application/octet-stream")], body: text.clone() }, go_on)
     if !a.is_ok() { return trouble(a, p) }
-    let (why, lasting) = rename(p, roots, part_name(name), name)
-    if !why.is_empty() { return (why, lasting) }
+    let b = rename(p, roots, part_name(name), name)
+    if !b.is_ok() { return trouble(b, p) }
     // Still there under the first name: another DDD took the last one in the meantime.
     if size_there(p, roots, part_name(name)) is .Ok(.Some(_)) {
         remove_part(p, roots, name)

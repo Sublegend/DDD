@@ -4051,6 +4051,67 @@ test "a_short_break_is_no_problem_yet" {
     assert !ddd.offsite.problem(p, m).is_empty()
 }
 
+test "a_look_that_works_does_not_mend_an_upload_that_failed" {
+    let p = ddd.webdav.place_of("https://x.com/a", "u", "p", "")
+    let m = ddd.offsite.Memory { looked: 50u64, half: ddd.offsite.Half { name: "web_1700000100.tar.gz", size: 9u64 }, told: true }
+    // Full: nothing that a look at the folder could change
+    m.not_sent("x.com: there is no room left", true, 507u64, 100u64)
+    assert m.looked == 50u64 && m.no_room && m.fails == 1u64
+    m.seen([], [], 200u64)
+    assert m.fails == 1u64 && m.next_try == 160u64 && ddd.offsite.problem(p, m).contains("no room") && m.looked == 200u64
+    m.not_sent("x.com: there is no room left", true, 507u64, 300u64)
+    assert m.fails == 2u64 && m.next_try == 600u64
+    // The folder is gone: a look makes it again
+    for status in [404u64, 409u64] {
+        m.looked = 50u64
+        m.not_sent("x.com: there is no such folder", true, status, 300u64)
+        assert m.looked == 0u64 && !m.no_room
+    }
+    // A look that failed is mended by one that works
+    m.worked()
+    assert ddd.offsite.problem(p, m).is_empty() && !m.upload_failed
+    m.failed("x.com could not be reached", true, 400u64)
+    m.seen([], [], 500u64)
+    assert ddd.offsite.problem(p, m).is_empty() && m.next_try == 0u64
+}
+
+test "an_archive_that_is_refused_does_not_stop_the_others" {
+    let p = ddd.webdav.place_of("https://x.com/a", "u", "p", "")
+    let items = [test_archive("big_1700000300.tar.gz", 9u64), test_archive("web_1700000100.tar.gz", 1u64)].to_vec()
+    let m = ddd.offsite.Memory { half: ddd.offsite.Half { name: "big_1700000300.tar.gz", size: 9u64 } }
+    m.refuse("big_1700000300.tar.gz", "too large")
+    m.refuse("big_1700000300.tar.gz", "too large")
+    assert m.half.name.is_empty() && m.refused.len() == 1u64 && ddd.offsite.problem(p, m).contains("too large")
+    assert ddd.offsite.waiting(items, m, []).len() == 1u64 && ddd.offsite.waiting(items, m, [])[0u64].filename == "web_1700000100.tar.gz"
+    // After a look it is tried again, and only that shows whether all is well.
+    m.seen([ddd.offsite.Copy { name: "web_1700000100.tar.gz", size: 1u64 }], [], 100u64)
+    assert m.refused.is_empty() && !m.is_mended(ddd.offsite.waiting(items, m, []))
+    m.refuse("big_1700000300.tar.gz", "too large")
+    assert !ddd.offsite.problem(p, m).is_empty()
+    m.seen([ddd.offsite.Copy { name: "big_1700000300.tar.gz", size: 9u64 }, ddd.offsite.Copy { name: "web_1700000100.tar.gz", size: 1u64 }], [], 200u64)
+    assert m.is_mended(ddd.offsite.waiting(items, m, []))
+}
+
+test "a_file_that_cannot_be_read_here_does_not_hold_up_the_queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_unreadable")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        // Nobody listens there, and nobody has to: what is wrong is wrong here.
+        let p = ddd.offsite.place_of("http://127.0.0.1:1", "b", "", "", "k", "s", "")
+        let it = test_archive("big_1700000300.tar.gz", 99u64)
+        it.path = "${root}/big_1700000300.tar.gz"
+        let m = ddd.offsite.Memory { half: ddd.offsite.Half { name: it.filename.clone(), size: 99u64, upload_id: "u", part_bytes: 16777216u64 } }
+        // Deleted while it was on its way: not refused, for it is not there any more.
+        ddd.offsite.advance(p, tls.TrustStore.new(), mut m, it, 100u64, { (_: u64) -> bool => true })
+        assert m.refused.is_empty() && m.upload_failed
+        // A folder in its place cannot be read.
+        std.sys.Fs.make_dir_all(it.path)?
+        ddd.offsite.advance(p, tls.TrustStore.new(), mut m, it, 200u64, { (_: u64) -> bool => true })
+        assert m.half.name.is_empty() && m.refused.len() == 1u64 && m.refused[0u64].why.contains("cannot be read") && m.error.is_empty()
+    }
+}
+
 fn kept_days(days: Vec<str>, k: ddd.state.Keep, zone: ddd.zones.Zone) -> str {
     let list = Vec.new<(u64, bool)>()
     for d in days { list.push(((try { std.time.parse_rfc3339(d)?.ns / 1000000000i64 } catch { _ => 0i64 }).to_u64(), true)) }
