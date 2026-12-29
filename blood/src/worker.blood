@@ -176,6 +176,7 @@ fn io_thread_cap(override_threads: u64) -> u64 {
 /// One directory entry, inspected and, when small, already read and hashed.
 struct Loaded {
     found: bool,
+    unreadable: str, // it may well be there, but cannot be inspected: why
     kind: std.sys.FileKind,
     uid: u32,
     gid: u32,
@@ -210,9 +211,25 @@ fn read_small_file(path: str, mut into: std.bytes.Bytes) -> bool needs { std.sys
     }
 }
 
+/// Does this error say that there is nothing at the path? Any other one, such as that of a network drive that is gone,
+/// says nothing about the file.
+fn is_nothing(code: i32) -> bool { code == 2i32 || code == 20i32 }
+
+/// What people can do something about, from an error of the system.
+pub fn why_unreadable(code: i32) -> str {
+    if code == 13i32 || code == 1i32 { "DDD has no right to" }
+    else if code == 5i32 { "the disk reports an error" }
+    else if code == 36i32 { "its path is too long" }
+    else if code == 40i32 { "too many links lead to it" }
+    else if code == 107i32 || code == 103i32 { "its drive is not connected any more" }
+    else if code == 116i32 { "its network drive has changed" }
+    else { "error ${code}" }
+}
+
 fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Loaded needs { std.sys.Fs, std.os.Libc } {
     let out = Loaded {
         found: false,
+        unreadable: "",
         kind: std.sys.FileKind.Other,
         uid: 0u32,
         gid: 0u32,
@@ -225,7 +242,12 @@ fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Load
         stamp: ddd.changes.Stamp { ino: 0u64, size: 0u64, mtime: 0i64, ctime: 0i64 },
         in_base: false,
     }
-    let raw = try { std.os.lstat(path)? } catch { _ => return out }
+    let raw = try { std.os.lstat(path)? } catch {
+        e => {
+            if !is_nothing(e.code) { out.unreadable = why_unreadable(e.code) }
+            return out
+        }
+    }
     let st = std.sys.stat_meta(raw)
     out.found = true
     out.kind = st.kind
@@ -267,8 +289,11 @@ fn add_note(mut warnings: Vec<str>, msg: str) {
     if warnings.len() < 50u64 { warnings.push(msg.clone()) }
 }
 
-fn is_present(path: str) -> bool needs { std.sys.Fs } {
-    try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false }
+/// Is something there? What cannot be inspected counts as there, so nobody takes it for deleted.
+pub fn is_present(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch {
+        std.sys.IoError { kind, .. } => !(kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir)
+    }
 }
 
 fn push_jstr(mut b: std.bytes.Bytes, s: str) {
@@ -496,7 +521,12 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         defer ddd.posix.close_dir(pinned)
         let path = "${ddd.posix.via(pinned)}/${ddd.golden_record.split_posix_parent_and_name(if rel.is_empty() { source.clone() } else { "/${rel}" }).1}"
         for end in ["", "-wal", "-shm", "-journal"] {
-            let raw = try { std.os.lstat("${path}${end}")? } catch { _ => continue }
+            let raw = try { std.os.lstat("${path}${end}")? } catch {
+                e => {
+                    if !is_nothing(e.code) { r.error = "${arc}${end} could not be inspected: ${why_unreadable(e.code)}" }
+                    continue
+                }
+            }
             if !(std.sys.stat_meta(raw).kind is std.sys.FileKind.File) { continue }
             let copy = "${job.freeze_dir}/${r.frozen.files.len()}"
             if !copy_aside("${path}${end}", copy, mut buf) { r.error = "${arc}${end} could not be copied aside" }
@@ -558,6 +588,10 @@ fn walk_and_archive(
         }
         archive_one_file(mut writer, disk_dir, arc_prefix, root.mode, root.uid, root.gid, mut checksums, mut warnings, mut misses, mut io_buf, mut stats)?
         return stats
+    }
+    if !root.unreadable.is_empty() {
+        warnings.push("${arc_prefix} cannot be read: ${root.unreadable}")
+        fail std.sys.io_of(5i32, "${arc_prefix}: ${root.unreadable}")
     }
     if !(root.kind is std.sys.FileKind.Dir) {
         warnings.push("Mount source is not a file or folder: ${arc_prefix}")
@@ -631,7 +665,9 @@ fn walk_and_archive(
                     if m.skip.contains(own.to_owned()) { continue }
                 }
                 if !e.found {
-                    if is_present(child_disk) {
+                    if !e.unreadable.is_empty() {
+                        note_missed(mut misses, mut warnings, "${child_arc} cannot be inspected: ${e.unreadable}")
+                    } else if is_present(child_disk) {
                         note_missed(mut misses, mut warnings, "${child_arc} cannot be inspected")
                     } else {
                         add_note(mut warnings, "Deleted while the backup ran: ${child_arc}")
@@ -866,6 +902,10 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
         // 2. Add any batched host files (docker-compose.yml, .env)
         for hf in job.host_files {
             let e = load_entry(hf.source_path, "", .None)
+            if !e.unreadable.is_empty() {
+                note_missed(mut misses, mut warnings, "${hf.arc_name} is missing, because the file beside the stack cannot be inspected: ${e.unreadable}")
+                continue
+            }
             if !(e.kind is std.sys.FileKind.File) {
                 // A stack without a .env file is normal.
                 if hf.role != "env" { add_note(mut warnings, "The original compose file was not found next to the stack; the generated one is used instead") }
