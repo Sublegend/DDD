@@ -1884,6 +1884,36 @@ test "backups_that_stay_here_do_so_without_their_job" {
     }
 }
 
+test "a_note_that_was_not_saved_is_not_taken_for_saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_note_retry")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        retention_folder(root, ["app_100.tar.gz"].to_vec())?
+        let st = ddd.state.AppState.empty()
+        ddd.state.load_saved(mut st, root)
+        st.schedules = [ddd.state.ScheduleItem { id: "sch", target_kind: "container", target_name: "app", schedule: "6h", offsite: false }].to_vec()
+        // A folder in the place of the file: writing it fails, each time.
+        let notes = "${root}/.ddd/${ddd.state.STAYS_HERE}"
+        std.sys.Fs.make_dir_all(notes)?
+        for _ in 0u64..3u64 { assert !st.note_home(root) && st.stays_here.is_empty() }
+        std.sys.Fs.remove_tree(notes)?
+        assert st.note_home(root) && st.stays_here.contains_str("app_100.tar.gz")
+        assert std.sys.Fs.read_text(notes)?.contains("app_100.tar.gz")
+
+        // The same while it is not known what the file held. What could be read later is saved together with that.
+        std.sys.write_text(notes, "[")?
+        let lost = ddd.state.AppState.empty()
+        lost.schedules = st.schedules.clone()
+        assert ddd.state.save_schedules(root, st.schedules)
+        ddd.state.load_saved(mut lost, root)
+        for _ in 0u64..2u64 { assert !lost.note_home(root) && lost.stays_here.is_empty() }
+        std.sys.Fs.remove("${notes}.damaged")?
+        ddd.state.load_unread(mut lost, root)
+        assert lost.stays_here.contains_str("app_100.tar.gz") && std.sys.Fs.read_text(notes)?.contains("app_100.tar.gz")
+    }
+}
+
 /// Backups of the container "app" that the job "sch" made, with the time from their names.
 fn retention_folder(root: str, names: Vec<str>) needs { std.sys.Fs, std.os.Libc, ddd.posix.PosixPerm } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${root}/.ddd")?
