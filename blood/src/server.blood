@@ -1007,6 +1007,8 @@ fn put_right(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, backup_di
     let (free, lock) = ddd.restore.turn_if_free(backup_dir)
     let ended = if free { ddd.restore.end_interrupted(sock_path, self_cfg) } else { [] }
     ddd.restore.end_turn(lock)
+    // One small file for each container there ever was. Who uses one of them holds the lock on the whole folder as well.
+    let _ = try { std.sys.Fs.remove_tree("${backup_dir}/.ddd/locks")? } catch { std.sys.IoError { .. } => () }
     for line in ddd.orchestrator.resume_interrupted(sock_path, backup_dir) { said.push(("backup", !line.starts_with("Could not"), "", "${line} (left over from an interrupted backup)")) }
     for (ok, target, detail) in ended { said.push(("restore", ok, target.clone(), detail.clone())) }
     ddd.orchestrator.clear_cancel(backup_dir, "")
@@ -3196,7 +3198,7 @@ pub fn items_of(sch: ddd.state.ScheduleItem, snap: ddd.orchestrator.DiscoverySna
 /// One word and one sentence for a job, from how its parts ended.
 pub fn job_outcome(results: Vec<ItemResult>) -> (str, str) {
     if results.is_empty() { return ("failed", "There was nothing to back up") }
-    if results.len() == 1u64 { return if results[0u64].status == "complete" && !results[0u64].after_error.is_empty() { ("partial", "The backup itself is fine. ${results[0u64].after_error}") } else { (results[0u64].status.clone(), results[0u64].error.clone()) } }
+    if results.len() == 1u64 { return if results[0u64].status == "complete" && !results[0u64].after_error.is_empty() { ("partial", "The backup itself is fine. ${results[0u64].after_error}") } else { (results[0u64].status.clone(), if results[0u64].status == "partial" && results[0u64].error.is_empty() { results[0u64].after_error.clone() } else { results[0u64].error.clone() }) } }
     let good: u64 = 0u64
     let any = false
     let why = Vec.new<str>()
@@ -3632,34 +3634,78 @@ fn scheduler_loop(
     }
 }
 
-/// Run the commands that backups still owe which were cut off.
+/// A command that a backup still owes, and how the tries went.
+struct OpenHook {
+    owed: ddd.hooks.Owed,
+    since: u64,
+    next: u64,
+    told: bool, // that it has to wait
+}
+
+/// Put right what backups could not: resume their containers, and run the commands that they still owe.
 fn make_up_for(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.crypt.Keys, ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     // In turns: one that stays down must not keep the others in their maintenance mode.
-    let open = Vec.new<ddd.hooks.Owed>()
-    let since = Vec.new<u64>()
+    let open = Vec.new<OpenHook>()
+    let down = Map.new<str, u64>() // containers that did not come back, and since when
+    let next_look: u64 = 0u64
     while true {
         catch_up(ctx, st_shared)
         let now_s = ddd.posix.now_epoch_secs()
         let new = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<ddd.hooks.Owed> => std.mem.take(mut st.owed) }
-        for o in new {
-            open.push(o.clone())
-            since.push(now_s)
+        // The clock can be put back.
+        if (now_s >= next_look || next_look > now_s + 120u64) && folder_problem(ctx, st_shared).is_empty() {
+            // First, because a command needs its container to run.
+            resume_again(ctx, st_shared, mut down, now_s)
+            for o in ddd.hooks.waiting(ctx.backup_dir) { new.push(o.clone()) }
+            let longest: u64 = 0u64
+            down.for_each { (_: str, since: u64) -> () => if now_s > since + longest { longest = now_s - since } }
+            next_look = now_s + (if down.is_empty() { 5u64 } else { ddd.hooks.pause_after(longest) })
         }
-        let later = Vec.new<ddd.hooks.Owed>()
-        let later_since = Vec.new<u64>()
-        for i in 0u64..open.len() {
-            let o = open[i].clone()
-            match ddd.hooks.make_up(ctx.sock_path, ctx.backup_dir, mut o, now_s >= since[i] + 300u64) {
-                .Some(bad) => state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", open[i].name, bad.is_empty(), if bad.is_empty() { "Ran the command after a backup that was cut off" } else { bad.clone() }, ddd.posix.now_epoch_secs())
+        for o in new {
+            let known = false
+            for h in open { if h.owed.container_id == o.container_id { known = true } }
+            if !known { open.push(OpenHook { owed: o.clone(), since: now_s, next: 0u64, told: false }) }
+        }
+        let later = Vec.new<OpenHook>()
+        for h in open {
+            if now_s < h.next && h.next <= now_s + 120u64 { later.push(OpenHook { owed: h.owed.clone(), since: h.since, next: h.next, told: h.told }); continue }
+            match ddd.hooks.make_up(ctx.sock_path, ctx.backup_dir, h.owed) {
+                .Some(bad) => {
+                    state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", h.owed.name, bad.is_empty(), if bad.is_empty() { "Ran the command after a backup, which was still owed" } else { bad.clone() }, ddd.posix.now_epoch_secs())
+                    if !bad.is_empty() { state_tell(st_shared, h.owed.name, false, "DDD could not finish a backup", bad) }
+                    else if h.told { state_tell(st_shared, h.owed.name, true, "DDD finished a backup", "The command after the backup of '${h.owed.name}' has run now.") }
+                }
                 .None => {
-                    later.push(open[i].clone())
-                    later_since.push(since[i])
+                    let waited = if now_s > h.since { now_s - h.since } else { 0u64 }
+                    let told = h.told
+                    if !told && waited >= 300u64 {
+                        told = true
+                        let text = "The command after the backup of '${h.owed.name}' could not run yet, because the container is not running. DDD runs it as soon as it can"
+                        state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", h.owed.name, false, text, now_s)
+                        state_tell(st_shared, h.owed.name, false, "DDD could not finish a backup", text)
+                    }
+                    later.push(OpenHook { owed: h.owed.clone(), since: h.since, next: now_s + ddd.hooks.pause_after(waited), told: told })
                 }
             }
         }
         open = move later
-        since = move later_since
-        std.sys.Clock.sleep(std.time.seconds(if open.is_empty() { 2i64 } else { 5i64 }))
+        std.sys.Clock.sleep(std.time.seconds(2i64))
+    }
+}
+
+/// Try again to resume the containers that backups left paused or stopped. Says so once for each that stays down, and
+/// again when it is back.
+fn resume_again(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, mut down: Map<str, u64>, now_s: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let before = std.mem.take(mut down)
+    for (name, err) in ddd.orchestrator.resume_late(ctx.sock_path, ctx.backup_dir) {
+        if !err.is_empty() && !ddd.docker_api.is_gone(err) {
+            let since = before.get_str(name) ?? 0u64
+            down.insert(name.clone(), if since > 0u64 { since } else { now_s })
+            if since > 0u64 { continue }
+        }
+        let text = if err.is_empty() { "Resumed ${name}, which an earlier backup could not" } else { ddd.orchestrator.not_resumed(name, err) }
+        state_record_audit(st_shared, ctx.backup_dir, "backup", "ddd", name, err.is_empty(), text, now_s)
+        state_tell(st_shared, name, err.is_empty(), if err.is_empty() { "DDD resumed a container" } else { "DDD could not resume a container" }, text)
     }
 }
 

@@ -949,6 +949,100 @@ def chaos_drive_goes_away():
     check("what was cut off is cleaned up with the drive", not left, left)
 
 
+def when_stopped(name, then):
+    """Run a script inside the host as soon as a backup has stopped a container. Its worker holds still meanwhile."""
+    return on_host("sh", "-c", f"""
+n=0
+while [ $n -lt 1500 ]; do
+  if [ "$(docker inspect -f '{{{{.State.Status}}}}' {name})" = exited ]; then
+    pkill -STOP -f '[d]dd worker backup'
+    {then}
+    pkill -CONT -f '[d]dd worker backup'
+    echo hit; exit 0
+  fi
+  n=$((n+1)); sleep 0.02
+done
+echo never
+""", check=False)
+
+
+def chaos_container_lifecycle():
+    print("\n== Chaos 7: Containers That Do Not Come Back, Overlapping Backups and Secrets in Logs ==", flush=True)
+    start_ddd()
+    status = lambda name: dind("inspect", "-f", "{{.State.Status}}", name, check=False)
+    inside = lambda name, text: dind("exec", name, "sh", "-c", text, check=False)
+    fill = "dd if=/dev/urandom of=/data/big bs=1M count=500 2>/dev/null"
+    markers = lambda: on_backups("ls -A /b/.ddd/resume /b/.ddd/hooks 2>/dev/null | grep -v : | grep . || true")
+
+    # The port of a stopped container is taken before the backup can start it again.
+    dind("run", "-d", "--init", "--name", "life-app", "-p", "8099:80", "-v", "life_vol:/data", "alpine:3.19", "sh", "-c", "echo up >> /data/starts; sleep infinity")
+    inside("life-app", fill)
+    api("POST", "/api/container-settings", {"target": "container:life-app", "post_exec": "echo after >> /data/hook"})
+    _, sch = api("POST", "/api/schedules", {"id": "", "name": "Life", "target_kind": "container", "target_name": "life-app", "schedule": "24h", "quiesce_mode": "stop", "retries": 0})
+    sid = sch["schedule"]["id"]
+    _, run = api("POST", f"/api/schedules/{sid}/run")
+    hit = when_stopped("life-app", "docker run -d --name life-thief -p 8099:80 alpine:3.19 sleep infinity >/dev/null")
+    job = wait_job(run["job_id"], 120)
+    item = [s for s in api("GET", "/api/schedules")[1]["schedules"] if s["id"] == sid][0]
+    check("a container that cannot be resumed makes the job incomplete", hit == "hit" and item["last_status"] == "partial" and "could not be resumed" in item["last_error"], (hit, item, job))
+    check("health tells of it", not api("GET", "/api/health")[1].get("backups_ok", True) or api("GET", "/api/health")[1].get("problems"), api("GET", "/api/health")[1])
+    check("DDD remembers the container and its command", status("life-app") == "exited" and len(markers().split()) == 2, (status("life-app"), markers()))
+    dind("rm", "-f", "life-thief")
+    wait("DDD resumes life-app by itself", lambda: status("life-app") == "running", 90)
+    wait("the command it still owed", lambda: inside("life-app", "cat /data/hook") == "after", 90)
+    wait("nothing is owed any more", lambda: not markers(), 30)
+    check("a container comes back as soon as Docker can start it, and its command runs once", True)
+    api("DELETE", f"/api/schedules/{sid}")
+    api("POST", "/api/container-settings", {"target": "container:life-app", "post_exec": ""})
+
+    # Two backups of one container at once: each of them stops it, and none sees the work of the other.
+    before = len(inside("life-app", "cat /data/starts").split())
+    ids = [api("POST", "/api/backup/container", {"container": "life-app", "quiesce": "stop"})[1]["job_id"] for _ in range(2)]
+    done = [wait_job(i, 180) for i in ids]
+    after = len(inside("life-app", "cat /data/starts").split())
+    check("overlapping backups take turns", [d.get("status") for d in done] == ["done", "done"] and after == before + 2 and status("life-app") == "running", (done, before, after))
+
+    # Who waits for the answer has a job as well, so `docker stop` lets go of the container.
+    asker = threading.Thread(target=lambda: _quietly(lambda: api("POST", "/api/backup/container?sync=1", {"container": "life-app", "quiesce": "stop"})))
+    asker.start()
+    wait("the backup to stop life-app", lambda: status("life-app") == "exited", 30)
+    listed = [j["status"] for j in api("GET", "/api/jobs")[1]["jobs"] if j["target"] == "life-app"]
+    dind("stop", "ddd")
+    asker.join(30)
+    check("a backup somebody waits for is a job", "running" in listed, listed)
+    check("docker stop during such a backup lets the container run again", status("life-app") == "running", status("life-app"))
+
+    # A marker that was cut off while it was written says nothing about a container that somebody has stopped.
+    dind("stop", "-t", "1", "life-app")
+    cid = dind("inspect", "-f", "{{.Id}}", "life-app")
+    on_backups(f"mkdir -p /b/.ddd/resume; : > /b/.ddd/resume/{cid}")
+    start_ddd()
+    wait("the unfinished marker is gone", lambda: not markers(), 30)
+    check("an unfinished marker starts nothing", status("life-app") == "exited", status("life-app"))
+
+    # Docker deletes a container with --rm as soon as it stops.
+    dind("run", "-d", "--rm", "--init", "--name", "life-rm", "-v", "life_rm:/data", "alpine:3.19", "sleep", "infinity")
+    code, r = api("POST", "/api/backup/container?sync=1", {"container": "life-rm", "quiesce": "stop"})
+    check("a container with --rm survives a backup that was to stop it", code == 200 and status("life-rm") == "running" and "--rm" in " ".join(r.get("warnings", [])), (code, r))
+
+    # What a program prints when it fails
+    dind("run", "-d", "--name", "life-secret", "-e", "DB_PASSWORD=hunter22xyz", "-v", "life_s:/data", "alpine:3.19", "sh", "-c", "echo refused $DB_PASSWORD at postgres://app:other77pw@db/x; exit 3")
+    wait("life-secret to end", lambda: status("life-secret") == "exited", 30)
+    code, r = api("POST", "/api/backup/container?sync=1", {"container": "life-secret"})
+    _, j = api("POST", "/api/restore/execute", {"archive_filename": r.get("archive_name"), "mode": "sandbox", "target_name": "life-secret-copy"})
+    failed = wait_job(j["job_id"], 120)
+    told = json.dumps([failed, api("GET", "/api/history")[1], api("GET", "/api/jobs")[1]])
+    check("why a restored container failed is told without its secrets", "refused ***REDACTED***" in told and "hunter22xyz" not in told and "other77pw" not in told, failed)
+    dind("rm", "-f", "life-app", "life-rm", "life-secret", "life-secret-copy", check=False)
+
+
+def _quietly(fn):
+    try:
+        fn()
+    except Exception:
+        pass
+
+
 def main():
     try:
         sh("docker", "rm", "-fv", HOST, check=False)
@@ -975,6 +1069,7 @@ def main():
         archives = chaos_hostile_filesystem(secret_key)
         chaos_bitflip_fuzz(archives, secret_key)
         chaos_drive_goes_away()
+        chaos_container_lifecycle()
     finally:
         sh("docker", "rm", "-fv", HOST, check=False)
 

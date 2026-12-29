@@ -17,6 +17,7 @@ pub struct Owed {
     name: str = "",
     command: str = "",
     limit_s: u64 = 0u64,
+    waiting: bool = false, // its backup is over, but the command could not be started yet
 }
 
 /// Why these cannot be saved; empty when they can.
@@ -61,12 +62,12 @@ pub fn without_command(said: str, command: str) -> str {
     out
 }
 
-/// Run one command. Returns what went wrong, empty when it went well.
-fn run(sock_path: str, container_id: str, command: str, limit_s: u64, cancel_mark: str) -> str needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+/// Run one command. Returns what went wrong, empty when it went well, and whether it has started at all.
+fn run(sock_path: str, container_id: str, command: str, limit_s: u64, cancel_mark: str) -> (str, bool) needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
     let limit = if limit_s == 0u64 { USUAL_LIMIT_S } else { limit_s }
     let r = ddd.docker_api.exec_limited(sock_path, container_id, command, limit, cancel_mark)
-    if !r.problem.is_empty() { return r.problem }
-    if r.exit_code == 0i64 { return "" }
+    if !r.problem.is_empty() { return (r.problem, r.begun) }
+    if r.exit_code == 0i64 { return ("", true) }
     let lines = Vec.new<str>()
     for l in r.said.split("\n") { if !l.trim().is_empty() { lines.push(l.trim()) } }
     let from = if lines.len() > 3u64 { lines.len() - 3u64 } else { 0u64 }
@@ -74,9 +75,9 @@ fn run(sock_path: str, container_id: str, command: str, limit_s: u64, cancel_mar
     for i in from..lines.len() { last.push(lines[i].clone()) }
     if r.exit_code == 126i64 || r.exit_code == 127i64 {
         let all = std.text.join(last, " ")
-        if last.is_empty() || all.contains("executable file not found") || ddd.golden_record.ascii_lower(all).contains("no such file") { return "the container has no shell (sh), or the program is missing" }
+        if last.is_empty() || all.contains("executable file not found") || ddd.golden_record.ascii_lower(all).contains("no such file") { return ("the container has no shell (sh), or the program is missing", true) }
     }
-    "it ended with code ${r.exit_code}${if last.is_empty() { "" } else { ": ${ddd.posix.clip(without_command(std.text.join(last, " "), command), 300u64)}" }}"
+    ("it ended with code ${r.exit_code}${if last.is_empty() { "" } else { ": ${ddd.posix.clip(without_command(std.text.join(last, " "), command), 300u64)}" }}", true)
 }
 
 /// Run the command before the backup. Returns what is owed afterwards, and why there can be no backup.
@@ -85,30 +86,38 @@ pub fn before(sock_path: str, backup_dir: str, container_id: str, name: str, s: 
     if !s.post_exec.trim().is_empty() {
         let o = Owed { container_id: container_id.clone(), name: name.clone(), command: s.post_exec.clone(), limit_s: s.exec_timeout_s }
         let _ = try { std.sys.Fs.make_dir_all("${backup_dir}/.ddd/hooks")? } catch { _ => () }
-        let path = marker(backup_dir, container_id)
-        let marked = try {
-            let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(o)).view_of())?
-            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-            ""
-        } catch {
+        let marked = try { ddd.orchestrator.make_marker(marker(backup_dir, container_id), std.json.encode(o))?; "" } catch {
             e => if e.kind is std.sys.IoKind.Exists { "Another backup of '${name}' is running, or its command after the last one has not run yet" } else { "The backup folder is not writable" }
         }
         if !marked.is_empty() { return (owed, marked) }
         owed = o
     }
     if s.pre_exec.trim().is_empty() { return (owed, "") }
-    let bad = run(sock_path, container_id, s.pre_exec, s.exec_timeout_s, cancel_mark)
+    let (bad, _) = run(sock_path, container_id, s.pre_exec, s.exec_timeout_s, cancel_mark)
     (owed, if bad.is_empty() || bad == ddd.orchestrator.CANCELLED { bad } else { "The command before the backup of '${name}' did not work, so no backup was made: ${bad}" })
 }
 
-/// Run the command after the backup, if it is still owed. Returns what went wrong.
+fn forget(backup_dir: str, container_id: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(marker(backup_dir, container_id))? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Is it worth trying again later? Only a command that never started: one that did may have done half of its work.
+pub fn try_later(bad: str, begun: bool) -> bool { !bad.is_empty() && !begun && !ddd.docker_api.is_gone(bad) }
+
+/// Run the command after the backup, if it is still owed. Returns what went wrong. When the command could not even be
+/// started, it stays owed, and `make_up` tries again.
 pub fn after(sock_path: str, backup_dir: str, mut o: Owed) -> str needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
     if o.container_id.is_empty() { return "" }
-    let bad = run(sock_path, o.container_id, o.command, o.limit_s, "")
-    let _ = try { std.sys.Fs.remove(marker(backup_dir, o.container_id))? } catch { std.sys.IoError { .. } => () }
+    let (bad, begun) = run(sock_path, o.container_id, o.command, o.limit_s, "")
+    let late = o.clone()
     o.container_id = ""
+    if try_later(bad, begun) {
+        late.waiting = true
+        // Never a half-written one. If this fails, the old one is still there, and the next start of DDD finds it.
+        let _ = ddd.orchestrator.replace_marker(backup_dir, marker(backup_dir, late.container_id), std.json.encode(late))
+        return "The command after the backup of '${o.name}' could not be started yet: ${bad}. DDD keeps trying"
+    }
+    forget(backup_dir, late.container_id)
     if bad.is_empty() { "" } else { "The command after the backup of '${o.name}' did not work: ${bad}. Look whether the container needs your help" }
 }
 
@@ -126,15 +135,36 @@ pub fn left_over(backup_dir: str) -> Vec<Owed> needs { std.sys.Fs } {
     out
 }
 
-/// Try to make up for one of them. None: its container does not run yet. After a crash of the whole computer it may need
-/// a while to come up; with `last` there is no further try.
-pub fn make_up(sock_path: str, backup_dir: str, mut o: Owed, last: bool) -> Option<str> needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
-    let state = try {
-        let v = ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(o.container_id)}/json")?
-        match v.get_view("State") { .Some(st) => ddd.orchestrator.get_jstr(st, "Status"), .None => "gone" }
-    } catch { _ => "" }
-    if state == "running" { return .Some(after(sock_path, backup_dir, mut o)) }
-    if state != "gone" && !last { return .None }
-    let _ = try { std.sys.Fs.remove(marker(backup_dir, o.container_id))? } catch { std.sys.IoError { .. } => () }
-    .Some("The command after the backup of '${o.name}' could not run, because the container is not running")
+/// The commands that could not be started when their backup ended, whichever process made it. The others may belong to a
+/// backup that is still running.
+pub fn waiting(backup_dir: str) -> Vec<Owed> needs { std.sys.Fs } {
+    let out = Vec.new<Owed>()
+    for e in try { std.sys.Fs.list("${backup_dir}/.ddd/hooks")? } catch { _ => return out } {
+        let o = try { std.json.decode<Owed>(std.sys.Fs.read_text(marker(backup_dir, e.name))?)? } catch { _ => continue }
+        if o.waiting && o.container_id == e.name { out.push(o) }
+    }
+    out
 }
+
+/// Try to make up for one of them. None: not possible yet, because its container does not run, a backup of it does, or
+/// Docker does not answer. As long as the container exists, the command stays owed.
+pub fn make_up(sock_path: str, backup_dir: str, o: Owed) -> Option<str> needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let v = try { ddd.docker_api.get_json(sock_path, "/containers/${ddd.docker_api.url_encode_segment(o.container_id)}/json")? } catch { _ => return .None }
+    if ddd.docker_api.is_gone(ddd.orchestrator.get_jstr(v, "message")) {
+        forget(backup_dir, o.container_id)
+        return .Some("The command after the backup of '${o.name}' could not run, because the container is gone")
+    }
+    let state = match v.get_view("State") { .Some(st) => ddd.orchestrator.get_jstr(st, "Status"), .None => "" }
+    if state != "running" { return .None }
+    let (free, lock) = ddd.orchestrator.container_if_free(backup_dir, o.container_id)
+    defer ddd.restore.end_turn(lock)
+    if !free { return .None }
+    let (bad, begun) = run(sock_path, o.container_id, o.command, o.limit_s, "")
+    if try_later(bad, begun) { return .None }
+    forget(backup_dir, o.container_id)
+    .Some(if bad.is_empty() { "" } else { "The command after the backup of '${o.name}' did not work: ${bad}. Look whether the container needs your help" })
+}
+
+/// How long to wait before the next try, after having waited `waited` seconds in all: a crashed computer comes up within
+/// minutes, while a container that somebody has stopped may stay so for days.
+pub fn pause_after(waited: u64) -> u64 { if waited < 300u64 { 5u64 } else if waited < 3600u64 { 30u64 } else { 120u64 } }
