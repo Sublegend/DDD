@@ -1542,6 +1542,55 @@ test "unreadable_file_leaves_a_valid_archive_that_reports_it" {
     }
 }
 
+test "what_cannot_be_inspected_is_missed_and_not_deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_uninspected")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let me = ddd.posix.stat_meta_ids(root)
+        if me.uid == 0u32 { return } // root can read everything
+        std.sys.Fs.make_dir_all("${root}/src/shut")?
+        std.sys.Fs.make_dir_all("${root}/stack")?
+        std.sys.write_text("${root}/src/a", "first")?
+        std.sys.write_text("${root}/src/shut/b", "secret")?
+        std.sys.write_text("${root}/stack/.env", "A=1")?
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"u\"}}")?
+        // What is in it can be listed, but not looked at.
+        for d in ["src/shut", "stack"] { assert ddd.posix.apply_metadata("${root}/${d}", me.uid, me.gid, 0o600u32, 0u64, false) }
+        let job = test_job(root, "u", [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }])
+        job.host_files = [
+            ddd.worker.HostFileCopySpec { source_path: "${root}/stack/.env", arc_name: "original_.env", role: "env" },
+            ddd.worker.HostFileCopySpec { source_path: "${root}/none/.env", arc_name: "original_.env", role: "env" },
+        ]
+        let r = run_test_backup(root, job)
+        assert ddd.worker.is_present("${root}/src/shut/b") && !ddd.worker.is_present("${root}/src/none") && !ddd.worker.is_present("${root}/src/a/b")
+        for d in ["src/shut", "stack"] { assert ddd.posix.apply_metadata("${root}/${d}", me.uid, me.gid, 0o700u32, 0u64, false) }
+        assert r.ok && r.files_missed == 2u64
+        let said = std.text.join(r.warnings, "\n")
+        assert said.contains("data/volumes/d/shut/b cannot be inspected: DDD has no right to") && said.contains("original_.env is missing") && !said.contains("Deleted")
+        // A name that is too long says nothing about whether there is such a file.
+        assert ddd.worker.is_present("${root}/${"x".repeat(300u64)}")
+        assert ddd.worker.why_unreadable(107i32).contains("not connected") && ddd.worker.why_unreadable(116i32).contains("network drive")
+    }
+}
+
+test "a_folder_whose_path_is_too_long_is_missed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_deep")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"u\"}}")?
+        let cmd = std.sys.command("/bin/sh")
+        for a in ["-c", "cd \"$$1\" && mkdir src && echo x > src/f && n=$$(printf %0200d 0) && for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22; do mkdir up && mv src up/$$n && mv up src || exit 1; done", "sh", root.clone()] { std.sys.arg(mut cmd, a) }
+        assert std.sys.Process.run_status(cmd)?.status is std.sys.Exit.Code { code: 0u8 }
+        let r = run_test_backup(root, test_job(root, "u", [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }]))
+        assert r.files_missed > 0u64
+        let gone = std.sys.command("/bin/sh")
+        for a in ["-c", "rm -rf \"$1\"", "sh", "${root}/src"] { std.sys.arg(mut gone, a) }
+        let _ = std.sys.Process.run_status(gone)?
+    }
+}
+
 test "missing_mount_fails_the_backup" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_nomount")?
@@ -3263,7 +3312,7 @@ test "recent_files_and_unknown_files_are_copied_again" {
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
         std.sys.Fs.make_dir_all("${root}/src/pg/base")?
-        for f in ["a", "b", "pg/base/table", "pg/my.conf"] { std.sys.write_text("${root}/src/${f}", f)? }
+        for f in ["a", "b", "pg/base/table", "pg/server.crt"] { std.sys.write_text("${root}/src/${f}", f)? }
         std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"app\"}}")?
         let mount = ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }
         let full_job = test_job(root, "full", [mount.clone()])
@@ -3283,10 +3332,10 @@ test "recent_files_and_unknown_files_are_copied_again" {
         job.base_index = "${root}/none"
         assert run_test_backup(root, job).base_files == 0u64
 
-        // The files of a dumped database stay out, except its settings.
+        // The files of a dumped database stay out, except what people put there.
         job.base_index = "${root}/idx"
         job.mounts[0u64].dumped = "pg"
-        job.mounts[0u64].dumped_keep = ["my.conf"]
+        job.mounts[0u64].dumped_engine = "postgres"
         let r = run_test_backup(root, job)
         assert r.ok && r.base_files == 2u64
         let (scan, wanted) = ddd.tar_gzip.scan_with_base_files(r.archive_path, false)
@@ -5708,6 +5757,246 @@ test "failed_logins_do_not_fill_the_memory" {
     let one = ddd.auth.LoginRateLimiter.new()
     for i in 0u64..3000u64 { let _ = one.record_failure("ip${i}", 1000u64) }
     assert one.entries.len() <= 1024u64
+}
+
+test "a_dumped_data_folder_keeps_what_people_put_there" {
+    for n in ["base", "global", "pg_wal", "pg_xact", "PG_VERSION", "postmaster.pid", "backup_label.old", "standby.signal", "recovery.signal"] { assert ddd.databases.is_server_file("postgres", n) }
+    for n in ["server.crt", "server.key", "root.crt", "conf.d", "postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf"] { assert !ddd.databases.is_server_file("postgres", n) }
+    for n in ["ibdata1", "ib_logfile0", "undo_001", "undo001", "#innodb_redo", "mysql.ibd", "binlog.000001", "mysql-bin.index", "auto.cnf", "aria_log_control", "mysql", "sys", "tc.log", "t.MYD", "mysql.sock.lock", "mysqlx.sock.lock"] { assert ddd.databases.is_server_file("mysql", n) && ddd.databases.is_server_file("mariadb", n) }
+    for n in [".my-healthcheck.cnf", "ca.pem", "server-key.pem", "certs", "mysqld-auto.cnf"] { assert !ddd.databases.is_server_file("mysql", n) }
+    assert ddd.databases.is_server_folder("mysql", []) && ddd.databases.is_server_folder("mariadb", ["db.opt"].to_vec()) && ddd.databases.is_server_folder("mysql", ["note", "t#p#p0.ibd"].to_vec())
+    assert !ddd.databases.is_server_folder("mysql", ["ca.pem"].to_vec()) && !ddd.databases.is_server_folder("postgres", [])
+    assert ddd.databases.is_server_path("postgres", "base/1/2") && !ddd.databases.is_server_path("postgres", "conf.d/tls.conf") && ddd.databases.is_server_path("mysql", "shop/people.ibd") && !ddd.databases.is_server_path("mysql", "certs/ca.pem")
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_kept")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let me = ddd.posix.stat_meta_ids(root)
+        for d in ["pg/base/1", "pg/pg_wal", "pg/conf.d", "my/shop", "my/empty", "my/certs"] { std.sys.Fs.make_dir_all("${root}/src/${d}")? }
+        for f in ["pg/base/1/2", "pg/PG_VERSION", "pg/standby.signal", "pg/server.crt", "pg/server.key", "pg/postgresql.conf", "pg/conf.d/tls.conf", "my/ibdata1", "my/shop/t.ibd", "my/ca.pem", "my/certs/x.pem"] { std.sys.write_text("${root}/src/${f}", "saved ${f}")? }
+        assert ddd.posix.apply_metadata("${root}/src/pg/server.key", me.uid, me.gid, 0o600u32, 1000000u64, false)
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"db\"}}")?
+        for (folder, engine, kept, gone) in [
+            ("pg", "postgres", ["server.crt", "server.key", "postgresql.conf", "conf.d/tls.conf"].to_vec(), ["base", "pg_wal", "PG_VERSION", "standby.signal"].to_vec()),
+            ("my", "mysql", ["ca.pem", "certs/x.pem"].to_vec(), ["ibdata1", "shop/t.ibd"].to_vec()),
+        ] {
+            // From a backup with a dump only, and from one with all files
+            for whole in [false, true] {
+                let m = ddd.worker.MountSpec { source_dir: "${root}/src/${folder}", arc_prefix: "data/volumes/d", kind: "volume" }
+                if !whole { m.dumped = "."; m.dumped_engine = engine.clone() }
+                let r = run_test_backup(root, test_job(root, "${folder}-${whole}", [m]))
+                assert r.ok && r.files_missed == 0u64
+                let targets = ddd.restore.conf_targets("data/volumes/d", engine)
+                let out = "${root}/out-${folder}-${whole}"
+                targets[0u64].dest_dir = out.clone()
+                targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "data/volumes/d", dest_dir: "${out}-data", skip: "." })
+                assert ddd.tar_gzip.scan_or_extract_archive(r.archive_path, targets, false, true).ok
+                for k in kept { assert std.sys.Fs.read_text("${out}/${k}")? == "saved ${folder}/${k}" }
+                for g in gone { assert !ddd.worker.is_present("${out}/${g}") }
+                if !whole { assert !ddd.worker.is_present("${out}/shop") && !ddd.worker.is_present("${out}/empty") }
+                assert std.sys.Fs.list("${out}-data")?.is_empty()
+            }
+        }
+        // Into the new server's data folder: its own file stays its own, and a key stays as closed as it was.
+        for d in ["new-pg", "new-my/shop"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        std.sys.write_text("${root}/new-pg/postgresql.conf", "default")?
+        std.sys.Fs.make_dir_all("${root}/out-my-true/shop")?
+        std.sys.write_text("${root}/out-my-true/shop/stray", "x")?
+        for (engine, from, to) in [("postgres", "out-pg-true", "new-pg"), ("mysql", "out-my-true", "new-my")] {
+            let cmd = std.sys.command("/bin/sh")
+            for a in ["-c", ddd.orchestrator.script_text(ddd.restore.DB_CONF_SCRIPT), "sh", engine.clone(), "${root}/${from}", "${root}/${to}"] { std.sys.arg(mut cmd, a) }
+            assert std.sys.Process.run_status(cmd)?.status is std.sys.Exit.Code { code: 0u8 }
+        }
+        assert std.sys.Fs.read_text("${root}/new-pg/postgresql.conf")? == "saved pg/postgresql.conf" && std.sys.Fs.read_text("${root}/new-pg/conf.d/tls.conf")? == "saved pg/conf.d/tls.conf"
+        assert ddd.posix.stat_meta_ids("${root}/new-pg/server.key").mode == 0o600u32
+        // A link takes the place of the new server's file, and what is mounted in the data folder is not written to.
+        for d in ["conf/certs", "conf/conf.d/ours", "conf/conf.d/mine", "at/certs", "at/conf.d/ours"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        for f in ["certs/x", "conf.d/ours/x", "conf.d/mine/x", "set.conf"] { std.sys.write_text("${root}/conf/${f}", "saved")? }
+        for f in ["certs/x", "conf.d/ours/x", "set.conf", "ca.pem"] { std.sys.write_text("${root}/at/${f}", "there")? }
+        let at = std.sys.command("/bin/sh")
+        for a in ["-c", "cd \"$$1\" && ln -s /etc/ssl/ca.pem conf/ca.pem && at=$$(cd at && pwd -P) && for m in '' /certs /conf.d/ours /set.conf; do echo \"1 2 0:1 / $$at$$m rw - ext4 disk rw\"; done > mounts", "sh", root.clone()] { std.sys.arg(mut at, a) }
+        assert std.sys.Process.run_status(at)?.status is std.sys.Exit.Code { code: 0u8 }
+        let put = std.sys.command("/bin/sh")
+        for a in ["-c", ddd.orchestrator.script_text(ddd.restore.DB_CONF_SCRIPT), "sh", "postgres", "${root}/conf", "${root}/at", "${root}/mounts"] { std.sys.arg(mut put, a) }
+        assert std.sys.Process.run_status(put)?.status is std.sys.Exit.Code { code: 0u8 }
+        for f in ["certs/x", "conf.d/ours/x", "set.conf"] { assert std.sys.Fs.read_text("${root}/at/${f}")? == "there" }
+        assert std.sys.Fs.read_text("${root}/at/conf.d/mine/x")? == "saved"
+        assert std.sys.stat_meta(std.os.lstat("${root}/at/ca.pem")?).kind is std.sys.FileKind.Symlink
+        // Folders of databases that the dump made are left alone, and empty ones would be taken for a database.
+        assert std.sys.Fs.read_text("${root}/new-my/certs/x.pem")? == "saved my/certs/x.pem"
+        assert !ddd.worker.is_present("${root}/new-my/shop/stray") && !ddd.worker.is_present("${root}/new-my/empty")
+    }
+}
+
+fn state_of(running: str, restarting: str, paused: str, at: str) -> ddd.orchestrator.Seen {
+    ddd.orchestrator.seen_in(try { std.json.Value.parse("{\"State\":{\"Running\":${running},\"Restarting\":${restarting},\"Paused\":${paused},\"StartedAt\":\"${at}\"}}")? } catch { _ => std.json.Value.Null })
+}
+
+test "a_container_that_moved_on_during_its_backup_is_noticed" {
+    let stopped = state_of("false", "false", "false", "t1")
+    let paused = state_of("true", "false", "true", "t1")
+    assert ddd.orchestrator.moved_on(stopped, stopped, false).is_empty() && ddd.orchestrator.moved_on(paused, paused, true).is_empty()
+    assert ddd.orchestrator.moved_on(stopped, state_of("true", "false", "false", "t1"), false) == "it was started"
+    assert ddd.orchestrator.moved_on(stopped, state_of("true", "true", "false", "t1"), false) == "it was started"
+    // It ran for a moment, and has ended again.
+    assert ddd.orchestrator.moved_on(stopped, state_of("false", "false", "false", "t2"), false) == "it was started again"
+    assert ddd.orchestrator.moved_on(paused, state_of("true", "false", "false", "t1"), true) == "it was unpaused"
+    let gone = ddd.orchestrator.seen_in(std.json.Value.parse("{\"message\":\"No such container: x\"}")?)
+    assert ddd.orchestrator.moved_on(stopped, gone, false) == "it was removed"
+    // It had moved on before the first look already.
+    assert ddd.orchestrator.moved_on(gone, gone, false) == "it was removed"
+    assert ddd.orchestrator.moved_on(state_of("true", "false", "false", "t1"), stopped, false) == "it was started"
+    assert ddd.orchestrator.moved_on(state_of("true", "false", "false", "t1"), paused, true) == "it was unpaused"
+    let busy = ddd.orchestrator.seen_in(std.json.Value.parse("{\"message\":\"server error\"}")?)
+    assert !busy.known && !ddd.orchestrator.moved_on(stopped, busy, false).is_empty() && !ddd.orchestrator.moved_on(busy, stopped, false).is_empty()
+}
+
+fn sqlite_file(wal: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("SQLite format 3\u{0}")
+    b.push_bytes([16u8, 0u8])
+    b.push_bytes(if wal { [2u8, 2u8] } else { [1u8, 1u8] })
+    b.push_bytes([0u8; 80])
+    b
+}
+
+test "a_backup_says_when_the_container_did_not_stand_still" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_held")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for d in ["src", "notes"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        std.sys.Fs.write("${root}/src/app.db", sqlite_file(true).view_of().to_vec())?
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"u\"}}")?
+        let job = test_job(root, "u", [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume", container_path: "/data" }])
+        job.freeze_dir = "${root}/notes"
+        job.consistency = "stopped"
+        job.held = true
+        for why in ["", "it was started"] {
+            std.sys.write_text("${root}/notes/copied.verdict", std.json.encode(ddd.worker.Verdict { why: why.clone() }))?
+            let r = run_test_backup(root, job)
+            assert r.ok && r.held_error == why && r.files_missed == 0u64
+            assert ddd.tar_gzip.scan_or_extract_archive(r.archive_path, [], false, false).manifest_json.contains("\"consistency\": \"${if why.is_empty() { "stopped" } else { "live" }}\"")
+        }
+        // The same while only the SQLite files are copied aside
+        job.held = false
+        job.consistency = "live"
+        job.freeze = "ask"
+        std.sys.write_text("${root}/notes/go", "ok")?
+        for why in ["", "it was unpaused"] {
+            std.sys.write_text("${root}/notes/done.verdict", std.json.encode(ddd.worker.Verdict { why: why.clone() }))?
+            let r = run_test_backup(root, job)
+            assert r.ok && r.sqlite_files == 1u64 && r.sqlite_frozen == why.is_empty() && r.freeze_error == why
+            assert ddd.tar_gzip.scan_or_extract_archive(r.archive_path, [], false, false).manifest_json.contains("\"sqlite_frozen\": ${why.is_empty()}")
+        }
+    }
+}
+
+fn stat_head(json: str) -> str {
+    let raw: [u8] = json
+    "HTTP/1.1 200 OK\r\nx-docker-container-path-stat: ${std.enc.base64_str(raw, std.enc.Base64.Standard)}\r\nDate: now"
+}
+
+fn single_file(root: str, name: str) -> ddd.worker.MountSpec {
+    ddd.worker.MountSpec { source_dir: "${root}/${name}", arc_prefix: "data/binds/${name}", kind: "bind", container_path: "/data/${name}" }
+}
+
+test "a_database_mounted_without_its_wal_is_incomplete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_lone")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/notes")?
+        std.sys.Fs.write("${root}/wal.db", sqlite_file(true).view_of().to_vec())?
+        std.sys.Fs.write("${root}/plain.db", sqlite_file(false).view_of().to_vec())?
+        std.sys.write_text("${root}/short.db", "SQLite")?
+        assert ddd.worker.sqlite_wal("${root}/wal.db") is .Some(true) && ddd.worker.sqlite_wal("${root}/plain.db") is .Some(false) && ddd.worker.sqlite_wal("${root}/short.db") is .None
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"u\"}}")?
+        let job = test_job(root, "u", [single_file(root, "wal.db"), single_file(root, "plain.db")])
+        job.freeze_dir = "${root}/notes"
+        job.freeze = "report"
+        // Nobody can look into the container.
+        let r = run_test_backup(root, job)
+        assert r.ok && r.files_missed == 1u64
+        let said = std.text.join(r.warnings, "\n")
+        assert said.contains("/data/wal.db is an SQLite database") && said.contains("Mount the folder /data instead")
+        // DDD looked: there is one, there is none.
+        job.freeze = "ask"
+        std.sys.write_text("${root}/notes/go", "ok")?
+        for beside in [["/data/wal.db"].to_vec(), []] {
+            std.sys.write_text("${root}/notes/done.verdict", std.json.encode(ddd.worker.Verdict { beside: beside.clone() }))?
+            let x = run_test_backup(root, job)
+            assert x.ok && x.sqlite_frozen && x.files_missed == beside.len()
+            assert std.sys.Fs.read_text("${root}/notes/done")? == "[\"/data/wal.db\"]"
+        }
+        // DDD gave up before it was asked.
+        std.sys.write_text("${root}/notes/done.verdict", std.json.encode(ddd.worker.Verdict { why: "lost", beside_checked: false }))?
+        let early = run_test_backup(root, job)
+        assert early.ok && !early.sqlite_frozen && early.files_missed == 1u64
+        // With the folder in the backup as well, and nothing running, the WAL is in it.
+        job.held = true
+        assert ddd.worker.lone_wal(job).len() == 1u64
+        std.sys.Fs.make_dir_all("${root}/data")?
+        job.mounts.push(ddd.worker.MountSpec { source_dir: "${root}/data", arc_prefix: "data/volumes/data", kind: "volume", container_path: "/data" })
+        assert ddd.worker.lone_wal(job).is_empty()
+    }
+    assert ddd.docker_api.stat_size(stat_head("{\"name\":\"a.db-wal\",\"size\":4152,\"mode\":420}")) is .Some(4152u64)
+    assert ddd.docker_api.stat_size(stat_head("{\"name\":\"a.db-wal\",\"size\":0}")) is .Some(0u64) && ddd.docker_api.stat_size("HTTP/1.1 200 OK") is .None
+}
+
+fn plan_of(archived: bool, consistency: str, in_part: bool, source: str) -> ddd.restore.DbPlan {
+    let gr = try { std.json.Value.parse(r#"{"database":{"type":"mysql"},"host_config":{"mounts":[{"type":"volume","source":"data","destination":"/var/lib/mysql"}]}}"#)? } catch { _ => std.json.Value.Null }
+    let scan = ddd.tar_gzip.scan_failure("")
+    scan.db_dumps = ["db_dumps/all_databases.sql"].to_vec()
+    if archived { scan.dir_mounts = ["data/volumes/d"].to_vec() }
+    scan.manifest_json = "{\"consistency\":\"${consistency}\"${if in_part { ",\"database_dump_in_part\":true" } else { "" }}}"
+    ddd.restore.plan_database(gr, scan, ["d"].to_vec(), ddd.restore.RestoreRequest { archive_filename: "", db_source: source.clone() })
+}
+
+test "only_a_dump_of_everything_replaces_the_files" {
+    let all = ddd.orchestrator.dump_made("postgres", "all_databases.sql", 9u64, "")
+    assert ddd.orchestrator.is_enough(all) && all.note.is_empty()
+    let one = ddd.orchestrator.dump_made("mysql", "all_databases.sql", 9u64, "ddd: not the whole server\nddd: without --events\n")
+    assert !ddd.orchestrator.is_enough(one) && one.note.contains("only the one database") && one.note.contains("without its events")
+    let mongo = ddd.orchestrator.dump_made("mongodb", "all_databases.archive", 9u64, "ddd: not of one moment\n")
+    assert mongo.whole && !ddd.orchestrator.is_enough(mongo)
+    assert ddd.orchestrator.MONGO_DUMP_SCRIPT.contains("ddd: not of one moment")
+
+    assert plan_of(true, "live", false, "auto").use_dump
+    assert !plan_of(true, "live", true, "auto").use_dump && plan_of(true, "live", true, "auto").message.contains("only one of its databases")
+    assert !plan_of(true, "stopped", true, "auto").use_dump
+    // When there is nothing else, or when it is asked for
+    assert plan_of(false, "live", true, "auto").in_part && plan_of(true, "stopped", true, "dump").in_part && !plan_of(true, "stopped", false, "dump").in_part
+}
+
+fn put_tool(root: str, name: str, text: str) needs { std.sys.Fs, std.os.Libc, ddd.posix.PosixPerm } fails { std.sys.IoError } {
+    std.sys.write_text("${root}/${name}", "#!/bin/sh\n${text}\n")?
+    let me = ddd.posix.stat_meta_ids(root)
+    let _ = ddd.posix.apply_metadata("${root}/${name}", me.uid, me.gid, 493u32, 1000000u64, false)
+}
+
+test "tables_without_snapshots_are_locked_for_the_dump" {
+    provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_engines")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        put_tool(root, "mysqld", "")?
+        let script = ddd.orchestrator.MYSQL_DUMP_SCRIPT
+        for (count, how) in [("0", "--single-transaction"), ("2", "--lock-all-tables"), ("", "--lock-all-tables")] {
+            put_tool(root, "mysql", "case \"$$*\" in *information_schema*) echo ${count};; esac")?
+            put_tool(root, "mysqldump", "echo \"$$*\" > ${root}/said")?
+            assert dump_says(root, script, ["MYSQL_ROOT_PASSWORD=pw"].to_vec()) == "-u root ${how} --quick --routines --events --triggers --flush-privileges --all-databases"
+        }
+        // A login for one database: it gets what it may read.
+        for (count, denied, how) in [
+            ("0", "nothing", "--single-transaction --quick --triggers --routines --events"), ("0", "--events", "--single-transaction --quick --triggers --routines"),
+            ("1", "nothing", "--lock-tables --quick --triggers --routines --events"), ("1", "--lock-tables", "--single-transaction --quick --triggers --routines --events"),
+        ] {
+            put_tool(root, "mysql", "[ \"$$2\" = me ] || exit 1; case \"$$*\" in *information_schema*) echo ${count};; esac")?
+            put_tool(root, "mysqldump", "case \"$$*\" in *--no-data*${denied}*) exit 2;; esac; echo \"$$*\" > ${root}/said")?
+            assert dump_says(root, script, ["MYSQL_USER=me", "MYSQL_DATABASE=crm"].to_vec()) == "-u me ${how} --no-tablespaces --databases crm"
+        }
+    }
 }
 
 fn dump_says(root: str, script: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {

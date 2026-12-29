@@ -13,7 +13,7 @@ pub struct MountSpec {
     leave_out: Vec<str> = [], // patterns of files and folders that stay out
     untouched: str = "", // a folder that patterns do not apply to, "." for the whole mount
     dumped: str = "",    // the data folder of a database that is in the backup as a dump, "." for the whole mount
-    dumped_keep: Vec<str> = [], // the only files of it that are copied
+    dumped_engine: str = "",    // which one: its own files stay out, and what people put there is copied
 }
 
 @derive(std.Json)
@@ -36,7 +36,8 @@ pub struct BackupJobSpec {
     ddd_version: str = "",
     compression_level: u8 = 6u8,
     freeze: str = "",     // SQLite files: "" are safe already | "ask" to pause the container for them | "report" them
-    freeze_dir: str = "",
+    freeze_dir: str = "", // where the worker and DDD leave notes for each other while the container is held
+    held: bool = false,   // the container stands still for all of the copy: ask at the end whether it really did
     index_path: str = "",      // where to note the files of a full backup
     base_archive: str = "",    // the full backup that already holds the files that did not change
     base_member: str = "",     // the archive inside it, when it is a stack bundle
@@ -44,6 +45,7 @@ pub struct BackupJobSpec {
     base_image: str = "",      // whose archive in there has the image
     base_index: str = "",
     base_started_ns: i64 = 0i64,
+    dump_in_part: bool = false, // the database dump has one database, not all of the server
     seal_header: str = "",     // the beginning of an encrypted archive; its key comes in a variable
     mounts: Vec<MountSpec>,
     host_files: Vec<HostFileCopySpec>,
@@ -81,6 +83,7 @@ pub struct BackupWorkerOutput {
     sqlite_frozen: bool = false,
     frozen_ms: u64 = 0u64,
     freeze_error: str = "",
+    held_error: str = "", // why the files are not of one moment, although the container was to stand still
     started_ns: i64 = 0i64,
     indexed: bool = false,
     base_files: u64 = 0u64, // listed, but only in the full backup this one builds on
@@ -190,6 +193,7 @@ fn io_thread_cap(override_threads: u64) -> u64 {
 /// One directory entry, inspected and, when small, already read and hashed.
 struct Loaded {
     found: bool,
+    unreadable: str, // it may well be there, but cannot be inspected: why
     kind: std.sys.FileKind,
     uid: u32,
     gid: u32,
@@ -224,9 +228,25 @@ fn read_small_file(path: str, mut into: std.bytes.Bytes) -> bool needs { std.sys
     }
 }
 
+/// Does this error say that there is nothing at the path? Any other one, such as that of a network drive that is gone,
+/// says nothing about the file.
+fn is_nothing(code: i32) -> bool { code == 2i32 || code == 20i32 }
+
+/// What people can do something about, from an error of the system.
+pub fn why_unreadable(code: i32) -> str {
+    if code == 13i32 || code == 1i32 { "DDD has no right to" }
+    else if code == 5i32 { "the disk reports an error" }
+    else if code == 36i32 { "its path is too long" }
+    else if code == 40i32 { "too many links lead to it" }
+    else if code == 107i32 || code == 103i32 { "its drive is not connected any more" }
+    else if code == 116i32 { "its network drive has changed" }
+    else { "error ${code}" }
+}
+
 fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Loaded needs { std.sys.Fs, std.os.Libc } {
     let out = Loaded {
         found: false,
+        unreadable: "",
         kind: std.sys.FileKind.Other,
         uid: 0u32,
         gid: 0u32,
@@ -239,7 +259,12 @@ fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Load
         stamp: ddd.changes.Stamp { ino: 0u64, size: 0u64, mtime: 0i64, ctime: 0i64 },
         in_base: false,
     }
-    let raw = try { std.os.lstat(path)? } catch { _ => return out }
+    let raw = try { std.os.lstat(path)? } catch {
+        e => {
+            if !is_nothing(e.code) { out.unreadable = why_unreadable(e.code) }
+            return out
+        }
+    }
     let st = std.sys.stat_meta(raw)
     out.found = true
     out.kind = st.kind
@@ -281,8 +306,11 @@ fn add_note(mut warnings: Vec<str>, msg: str) {
     if warnings.len() < 50u64 { warnings.push(msg.clone()) }
 }
 
-fn is_present(path: str) -> bool needs { std.sys.Fs } {
-    try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false }
+/// Is something there? What cannot be inspected counts as there, so nobody takes it for deleted.
+pub fn is_present(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch {
+        std.sys.IoError { kind, .. } => !(kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.NotDir)
+    }
 }
 
 fn push_jstr(mut b: std.bytes.Bytes, s: str) {
@@ -381,16 +409,21 @@ fn looks_like_sqlite(name: str, all: Vec<str>) -> bool {
     false
 }
 
-pub fn is_sqlite(path: str) -> bool needs { std.sys.Fs } {
+pub fn is_sqlite(path: str) -> bool needs { std.sys.Fs } { !(sqlite_wal(path) is .None) }
+
+/// Whether a database keeps what is new in a file of its own, `-wal`. None: the file is no SQLite database.
+pub fn sqlite_wal(path: str) -> Option<bool> needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
-        if !(std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.File) { return false }
-        let b = std.bytes.Bytes.with_capacity(16u64)
-        while b.len() < 16u64 { if std.sys.Fs.read_some_max(fd, mut b, 16u64 - b.len())? == 0u64 { return false } }
-        b.view_of()[0u64..15u64] == std.bytes.of_str("SQLite format 3").view_of() && b.view_of()[15u64] == 0u8
+        if !(std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.File) { return .None }
+        let b = std.bytes.Bytes.with_capacity(20u64)
+        while b.len() < 20u64 { if std.sys.Fs.read_some_max(fd, mut b, 20u64 - b.len())? == 0u64 { break } }
+        if b.len() < 16u64 || b.view_of()[0u64..15u64] != std.bytes.of_str("SQLite format 3").view_of() || b.view_of()[15u64] != 0u8 { return .None }
+        // The versions of the format that are needed to write and to read it: 1 with a journal, 2 with a WAL.
+        .Some(b.len() == 20u64 && (b.view_of()[18u64] == 2u8 || b.view_of()[19u64] == 2u8))
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => .None
     }
 }
 
@@ -462,20 +495,61 @@ struct FreezeResult {
     found: Vec<str>,
     ms: u64,
     error: str,
+    told: Option<Verdict>, // what DDD saw while the container was paused
 }
 
-fn signal(job: BackupJobSpec, name: str) needs { std.sys.Fs } {
+/// What the worker cannot see: how the container was while its files were copied, and what is in it beside its mounts.
+@derive(std.Json)
+pub struct Verdict {
+    why: str = "",        // empty: it stood still all the time
+    beside: Vec<str> = [], // of the SQLite databases asked about, those with a WAL
+    beside_checked: bool = true, // false: DDD gave up before it was asked about any
+}
+
+/// Leave a note for DDD. It appears with everything in it.
+fn signal(job: BackupJobSpec, name: str, about: Vec<str>) needs { std.sys.Fs } {
+    let path = "${job.freeze_dir}/${name}"
     let _ = try {
-        let fd = std.sys.Fs.open("${job.freeze_dir}/${name}", std.sys.OpenHow.Truncate)?
-        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.make_dir_all(job.freeze_dir)?
+        std.sys.write_text("${path}.new", std.json.encode(about))?
+        std.sys.Fs.rename("${path}.new", path)?
     } catch { std.sys.IoError { .. } => () }
+}
+
+/// Say that the copy is done, and have DDD look at the container before it goes on.
+fn ask_verdict(job: BackupJobSpec, name: str) -> Verdict needs { std.sys.Fs, std.sys.Clock } {
+    signal(job, name, lone_wal(job))
+    for _ in 0u64..12000u64 {
+        let v: Option<Verdict> = try { .Some(std.json.decode<Verdict>(std.sys.Fs.read_text("${job.freeze_dir}/${name}.verdict")?)?) } catch { _ => .None }
+        if v is .Some(x) {
+            let told = x.clone()
+            if !told.beside_checked { told.beside = lone_wal(job) }
+            return told
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    Verdict { why: "nobody could tell whether it stood still", beside: lone_wal(job) }
+}
+
+/// SQLite databases that are mounted as a single file and use a WAL. SQLite puts it beside the file, which is in the
+/// container and not in the mount. By their paths in the container.
+pub fn lone_wal(job: BackupJobSpec) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for m in job.mounts {
+        if m.kind != "volume" && m.kind != "bind" { continue }
+        if !(sqlite_wal(m.source_dir) is .Some(true)) { continue }
+        // Another mount can have it, but copied at the same moment only when nothing ran.
+        let elsewhere = false
+        for o in job.mounts { if job.held && (o.kind == "volume" || o.kind == "bind") && ddd.posix.is_within("${m.container_path}-wal", o.container_path) { elsewhere = true } }
+        if !elsewhere { out.push(m.container_path.clone()) }
+    }
+    out
 }
 
 /// Find the SQLite databases, have the container paused, and copy them aside.
 fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let r = FreezeResult { frozen: Frozen { dbs: [], files: [] }, found: [], ms: 0u64, error: "" }
+    let r = FreezeResult { frozen: Frozen { dbs: [], files: [] }, found: [], ms: 0u64, error: "", told: .None }
     if job.freeze.is_empty() { return r }
-    let _ = try { std.sys.Fs.make_dir_all(job.freeze_dir)? } catch { std.sys.IoError { .. } => () }
     let disk = Vec.new<(str, str, str)>()
     for m in job.mounts {
         if m.kind != "volume" && m.kind != "bind" { continue }
@@ -486,10 +560,10 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         }
     }
     if disk.is_empty() || job.freeze != "ask" {
-        signal(job, "done")
+        signal(job, "done", [])
         return r
     }
-    signal(job, "ask")
+    signal(job, "ask", [])
     let answer = ""
     for _ in 0u64..12000u64 {
         answer = try { std.sys.Fs.read_text("${job.freeze_dir}/go")? } catch { _ => "" }
@@ -498,7 +572,7 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
     }
     if answer != "ok" {
         r.error = if answer.is_empty() { "no answer" } else { answer }
-        signal(job, "done")
+        signal(job, "done", [])
         return r
     }
     let t0 = std.perf.now_ns()
@@ -510,7 +584,12 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         defer ddd.posix.close_dir(pinned)
         let path = "${ddd.posix.via(pinned)}/${ddd.golden_record.split_posix_parent_and_name(if rel.is_empty() { source.clone() } else { "/${rel}" }).1}"
         for end in ["", "-wal", "-shm", "-journal"] {
-            let raw = try { std.os.lstat("${path}${end}")? } catch { _ => continue }
+            let raw = try { std.os.lstat("${path}${end}")? } catch {
+                e => {
+                    if !is_nothing(e.code) { r.error = "${arc}${end} could not be inspected: ${why_unreadable(e.code)}" }
+                    continue
+                }
+            }
             if !(std.sys.stat_meta(raw).kind is std.sys.FileKind.File) { continue }
             let copy = "${job.freeze_dir}/${r.frozen.files.len()}"
             if !copy_aside("${path}${end}", copy, mut buf) { r.error = "${arc}${end} could not be copied aside" }
@@ -522,7 +601,10 @@ fn freeze_sqlite(job: BackupJobSpec, mut buf: std.bytes.Bytes) -> FreezeResult n
         if !r.error.is_empty() { break }
     }
     r.ms = (std.perf.now_ns() - t0) / 1000000u64
-    signal(job, "done")
+    // Copies from before and after somebody else let it go on do not fit together either.
+    let told = ask_verdict(job, "done")
+    if r.error.is_empty() { r.error = told.why.clone() }
+    r.told = .Some(move told)
     if !r.error.is_empty() { r.frozen = Frozen { dbs: [], files: [] } }
     r
 }
@@ -543,6 +625,18 @@ fn belongs_to_kept(m: MountSpec, inside: str, name: str, names: Vec<str>) -> boo
         if names.contains(db.to_owned()) && !stays_out(m, db_inside.to_owned(), false) { return true }
     }
     false
+}
+
+/// Does this entry of a data folder belong to the database server, whose dump has what is in it?
+fn is_of_server(engine: str, e: std.sys.DirEntry, here: str) -> bool needs { std.sys.Fs } {
+    if ddd.databases.is_server_file(engine, e.name) { return true }
+    // Only MySQL has a folder for each database.
+    if engine == "postgres" || !(kind_of(e, here) is std.sys.FileKind.Dir) { return false }
+    // One that cannot be read is not passed over: the copy of it will say so.
+    let inside = Vec.new<str>()
+    let listing = try { std.sys.Fs.list_lossless("${here}/${e.name}")? } catch { std.sys.IoError { .. } => return false }
+    for x in listing.entries { inside.push(x.name.clone()) }
+    listing.invalid.is_empty() && ddd.databases.is_server_folder(engine, inside)
 }
 
 /// Archive a mount. A source that is not there is an error: an archive without it would pass for a good backup.
@@ -572,6 +666,10 @@ fn walk_and_archive(
         }
         archive_one_file(mut writer, disk_dir, arc_prefix, root.mode, root.uid, root.gid, mut checksums, mut warnings, mut misses, mut io_buf, mut stats)?
         return stats
+    }
+    if !root.unreadable.is_empty() {
+        warnings.push("${arc_prefix} cannot be read: ${root.unreadable}")
+        fail std.sys.io_of(5i32, "${arc_prefix}: ${root.unreadable}")
     }
     if !(root.kind is std.sys.FileKind.Dir) {
         warnings.push("Mount source is not a file or folder: ${arc_prefix}")
@@ -611,7 +709,7 @@ fn walk_and_archive(
         if !m.leave_out.is_empty() { for e in listing.entries { there.push(e.name.clone()) } }
         let to_check = !m.leave_out.is_empty() && !ddd.patterns.is_log_database(there)
         for e in listing.entries {
-            if dumped && !m.dumped_keep.contains(e.name) { continue }
+            if dumped && is_of_server(m.dumped_engine, e, here) { continue }
             if to_check {
                 let inside = if below.is_empty() { e.name.clone() } else { "${folder}/${e.name}" }
                 let is_folder = kind_of(e, here) is std.sys.FileKind.Dir
@@ -645,7 +743,9 @@ fn walk_and_archive(
                     if m.skip.contains(own.to_owned()) { continue }
                 }
                 if !e.found {
-                    if is_present(child_disk) {
+                    if !e.unreadable.is_empty() {
+                        note_missed(mut misses, mut warnings, "${child_arc} cannot be inspected: ${e.unreadable}")
+                    } else if is_present(child_disk) {
                         note_missed(mut misses, mut warnings, "${child_arc} cannot be inspected")
                     } else {
                         add_note(mut warnings, "Deleted while the backup ran: ${child_arc}")
@@ -715,6 +815,7 @@ fn build_manifest_json(
     base_files: u64,
     base_bytes: u64,
     left_out: u64,
+    held_error: str,
 ) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(4096u64)
     b.push_str("{\n  \"manifest_version\": \"2.1.0\",\n  \"ddd_version\": ")
@@ -731,7 +832,7 @@ fn build_manifest_json(
     // A backup that leaves something out is not a full one.
     push_jstr(mut b, if job.backup_scope.is_empty() || job.backup_scope == "full" { if left_out > 0u64 { "custom" } else { "full" } } else { job.backup_scope.clone() })
     b.push_str(",\n  \"consistency\": ")
-    push_jstr(mut b, job.consistency)
+    push_jstr(mut b, if held_error.is_empty() { job.consistency.clone() } else { "live" })
     b.push_str(",\n  \"sqlite_files\": ")
     b.push_u64(sqlite.found.len())
     b.push_str(",\n  \"sqlite_frozen\": ")
@@ -751,6 +852,7 @@ fn build_manifest_json(
     let by_dump = false
     for m in job.mounts { if !m.dumped.is_empty() { by_dump = true } }
     if by_dump { b.push_str(",\n  \"database_by_dump\": true") }
+    if job.dump_in_part { b.push_str(",\n  \"database_dump_in_part\": true") }
     if left_out > 0u64 {
         let used = Vec.new<str>()
         for m in job.mounts { for p in m.leave_out { if !used.contains(p) { used.push(p.clone()) } } }
@@ -866,6 +968,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
     let orig_env = ""
     let misses = Misses { count: 0u64 }
     let ice = freeze_sqlite(job, mut io_buf)
+    let held_error = ""
 
     let write_err = ""
     let write_ok = try {
@@ -880,6 +983,10 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
         // 2. Add any batched host files (docker-compose.yml, .env)
         for hf in job.host_files {
             let e = load_entry(hf.source_path, "", .None)
+            if !e.unreadable.is_empty() {
+                note_missed(mut misses, mut warnings, "${hf.arc_name} is missing, because the file beside the stack cannot be inspected: ${e.unreadable}")
+                continue
+            }
             if !(e.kind is std.sys.FileKind.File) {
                 // A stack without a .env file is normal.
                 if hf.role != "env" { add_note(mut warnings, "The original compose file was not found next to the stack; the generated one is used instead") }
@@ -925,6 +1032,14 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
             })
         }
 
+        // Everything of the container is copied. Whether it stood still all the time decides what this backup is worth.
+        let told: Option<Verdict> = if job.held { .Some(ask_verdict(job, "copied")) } else { ice.told.clone() }
+        if job.held { if told is .Some(v) { held_error = v.why.clone() } }
+        for path in match told { .Some(v) => v.beside.clone(), .None => lone_wal(job) } {
+            let (folder, name) = ddd.golden_record.split_posix_parent_and_name(path)
+            note_missed(mut misses, mut warnings, "${path} is an SQLite database that is mounted as a single file. What was written to it last can be in ${name}-wal, which is outside of the mount and not in the backup. Mount the folder ${folder} instead of the file")
+        }
+
         // 4. Emit checksums.sha256
         checksums.flush()?
         let listed = writer.add_file_stream_and_hash(checksums.path, "checksums.sha256", 420u32, 0u32, 0u32, mut io_buf)?
@@ -946,6 +1061,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
             base_files,
             base_bytes,
             left_out,
+            held_error,
         )
         let _ = writer.add_bytes_and_hash("backup_manifest.json", mf_buf.view_of(), 420u32, now_s)?
         total_files = total_files + 1u64
@@ -1018,6 +1134,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
         sqlite_files: ice.found.len(),
         sqlite_names: std.text.join(first_few(ice.found, 5u64), ", "),
         sqlite_frozen: !ice.frozen.dbs.is_empty(),
+        held_error: held_error,
         frozen_ms: ice.ms,
         freeze_error: ice.error,
         walk_and_read_ms: non_comp_ms,
