@@ -942,7 +942,7 @@ test "a_tool_runs_a_job_and_waits_for_it" {
 
         // The text that the caller of the server gets is that of the server
         let asked = ""
-        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } })
+        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
         assert asked == "b" && (r ?? "").contains("done here") && (r ?? "").contains("\"isError\":false")
     }
 }
@@ -4502,15 +4502,15 @@ test "a_tool_changes_jobs_only_where_they_are_kept" {
 
         // The server has a job in memory that waits for its turn. Its file is behind.
         let kept = [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h", last_status: "queued" }].to_vec()
-        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
         assert r is .Some(_)
         assert kept.len() == 2u64 && kept[0u64].last_status == "queued" && kept[1u64].id.starts_with("sch_")
         assert ddd.state.load_schedules(root).is_empty()
-        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
         assert kept.len() == 1u64 && kept[0u64].id.starts_with("sch_")
 
         // Not saved is not done
-        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
         if lost is .Some(s) { assert s.contains("\"isError\":true") }
 
         // A process of its own changes the file
@@ -5965,6 +5965,42 @@ fn asked_for(dir: str, what: str) -> u64 needs { std.sys.Fs } {
     let n: u64 = 0u64
     for l in docker_file(dir, "log").split("\n") { if l == what { n = n + 1u64 } }
     n
+}
+
+test "who_waits_for_a_backup_gets_its_result" {
+    let j = ddd.state.JobRecord { id: "job_1", kind: "backup", target: "web", status: "done", result_json: "{\"ok\":true,\"archive_name\":\"web_1.tar.gz\"}" }
+    assert ddd.server.waited_backup("job_1", .Some(j.clone())) == (200u64, "OK", "{\"ok\":true,\"archive_name\":\"web_1.tar.gz\"}")
+    j.status = "failed"
+    j.result_json = "{\"ok\":false,\"error\":\"x\"}"
+    assert ddd.server.waited_backup("job_1", .Some(j.clone())) == (500u64, "Error", "{\"ok\":false,\"error\":\"x\"}")
+    // Without a result: it is still running when DDD stops, or never began.
+    for (status, error, want) in [("running", "", 503u64), ("failed", "Too many jobs are waiting", 503u64), ("failed", "DDD is stopping", 503u64), ("failed", "other", 500u64)] {
+        let none = ddd.state.JobRecord { id: "job_1", kind: "backup", target: "web", status: status.clone(), error: error.clone() }
+        let (code, _, body) = ddd.server.waited_backup("job_1", .Some(none))
+        let v = std.json.Value.parse(body)?
+        assert code == want && !ddd.golden_record.get_bool_field(v, "ok", true) && ddd.golden_record.get_str_field(v, "error") != "" && ddd.golden_record.get_str_field(v, "job_id") == "job_1"
+    }
+    assert ddd.server.waited_backup("job_1", .None).0 == 500u64
+}
+
+test "backup_tools_go_through_the_jobs_of_the_server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_mcp_jobs")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        let ctx = ddd.mcp.McpContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.Full, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "test" }
+        let seen = ""
+        for (tool, args) in [("ddd_backup_container", "{\"container\":\"web\",\"scope\":\"data_only\"}"), ("ddd_backup_stack", "{\"stack\":\"blog\",\"containers\":[\"a\",\"b\"]}")] {
+            let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}", ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) =>
+                seen = "${seen}${item.kind} ${item.name} ${std.text.join(item.containers, "+")} ${opts.scope};"
+                (true, "{\"ok\":true,\"backup_scope\":\"${opts.scope}\",\"archive_name\":\"x.tar.gz\"}")
+            })
+            assert (r ?? "").contains("x.tar.gz") && (r ?? "").contains("\"isError\":false")
+        }
+        assert seen == "container web  data_only;stack blog a+b full;"
+        let log = ddd.state.load_audit(root)
+        assert log.len() == 2u64 && log[0u64].detail == "scope=data_only archive=x.tar.gz" && log[0u64].ok
+    }
 }
 
 test "logs_are_told_without_secrets" {
