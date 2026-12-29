@@ -210,6 +210,7 @@ pub struct AppState {
     stopping: bool, // DDD was told to stop, so nothing new begins
     looking: u64, // requests that have a container look at something right now, see `take_turn` in `server.blood`
     mount_sizes: Map<str, str>, // short-lived cache: target -> "<epoch>\n<json>"
+    making: Vec<str>, // "container:<name>" | "stack:<name>" that jobs back up right now, see `held_back`
     unread: Vec<str>, // files in `.ddd` that are there and could not be read, so what is here must not replace them
 }
 
@@ -245,6 +246,7 @@ pub fn AppState.empty() -> AppState {
         stopping: false,
         looking: 0u64,
         mount_sizes: Map.new<str, str>(),
+        making: [],
         unread: [],
     }
 }
@@ -281,6 +283,7 @@ pub fn load_unread(mut st: AppState, backup_dir: str) needs { std.sys.Fs } {
     // What was noted meanwhile is only in memory.
     if before.contains(MADE_BY) && st.may_save(backup_dir, MADE_BY) { let _ = save_made_by(backup_dir, st.made_by) }
     if before.contains(CHECKS) && st.may_save(backup_dir, CHECKS) { let _ = save_checks(backup_dir, st.verified) }
+    if before.contains(STAYS_HERE) && st.may_save(backup_dir, STAYS_HERE) { let _ = save_archive_notes(backup_dir, STAYS_HERE, st.stays_here) }
     let _ = st.note_home(backup_dir)
 }
 
@@ -316,6 +319,40 @@ pub fn left_at_home(st: AppState) -> Vec<str> {
     }
     st.stays_here.for_each { (file: str, _: str) -> () => if !known.contains(st.made_by.get_str(file) ?? "") { out.push(file.clone()) } }
     out
+}
+
+/// The archives that must not be copied offsite now: those that stay here, and those that a job has just made and that
+/// nobody has noted yet. `items` has to be listed before the lock is taken, or a newer archive could slip through.
+pub fn held_back(st: AppState, items: Vec<ddd.orchestrator.BackupArchiveItem>) -> Vec<str> {
+    let out = left_at_home(st)
+    if st.making.is_empty() { return out }
+    let now = Set.new<str>()
+    for t in st.making {
+        let (kind, name) = split_target(t)
+        now.insert(t.clone())
+        now.insert("${kind}:${ddd.golden_record.sanitize_docker_name(name)}")
+    }
+    for it in items { if now.contains("${it.kind}:${it.target_name}") && !st.scope_cache.contains_str(it.filename) { out.push(it.filename.clone()) } }
+    out
+}
+
+/// A backup that a job made is noted, or there is none.
+pub fn AppState.made_it(mut st: AppState, target: str) {
+    for i in 0u64..st.making.len() { if st.making[i] == target { let _ = try { st.making.remove(i)?; true } catch { _ => false }; return } }
+}
+
+/// The file without which nobody can tell which archives stay here; empty when all of them are known.
+pub fn AppState.home_unknown(st: AppState) -> str {
+    for file in [STAYS_HERE, MADE_BY, SCHEDULES] { if st.unread.contains(file) { return file.clone() } }
+    ""
+}
+
+/// Note a new archive of a job that kept its backups here when it began. The job may be gone by now, and only one that
+/// is there and says otherwise may have it copied.
+pub fn AppState.note_local(mut st: AppState, backup_dir: str, filename: str, schedule_id: str) needs { std.sys.Fs } {
+    for s in st.schedules { if s.id == schedule_id && s.offsite { return } }
+    st.stays_here.insert(filename.clone(), "1")
+    let _ = st.may_save(backup_dir, STAYS_HERE) && save_archive_notes(backup_dir, STAYS_HERE, st.stays_here)
 }
 
 /// Bring the notes about archives that stay here in line with the jobs there are. Returns whether anything changed.

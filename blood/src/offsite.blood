@@ -529,13 +529,27 @@ fn Memory.refuses(m: Memory, name: str) -> bool {
     false
 }
 
+/// Does an archive that goes offsite build on this one? Then it is of use there, even when it stays here otherwise.
+fn is_needed_there(items: Vec<ddd.orchestrator.BackupArchiveItem>, m: Memory, left_out: Vec<str>, name: str) -> bool {
+    for it in items { if it.base == name && !m.has(it.filename, it.size_bytes) && !m.refuses(it.filename) && !left_out.contains(it.filename) { return true } }
+    false
+}
+
+/// Has an upload begun that must not go on? Its archive is gone, or stays here by now.
+pub fn half_is_unwanted(items: Vec<ddd.orchestrator.BackupArchiveItem>, m: Memory, left_out: Vec<str>) -> bool {
+    if m.half.name.is_empty() { return false }
+    let there = false
+    for it in items { if it.filename == m.half.name { there = true } }
+    !there || (left_out.contains(m.half.name) && !is_needed_there(items, m, left_out, m.half.name))
+}
+
 /// The archives that still need a copy, the most urgent one first: what has begun, then the newest, each after the full
 /// backup that it builds on. `left_out` are those of jobs that stay here.
 pub fn waiting(items: Vec<ddd.orchestrator.BackupArchiveItem>, m: Memory, left_out: Vec<str>) -> Vec<ddd.orchestrator.BackupArchiveItem> {
     let out = Vec.new<ddd.orchestrator.BackupArchiveItem>()
     let names = Vec.new<str>()
     for it in items {
-        if it.filename != m.half.name || it.size_bytes != m.half.size || m.has(it.filename, it.size_bytes) || m.refuses(it.filename) { continue }
+        if it.filename != m.half.name || it.size_bytes != m.half.size || m.has(it.filename, it.size_bytes) || m.refuses(it.filename) || half_is_unwanted(items, m, left_out) { continue }
         names.push(it.filename.clone())
         out.push(it.clone())
     }

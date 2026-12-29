@@ -1922,6 +1922,67 @@ test "damaged_notes_about_archives_are_not_replaced_by_newer_ones" {
     }
 }
 
+test "a_backup_that_stays_here_is_never_on_its_way_before_that_is_noted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_held_back")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/.ddd")?
+        for n in ["my-app_1700000100.tar.gz", "my-app_1700000200.tar.gz", "web_1700000200.tar.gz"] { std.sys.write_text("${root}/${n}", "x")? }
+        let items = [test_archive("my-app_1700000100.tar.gz", 1u64), test_archive("my-app_1700000200.tar.gz", 1u64), test_archive("web_1700000200.tar.gz", 1u64)].to_vec()
+        for i in 0u64..3u64 { items[i].target_name = if i < 2u64 { "my-app" } else { "web" } }
+        let st = ddd.state.AppState.empty()
+        st.schedules = [ddd.state.ScheduleItem { id: "home", target_kind: "container", target_name: "my app", schedule: "6h", offsite: false }].to_vec()
+        st.scope_cache.insert("my-app_1700000100.tar.gz", "full")
+        // It is there, and nobody has noted yet who made it. The older one and those of others may go.
+        for _ in 0u64..2u64 { st.making.push("container:my app") }
+        assert ddd.state.held_back(st, items) == ["my-app_1700000200.tar.gz"].to_vec()
+        st.made_it("container:my app")
+        assert ddd.state.held_back(st, items).len() == 1u64
+
+        // The job was deleted while it ran. Its archive stays here all the same, also after a restart.
+        st.schedules = []
+        st.made_by.insert("my-app_1700000200.tar.gz", "home")
+        st.note_local(root, "my-app_1700000200.tar.gz", "home")
+        st.scope_cache.insert("my-app_1700000200.tar.gz", "full")
+        st.made_it("container:my app")
+        assert st.making.is_empty() && ddd.state.held_back(st, items) == ["my-app_1700000200.tar.gz"].to_vec()
+        let again = ddd.state.AppState.empty()
+        ddd.state.load_saved(mut again, root)
+        assert ddd.state.left_at_home(again) == ["my-app_1700000200.tar.gz"].to_vec()
+
+        // A job that is there and says otherwise decides.
+        again.schedules = [ddd.state.ScheduleItem { id: "away", target_kind: "container", target_name: "web", schedule: "6h" }].to_vec()
+        again.note_local(root, "web_1700000200.tar.gz", "away")
+        assert !again.stays_here.contains_str("web_1700000200.tar.gz")
+
+        // Nothing goes out while any of the files is unknown that tell.
+        assert again.home_unknown().is_empty()
+        for file in [ddd.state.STAYS_HERE, ddd.state.MADE_BY, ddd.state.SCHEDULES] {
+            again.unread = [file.clone()].to_vec()
+            assert again.home_unknown() == file
+        }
+    }
+}
+
+test "an_upload_ends_when_its_archive_is_to_stay_here" {
+    let full = test_archive("web_1700000100.tar.gz", 9u64)
+    let small = test_archive("web_1700000200~1700000100.tar.gz", 1u64)
+    let m = ddd.offsite.Memory { half: ddd.offsite.Half { name: full.filename.clone(), size: 9u64 } }
+    let both = [small.clone(), full.clone()].to_vec()
+    let home = [full.filename.clone()].to_vec()
+    assert !small.base.is_empty() && !ddd.offsite.half_is_unwanted(both, m, [])
+    assert ddd.offsite.half_is_unwanted([full.clone()].to_vec(), m, home) && ddd.offsite.waiting([full.clone()].to_vec(), m, home).is_empty()
+    // Of use there while a small one that is copied builds on it, and then it goes on first.
+    assert !ddd.offsite.half_is_unwanted(both, m, home)
+    assert ddd.offsite.waiting(both, m, home)[0u64].filename == full.filename
+    // Both stay here
+    home.push(small.filename.clone())
+    assert ddd.offsite.half_is_unwanted(both, m, home) && ddd.offsite.waiting(both, m, home).is_empty()
+    // Deleted here
+    assert ddd.offsite.half_is_unwanted([], m, [])
+}
+
 test "a_note_that_was_not_saved_is_not_taken_for_saved" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_note_retry")?
