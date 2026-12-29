@@ -870,6 +870,7 @@ fn state_record_archive(
         std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
             st.made_by.insert(filename.clone(), schedule_id.clone())
             for s in st.schedules.clone() { if s.id == schedule_id { st.job_titles.insert(filename.clone(), ddd.state.job_title(s)) } }
+            let _ = st.note_home(backup_dir)
             let _ = st.may_save(backup_dir, ddd.state.MADE_BY) && ddd.state.save_made_by(backup_dir, st.made_by)
             let _ = st.can_save(backup_dir) && ddd.state.save_job_titles(backup_dir, st.job_titles)
         }
@@ -1265,13 +1266,14 @@ fn offsite_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mut
             loaded = true
         }
         let now_s = ddd.posix.now_epoch_secs()
-        let (m, at_home, settings) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (ddd.offsite.Memory, Vec<str>, ddd.state.AppSettings) => (st.offsite.clone(), ddd.state.left_at_home(st), st.settings.clone()) }
+        let (m, at_home, settings, homeless) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (ddd.offsite.Memory, Vec<str>, ddd.state.AppSettings, bool) => (st.offsite.clone(), ddd.state.left_at_home(st), st.settings.clone(), st.unread.contains(ddd.state.STAYS_HERE)) }
         if m.next_try > now_s { continue }
         let asked = m.to_delete.clone()
         let looked = m.looked
         let before = m.copies.len()
-        let why = ""
-        if !have_roots {
+        // Once a private backup is out, it cannot be taken back.
+        let why = if homeless { "It is not known which backups are to stay here, because .ddd/${ddd.state.STAYS_HERE} is damaged or cannot be read" } else { "" }
+        if why.is_empty() && !have_roots {
             let (fresh, trouble) = ddd.offsite.load_roots(ctx.place)
             roots = move fresh
             why = trouble
@@ -1354,7 +1356,7 @@ fn load_config(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mute
         let r = ddd.config.plan(text, st.schedules, here, st.settings, now_s)
         if !only_look {
             if r is .Ok(p) {
-                bad = if !st.can_save(ctx.backup_dir) { "The backup folder is not mounted" } else if !st.unread.is_empty() { "Some of the jobs and settings that are here cannot be read" } else { ddd.config.save(ctx.backup_dir, p) }
+                bad = if !st.can_save(ctx.backup_dir) { "The backup folder is not mounted" } else if st.unread.contains(ddd.state.SCHEDULES) || st.unread.contains(ddd.state.SETTINGS) { "Some of the jobs and settings that are here cannot be read" } else { ddd.config.save(ctx.backup_dir, p) }
                 if bad.is_empty() {
                     st.schedules = p.jobs.clone()
                     if p.has_settings { st.settings = p.settings.clone() }
@@ -1391,6 +1393,7 @@ fn take_handed_over(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync
 /// Change the jobs in memory and on disk. Returns whether anything changed and whether that is saved.
 fn change_jobs(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, c: ddd.state.JobChange) -> (bool, bool) needs { std.sys.Fs } {
     std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, bool) =>
+        if !c.delete.is_empty() && !st.note_home(ctx.backup_dir) { return (true, false) }
         if !ddd.state.apply_change(mut st.schedules, c) { return (false, true) }
         (true, st.may_save(ctx.backup_dir, ddd.state.SCHEDULES) && ddd.state.save_schedules(ctx.backup_dir, st.schedules))
     }
@@ -2976,13 +2979,14 @@ fn handle_connection(
         if req.method == "DELETE" && !rest.contains("/") {
             let sid = url_decode_path(rest)
             let saved = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+                let noted = st.note_home(ctx.backup_dir)
                 let before = st.schedules.clone()
                 let kept = Vec.new<ddd.state.ScheduleItem>()
                 for s in st.schedules {
                     if s.id != sid { kept.push(s.clone()) }
                 }
                 st.schedules = move kept
-                let done = st.may_save(ctx.backup_dir, ddd.state.SCHEDULES) && ddd.state.save_schedules(ctx.backup_dir, st.schedules)
+                let done = noted && st.may_save(ctx.backup_dir, ddd.state.SCHEDULES) && ddd.state.save_schedules(ctx.backup_dir, st.schedules)
                 if !done { st.schedules = before }
                 done
             }

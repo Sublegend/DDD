@@ -1809,6 +1809,55 @@ test "no_backup_is_deleted_while_a_restore_may_read_it" {
     }
 }
 
+test "backups_that_stay_here_do_so_without_their_job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_stays_here")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        retention_folder(root, ["app_100.tar.gz", "app_200.tar.gz"].to_vec())?
+        let made = Map.new<str, str>()
+        made.insert("app_100.tar.gz", "home")
+        made.insert("app_200.tar.gz", "away")
+        let home = ddd.state.ScheduleItem { id: "home", target_kind: "container", target_name: "app", schedule: "6h", offsite: false }
+        let away = ddd.state.ScheduleItem { id: "away", target_kind: "container", target_name: "app", schedule: "6h" }
+        assert ddd.state.save_made_by(root, made) && ddd.state.save_schedules(root, [home.clone(), away.clone()].to_vec())
+
+        // Archives from before there were notes get theirs at the start.
+        let st = ddd.state.AppState.empty()
+        ddd.state.load_saved(mut st, root)
+        assert ddd.state.left_at_home(st) == ["app_100.tar.gz"].to_vec()
+        st.schedules = []
+        assert ddd.state.left_at_home(st) == ["app_100.tar.gz"].to_vec()
+
+        // The same for a job that a command deletes, and after a restart.
+        std.sys.Fs.remove("${root}/.ddd/stays_here.json")?
+        assert ddd.state.change_jobs_on_disk(root, ddd.state.JobChange { delete: "home" }) == (true, true)
+        let again = ddd.state.AppState.empty()
+        ddd.state.load_saved(mut again, root)
+        assert again.schedules.len() == 1u64 && ddd.state.left_at_home(again) == ["app_100.tar.gz"].to_vec()
+
+        // As long as the job is there, it decides.
+        home.offsite = true
+        again.schedules.push(home.clone())
+        assert ddd.state.left_at_home(again).is_empty() && again.note_home(root)
+        again.schedules = []
+        assert ddd.state.left_at_home(again).is_empty()
+
+        // While the notes are not known, no job of that kind goes away, and DDD does not take them for empty.
+        home.offsite = false
+        assert ddd.state.save_schedules(root, [home.clone()].to_vec())
+        std.sys.write_text("${root}/.ddd/stays_here.json", "[")?
+        let lost = ddd.state.AppState.empty()
+        ddd.state.load_saved(mut lost, root)
+        assert lost.unread.contains(ddd.state.STAYS_HERE) && !lost.note_home(root) && !ddd.state.unread_problems(root).is_empty()
+        assert ddd.state.change_jobs_on_disk(root, ddd.state.JobChange { delete: "home" }) == (true, false)
+        std.sys.Fs.remove("${root}/.ddd/stays_here.json.damaged")?
+        ddd.state.load_unread(mut lost, root)
+        assert lost.unread.is_empty() && lost.note_home(root)
+        assert std.sys.Fs.read_text("${root}/.ddd/stays_here.json")?.contains("app_100.tar.gz")
+    }
+}
+
 /// Backups of the container "app" that the job "sch" made, with the time from their names.
 fn retention_folder(root: str, names: Vec<str>) needs { std.sys.Fs, std.os.Libc, ddd.posix.PosixPerm } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${root}/.ddd")?
