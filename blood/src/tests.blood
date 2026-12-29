@@ -1784,6 +1784,31 @@ test "backups_from_a_wrong_clock_never_push_out_new_ones" {
     }
 }
 
+test "no_backup_is_deleted_while_a_restore_may_read_it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_restore_rules")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        retention_folder(root, ["app_100.tar.gz", "app_200.tar.gz", "app_300~200.tar.gz", "app_400.tar.gz"].to_vec())?
+        for what in ["restore", "drill"] {
+            let turn = ddd.restore.wait_for_turn(root, what)
+            let r = keep_one(root)
+            assert r.deleted.is_empty() && r.kept_all == ddd.state.RESTORE_RUNS
+            ddd.restore.end_turn(turn)
+        }
+        // The one another job made builds on 200, which has to stay with it.
+        let made = ddd.state.load_made_by(root)
+        made.insert("app_300~200.tar.gz", "other")
+        assert ddd.state.save_made_by(root, made)
+        let r = keep_one(root)
+        assert r.deleted == ["app_100.tar.gz"].to_vec() && r.kept_all.is_empty()
+        // And the turn is given back.
+        let (free, lock) = ddd.restore.turn_if_free(root)
+        assert free
+        ddd.restore.end_turn(lock)
+    }
+}
+
 /// Backups of the container "app" that the job "sch" made, with the time from their names.
 fn retention_folder(root: str, names: Vec<str>) needs { std.sys.Fs, std.os.Libc, ddd.posix.PosixPerm } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${root}/.ddd")?

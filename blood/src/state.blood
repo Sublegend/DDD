@@ -1423,6 +1423,14 @@ fn drop_index(backup_dir: str, filename: str) needs { std.sys.Fs } {
 /// How far ahead of the clock the time of a backup may be, before it counts as one that was wrong.
 const AHEAD_SECS: u64 = 86400u64
 
+pub const RESTORE_RUNS: str = "A restore is running and may need them. The next backup deletes what is too old"
+
+/// Does a small backup that is in the folder now build on this one? Yes, when nobody can tell.
+fn is_built_upon(backup_dir: str, filename: str) -> bool needs { std.sys.Fs } {
+    for e in try { std.sys.Fs.list(backup_dir)? } catch { _ => return true } { if ddd.changes.base_in_name(e.name) == filename { return true } }
+    false
+}
+
 /// What a round of deleting old backups did.
 pub struct Pruned {
     deleted: Vec<str>,
@@ -1466,12 +1474,22 @@ pub fn apply_retention(
         mine.push(item.clone())
     }
     let stays = keeps(backups, keep, zone)
+    let any = false
+    for i in 0u64..mine.len() { if !stays[i] && mine[i].filename != just_made { any = true } }
+    if !any { return out }
+    // A restore reads its archive, and the full one below it, until it is done. A drill has a turn of its own.
+    let (free, lock) = ddd.restore.turn_if_free(backup_dir)
+    defer ddd.restore.end_turn(lock)
+    let (drill_free, drill_lock) = ddd.restore.turn_if_free(backup_dir, "drill")
+    defer ddd.restore.end_turn(drill_lock)
+    if !free || !drill_free { out.kept_all = RESTORE_RUNS.clone(); return out }
     for i in 0u64..mine.len() {
         if stays[i] || mine[i].filename == just_made { continue }
         // A small backup is newer than its full one, so it has already had its turn.
         let needed = false
         for n in mine[i].needed_by { if !out.deleted.contains(n) { needed = true } }
-        if needed { continue }
+        // Another process may have made one since the list was read.
+        if needed || is_built_upon(backup_dir, mine[i].filename) { continue }
         let ok = try { std.sys.Fs.remove(mine[i].path)?; true } catch { _ => false }
         if ok {
             drop_index(backup_dir, mine[i].filename)
