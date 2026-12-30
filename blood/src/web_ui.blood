@@ -1781,7 +1781,7 @@ function renderBackups() {
   syncBackupJobFilter();
   $('backupSum').innerHTML = state.backups.length
     ? metaLine([boldNumber(plural(state.backups.length, 'backup')), boldNumber(fmtBytes(state.totalBytes)), 'newest ' + timeTag(state.backups[0].modified_epoch)])
-    : 'Archives are stored in /backups';
+    : 'Archives are stored in ' + esc(state.health.backup_dir || '/backups');
   const q = $('bSearch').value.toLowerCase().trim();
   const rows = state.backups.filter(b => {
     if (bView.job && jobKeyOf(b.filename) !== bView.job) return false;
@@ -2825,7 +2825,7 @@ const nameTaken = n => allContainers().some(c => c.name === n);
 function openRestore(file) {
   if (rs && rs.phase === 'running') { showRestore(); return; }
   const item = state.backups.find(b => b.filename === file);
-  if (!item) { toast('That archive is no longer in /backups', 'err'); return; }
+  if (!item) { toast('That archive is no longer in the backup folder', 'err'); return; }
   rs = { file, item, isStack: item.kind === 'stack', phase: 'loading', mode: '', name: '', suffix: '', net: '', netTouched: false, svcOff: new Set(), binds: {}, beside: {}, drives: {}, app: undefined, inside: false, replace: false, incomplete: false, dbSource: 'auto', plans: {}, error: '' };
   showRestore();
   loadPreflight(rs);
