@@ -54,9 +54,9 @@ tar xOf stack_blog_1798210042.age.tar containers/blog-web-1.tar.gz.age \
 
 ---
 
-## Offsite Copies (S3 & WebDAV)
+## Offsite Copies (S3, WebDAV & Another Drive)
 
-Configure either an **S3-compatible bucket** or a **WebDAV folder** to automatically mirror backups off the host.
+Configure an **S3-compatible bucket**, a **WebDAV folder**, or **another mounted drive** to automatically mirror backups. Use one of them; DDD refuses to copy when more than one is set.
 
 > [!IMPORTANT]
 > Always combine offsite copies with `DDD_ENCRYPTION_KEY` so the remote storage provider cannot read your backups or container secrets.
@@ -93,14 +93,27 @@ environment:
 - DDD creates the remote folder if it does not exist, uploads to `<name>.uploading`, and renames without overwriting existing files.
 - Because WebDAV credentials can typically delete files if the host is compromised, enable server-side snapshots or versioning on your WebDAV server if available.
 
+### Option 3: Another Drive (`/offsite`)
+
+```yaml
+volumes:
+  - ddd-data:/data
+  - /mnt/usb/ddd:/offsite
+```
+
+- Nothing else to set: DDD finds the mount by itself (`DDD_OFFSITE_DIR` names another folder). It copies every archive under the name `<name>.uploading` and gives it its real name once it is flushed to disk. Existing files are never replaced.
+- The folder must be on another drive to be worth anything. DDD refuses one that is the same as, inside of, or around the data, work, or backup folder.
+- **Unplug it whenever you like:** DDD leaves its marker `.ddd-mount-ok` on the drive. While the drive is away it writes nothing, says so under **Settings**, and goes on by itself once the drive is mounted again. A container does not see a drive that is mounted at its source after it started, so restart DDD then. To go without the restart, mount the folder *above* the drive with `rslave` and name the folder yourself: `- /mnt:/mnt:rslave` and `DDD_OFFSITE_DIR: "/mnt/usb/ddd"`.
+- A drive that is always connected shares the fate of the host (theft, fire, ransomware). Swap disks, or use S3 with Object Lock, for real distance.
+
 ---
 
 ## Upload Behavior & Recovery on an Empty Host
 
-- **Order & resumability:** Newest archives upload first, with base full backups uploaded before incremental backups that depend on them. Large S3 uploads resume across restarts; interrupted WebDAV uploads restart from the beginning.
+- **Order & resumability:** Newest archives upload first, with base full backups uploaded before incremental backups that depend on them. Large S3 uploads resume across restarts; interrupted uploads to WebDAV or another drive restart from the beginning.
 - **Automatic config backups:** Whenever jobs or settings change, DDD also uploads a small config snapshot (`ddd-config_<time>.json[.age]`) alongside your archives. If **Mirror local retention** is enabled, DDD keeps the newest 50 config copies.
 - **Keep a job local:** Individual jobs can opt out of offsite copying. Their archives stay local even after the job is deleted, and switching a job to local ends an upload of its archives that is under way. Copies that are already offsite stay there. A local full backup is still copied when an incremental backup of another job that goes offsite builds on it.
-- **Bare-metal recovery:** Start DDD on a fresh host with the same offsite credentials and `DDD_ENCRYPTION_KEY`. Import your configuration via **Settings → Move or rebuild** (or `/ddd config import --from-offsite`), then open **Backups** to list offsite archives and click **Bring back** — DDD automatically fetches both an incremental archive and its base full backup.
+- **Bare-metal recovery:** Start DDD on a fresh host with the same offsite credentials (or the same drive at `/offsite`) and `DDD_ENCRYPTION_KEY`. Import your configuration via **Settings → Move or rebuild** (or `/ddd config import --from-offsite`), then open **Backups** to list offsite archives and click **Bring back** — DDD automatically fetches both an incremental archive and its base full backup.
 
 ---
 

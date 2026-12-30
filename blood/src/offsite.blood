@@ -1,7 +1,8 @@
 namespace ddd.offsite;
 
 // Copies of the archives in a bucket of any S3 service (AWS, Backblaze B2, Cloudflare R2, Wasabi, MinIO …), or in a
-// folder on a WebDAV server. What to copy, and when, is the same for both; `ddd.webdav` has the requests of the second.
+// folder on a WebDAV server, or in a folder of this computer with a drive of its own. What to copy, and when, is the same
+// for all; `ddd.webdav` has the requests of the second, and `ddd.folder_offsite` what the third needs instead.
 //
 // A copy is never overwritten and needs no right to delete, so the bucket can be locked (Object Lock) and the access key
 // can be one that only adds. The names in the bucket are those in the backup folder, which is enough to restore on an
@@ -18,6 +19,10 @@ const LOOK_AGAIN_SECS: u64 = 86400u64
 pub struct Place {
     is_set: bool,
     dav: bool = false, // a folder on a WebDAV server, whose login is in `key_id` and `secret`
+    folder: bool = false, // a folder of this computer, see `ddd.folder_offsite`
+    folder_path: str = "",
+    folder_expect: bool = false, // it must hold the marker file, see `mount_guard`
+    folder_none: bool = false,   // nothing is mounted there
     error: str, // why it cannot be used
     address: ddd.outbound.Address,
     bucket: str,
@@ -110,7 +115,10 @@ pub fn place_of(endpoint: str, bucket: str, area: str, prefix: str, key_id: str,
     p
 }
 
-pub fn Place.from_env(ca_file: str) -> Place needs { std.sys.Env, std.sys.Fs } {
+/// `c`: the folders of DDD, one of which can be for the copies.
+pub fn Place.from_env(c: ddd.docker_api.SelfMountConfig) -> Place needs { std.sys.Env, std.sys.Fs } {
+    let ca_file = c.ca_file.clone()
+    let folder = ddd.folder_offsite.place_of(c)
     let (user, bad_user) = ddd.crypt.secret_setting("DDD_WEBDAV_USER")
     let (password, bad_password) = ddd.crypt.secret_setting("DDD_WEBDAV_PASSWORD")
     let dav = ddd.webdav.place_of(std.sys.Env.var("DDD_WEBDAV_URL") ?? "", user, password, ca_file)
@@ -125,6 +133,10 @@ pub fn Place.from_env(ca_file: str) -> Place needs { std.sys.Env, std.sys.Fs } {
         p.is_set = true
         p.error = if bad_id.is_empty() { bad_secret } else { bad_id }
     }
+    if folder.is_set {
+        if p.is_set || dav.is_set { folder.error = "Both an offsite folder (${c.offsite_dir}) and ${if p.is_set { "an S3 bucket (DDD_S3_…)" } else { "a WebDAV folder (DDD_WEBDAV_…)" }} are set. Use only one" }
+        return folder
+    }
     if !dav.is_set { return p }
     if p.is_set { dav.error = "Both an S3 bucket (DDD_S3_…) and a WebDAV folder (DDD_WEBDAV_…) are set. Use only one" }
     dav
@@ -132,8 +144,18 @@ pub fn Place.from_env(ca_file: str) -> Place needs { std.sys.Env, std.sys.Fs } {
 
 pub fn Place.usable(p: Place) -> bool { p.is_set && p.error.is_empty() }
 
+/// "folder", "webdav" or "s3"
+pub fn Place.kind(p: Place) -> str { if p.folder { "folder" } else if p.dav { "webdav" } else { "s3" } }
+
+/// Is a file sent as a whole, under another name until all of it is there?
+fn Place.is_whole(p: Place) -> bool { p.folder || p.dav }
+
+/// Who has the copies, for an error text.
+fn Place.keeper(p: Place) -> str { if p.folder { p.folder_path.clone() } else { p.address.host.clone() } }
+
 /// What the user sees of it.
-pub fn Place.label(p: Place) -> str { if p.is_set && p.dav { return "${p.address.host_header()}${p.address.path}/" }
+pub fn Place.label(p: Place) -> str { if p.folder { return if p.is_set { "${p.folder_path}/" } else { "" } }
+    if p.is_set && p.dav { return "${p.address.host_header()}${p.address.path}/" }
     if p.is_set { "${p.address.host_header()}/${p.bucket}/${p.prefix}" } else { "" } }
 
 // ---------------------------------------------------------------- MD5, which S3 asks for in locked buckets
@@ -395,6 +417,7 @@ pub fn tag(xml: str, name: str) -> str {
 /// What went wrong, and whether it stays wrong until somebody changes something.
 pub fn trouble(a: ddd.outbound.Answer, p: Place) -> (str, bool) {
     if p.dav { return ddd.webdav.trouble(a, p) }
+    if p.folder { return (if a.error.is_empty() { "${p.folder_path}: the drive refuses that" } else { a.error.clone() }, a.status != 0u64) }
     if a.status == 0u64 { return (a.error.clone(), false) }
     let code = tag(a.body, "Code")
     let lasting = a.status >= 300u64 && a.status < 500u64 && a.status != 408u64 && a.status != 429u64
@@ -458,7 +481,7 @@ pub fn read_page(xml: str, prefix: str) -> Result<(Vec<Copy>, Vec<Copy>, str), s
 }
 
 pub fn load_roots(p: Place) -> (tls.TrustStore, str) needs { std.sys.Fs } {
-    if p.address.secure { ddd.outbound.load_roots(p.ca_file) } else { (tls.TrustStore.new(), "") }
+    if p.address.secure && !p.folder { ddd.outbound.load_roots(p.ca_file) } else { (tls.TrustStore.new(), "") }
 }
 
 fn go_on(_: u64) -> bool { true }
@@ -472,9 +495,9 @@ pub struct Listing {
 
 /// Every archive that is there.
 pub fn list(p: Place, roots: tls.TrustStore) -> Listing needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let l = if p.dav { ddd.webdav.list(p, roots) } else { Listing { copies: [], configs: [], error: "", lasting: false } }
+    let l = if p.dav { ddd.webdav.list(p, roots) } else if p.folder { ddd.folder_offsite.list(p) } else { Listing { copies: [], configs: [], error: "", lasting: false } }
     let next = ""
-    for _ in 0u64..(if p.dav { 0u64 } else { 1000u64 }) {
+    for _ in 0u64..(if p.is_whole() { 0u64 } else { 1000u64 }) {
         let q = Vec.new<(str, str)>()
         if !next.is_empty() { q.push(("continuation-token", next.clone())) }
         q.push(("delimiter", "/"))
@@ -498,6 +521,7 @@ pub fn list(p: Place, roots: tls.TrustStore) -> Listing needs { std.sys.Net, std
         if next.is_empty() { break }
     }
     // Half a list must not pass for the whole: what is missing in it would be copied again.
+    if !l.error.is_empty() { return l }
     if !next.is_empty() { l.error = "${p.address.host}: there are too many files below '${p.prefix}'. Give DDD a folder of its own"; return l }
     l.copies.sort_by { (a: Copy, b: Copy) -> std.Ordering => b.epoch.cmp(a.epoch) }
     l.configs.sort_by { (a: Copy, b: Copy) -> std.Ordering => b.epoch.cmp(a.epoch) }
@@ -506,8 +530,8 @@ pub fn list(p: Place, roots: tls.TrustStore) -> Listing needs { std.sys.Net, std
 
 // ---------------------------------------------------------------- what to do next
 
-pub fn load_memory(backup_dir: str, p: Place) -> Memory needs { std.sys.Fs } {
-    let m = try { std.json.decode<Memory>(std.sys.Fs.read_text("${backup_dir}/.ddd/offsite.json")?)? } catch { _ => Memory {} }
+pub fn load_memory(data_dir: str, p: Place) -> Memory needs { std.sys.Fs } {
+    let m = try { std.json.decode<Memory>(std.sys.Fs.read_text("${data_dir}/.ddd/offsite.json")?)? } catch { _ => Memory {} }
     // Another bucket has none of it. A start is also a good moment to look again and to try again.
     if m.place != p.label() { m = Memory { place: p.label() } }
     m.looked = 0u64
@@ -644,6 +668,7 @@ pub fn problem(p: Place, m: Memory) -> str {
 /// Is there a file of this name, and how large is it?
 fn size_there(p: Place, roots: tls.TrustStore, name: str) -> Result<Option<u64>, (str, bool)> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     if p.dav { return ddd.webdav.size_there(p, roots, name) }
+    if p.folder { return ddd.folder_offsite.size_there(p, name) }
     let a = ask(p, roots, Ask { method: "HEAD", key: "${p.prefix}${name}" }, go_on)
     if a.status == 404u64 { return .Ok(.None) }
     if !a.is_ok() { return .Err(trouble(a, p)) }
@@ -684,7 +709,7 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
         if !m.half.name.is_empty() { give_up_half(p, roots, mut m) }
         // Never write over a file: with the same size it is this one, else it is not DDD's to replace.
         if settle(p, roots, mut m, it, now_s) { return }
-        if p.dav { m.half = Half { name: it.filename.clone(), size: it.size_bytes }; return }
+        if p.is_whole() { m.half = Half { name: it.filename.clone(), size: it.size_bytes }; return }
         if it.size_bytes <= WHOLE_BYTES {
             let a = ask(p, roots, Ask { method: "PUT", key: key, file: .Some(ddd.outbound.FilePart { path: it.path.clone(), from: 0u64, len: it.size_bytes }) }, go_on)
             if !a.is_ok() { upload_trouble(p, roots, mut m, it, a, now_s) } else if !settle(p, roots, mut m, it, now_s) { m.not_sent("${p.address.host} took ${it.filename} but does not have it", false, 0u64, now_s) }
@@ -697,22 +722,22 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
         return
     }
 
-    if p.dav {
+    if p.is_whole() {
         // DDD may have been stopped right after the last upload arrived.
-        if settle(p, roots, mut m, it, now_s) { ddd.webdav.remove_part(p, roots, it.filename); return }
-        let r = ddd.webdav.upload(p, roots, it.path, it.filename, it.size_bytes, tell)
+        if settle(p, roots, mut m, it, now_s) { remove_part(p, roots, it.filename); return }
+        let r = if p.folder { ddd.folder_offsite.upload(p, it.path, it.filename, tell) } else { ddd.webdav.upload(p, roots, it.path, it.filename, it.size_bytes, tell) }
         if r.why == "stopped" { return } // the archive was deleted here
         if !r.why.is_empty() {
             if r.status == 413u64 || (r.unreadable && (try { std.sys.Fs.exists(it.path)? } catch { _ => true })) {
-                ddd.webdav.remove_part(p, roots, it.filename)
+                remove_part(p, roots, it.filename)
                 m.refuse(it.filename, r.why)
             } else {
                 // Its beginning is gone from there, so another archive may have its turn.
                 if r.status == 507u64 { m.half = Half {} }
                 m.not_sent(r.why, r.lasting, r.status, now_s)
             }
-        } else if !settle(p, roots, mut m, it, now_s) { m.not_sent("${p.address.host} took ${it.filename} but does not have it", false, 0u64, now_s) }
-        else if m.refuses(it.filename) { ddd.webdav.remove_part(p, roots, it.filename) }
+        } else if !settle(p, roots, mut m, it, now_s) { m.not_sent("${p.keeper()} took ${it.filename} but does not have it", false, 0u64, now_s) }
+        else if m.refuses(it.filename) { remove_part(p, roots, it.filename) }
         return
     }
 
@@ -753,10 +778,14 @@ pub fn advance(p: Place, roots: tls.TrustStore, mut m: Memory, it: ddd.orchestra
     m.not_sent(if bad { why } else { "${p.address.host} took ${it.filename} but does not have it" }, false, 0u64, now_s)
 }
 
+fn remove_part(p: Place, roots: tls.TrustStore, name: str) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if p.folder { ddd.folder_offsite.remove_part(p, name) } else { ddd.webdav.remove_part(p, roots, name) }
+}
+
 /// Tell the service that the rest of an upload will not come, so that it does not keep (and charge for) the parts.
 pub fn give_up_half(p: Place, roots: tls.TrustStore, mut m: Memory) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    if p.dav {
-        ddd.webdav.remove_part(p, roots, m.half.name)
+    if p.is_whole() {
+        remove_part(p, roots, m.half.name)
         m.half = Half {}
         return
     }
@@ -796,7 +825,7 @@ pub fn next_deletion(m: Memory) -> str {
 
 /// Delete one copy. Returns why it stays there, for good, or an empty text.
 pub fn delete_copy(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, now_s: u64) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let a = if p.dav { ddd.webdav.remove(p, roots, name) } else { ask(p, roots, Ask { method: "DELETE", key: "${p.prefix}${name}" }, go_on) }
+    let a = if p.dav { ddd.webdav.remove(p, roots, name) } else if p.folder { ddd.folder_offsite.remove(p, name) } else { ask(p, roots, Ask { method: "DELETE", key: "${p.prefix}${name}" }, go_on) }
     let refused = a.status == 403u64 || a.status == 400u64 || a.status == 405u64 || a.status == 409u64
     if !a.is_ok() && a.status != 404u64 && !refused {
         let (why, lasting) = trouble(a, p)
@@ -804,7 +833,7 @@ pub fn delete_copy(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, no
         return ""
     }
     m.to_delete.retain { (n: str) -> bool => n != name }
-    if refused { return if p.dav { "The server keeps it" } else { "The bucket keeps it" } }
+    if refused { return if p.dav { "The server keeps it" } else if p.folder { "The drive keeps it" } else { "The bucket keeps it" } }
     m.copies.retain { (c: Copy) -> bool => c.name != name }
     m.configs.retain { (c: Copy) -> bool => c.name != name }
     m.own_configs.retain { (n: str) -> bool => n != name }
@@ -842,7 +871,7 @@ pub fn send_config(p: Place, roots: tls.TrustStore, mut m: Memory, name: str, te
         .Ok(.Some(_)) => return,
         .Ok(.None) => (),
     }
-    let (why, lasting) = if p.dav { ddd.webdav.send_text(p, roots, name, text) } else {
+    let (why, lasting) = if p.dav { ddd.webdav.send_text(p, roots, name, text) } else if p.folder { (ddd.folder_offsite.send_text(p, name, text), false) } else {
         let a = ask(p, roots, Ask { method: "PUT", key: "${p.prefix}${name}", body: text.clone() }, go_on)
         if a.is_ok() { ("", false) } else { trouble(a, p) }
     }
@@ -860,6 +889,7 @@ pub fn read_config(p: Place, name: str) -> Result<str, str> needs { std.sys.Net,
     if !p.usable() { return .Err(if p.is_set { p.error.clone() } else { "No offsite storage is set" }) }
     let (roots, why) = load_roots(p)
     if !why.is_empty() { return .Err(why) }
+    if p.folder { return ddd.folder_offsite.read_text(p, name) }
     let a = if p.dav { ddd.webdav.read(p, roots, name, 0u64, "", go_on) } else { ask(p, roots, Ask { method: "GET", key: "${p.prefix}${name}" }, go_on) }
     if !a.is_ok() { return .Err(trouble(a, p).0) }
     .Ok(a.body.clone())
@@ -891,14 +921,9 @@ pub fn needed_for(name: str, copies: Vec<Copy>, here: Vec<str>) -> Result<Vec<Co
     .Ok(move out)
 }
 
-/// Bring one archive into the backup folder. `tell` hears how much is there, and answers whether to go on.
-pub fn fetch(p: Place, roots: tls.TrustStore, backup_dir: str, c: Copy, tell: |u64| -> bool) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, ddd.posix.PosixPerm } {
-    if !ddd.posix.is_archive_name(c.name) { return "'${c.name}' is not the name of an archive" }
-    let path = "${backup_dir}/${c.name}"
-    if try { std.sys.Fs.exists(path)? } catch { _ => true } { return "${c.name} is already in the backup folder" }
-    let work = ddd.restore.begin_work(backup_dir)
-    defer ddd.restore.end_turn(work)
-    let tmp = "${path}.offsite_${std.perf.now_ns()}.tmp"
+/// Write one archive into the file `tmp`. Returns why that did not work.
+fn download(p: Place, roots: tls.TrustStore, c: Copy, tmp: str, tell: |u64| -> bool) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if p.folder { return ddd.folder_offsite.read(p, c.name, tmp, { (n: u64) -> bool => tell(n) }) }
     let at: u64 = 0u64
     let err = ""
     let tries: u64 = 0u64
@@ -924,6 +949,18 @@ pub fn fetch(p: Place, roots: tls.TrustStore, backup_dir: str, c: Copy, tell: |u
         if tries >= 5u64 { break }
         std.sys.Clock.sleep(std.time.seconds((tries * 3u64).to_i64()))
     }
+    err
+}
+
+/// Bring one archive into the backup folder. `tell` hears how much is there, and answers whether to go on.
+pub fn fetch(p: Place, roots: tls.TrustStore, dirs: ddd.storage.Dirs, c: Copy, tell: |u64| -> bool) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, ddd.posix.PosixPerm } {
+    if !ddd.posix.is_archive_name(c.name) { return "'${c.name}' is not the name of an archive" }
+    let path = "${dirs.backup}/${c.name}"
+    if try { std.sys.Fs.exists(path)? } catch { _ => true } { return "${c.name} is already in the backup folder" }
+    let work = ddd.restore.begin_work(dirs.data)
+    defer ddd.restore.end_turn(work)
+    let tmp = "${dirs.staging}/${c.name}.offsite_${std.perf.now_ns()}.tmp"
+    let err = download(p, roots, c, tmp, { (n: u64) -> bool => tell(n) })
     if err.is_empty() {
         let size = try { std.sys.Fs.stat(tmp)?.len } catch { _ => 0u64 }
         if size != c.size { err = "${c.name} arrived with ${size} bytes instead of ${c.size}" }
@@ -931,14 +968,16 @@ pub fn fetch(p: Place, roots: tls.TrustStore, backup_dir: str, c: Copy, tell: |u
     if err.is_empty() {
         // Lists go by the time of the file, so that must be the time of the backup.
         if c.epoch > 0u64 { ddd.posix.set_mtime(tmp, c.epoch) }
-        if !ddd.orchestrator.install_new(tmp, path) { err = if try { std.sys.Fs.exists(path)? } catch { _ => false } { "${c.name} is already in the backup folder" } else { "${path} cannot be written" } }
+        let size = c.size
+        let why = ddd.orchestrator.deliver_archive(tmp, path, { (_: u64, _: u64) -> bool => tell(size) })
+        err = if why.is_empty() || why == "stopped" { why } else if try { std.sys.Fs.exists(path)? } catch { _ => false } { "${c.name} is already in the backup folder" } else { "${path} cannot be written: ${why}" }
     }
     if !err.is_empty() { let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () } }
     err
 }
 
 /// The archive and the full backup it builds on, into the backup folder. Returns what came, and what went wrong.
-pub fn bring_back(p: Place, backup_dir: str, name: str, tell: |u64, u64| -> bool) -> (Vec<str>, str) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, ddd.posix.PosixPerm } {
+pub fn bring_back(p: Place, dirs: ddd.storage.Dirs, name: str, tell: |u64, u64| -> bool) -> (Vec<str>, str) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, ddd.posix.PosixPerm } {
     let got = Vec.new<str>()
     if !p.usable() { return (move got, if p.is_set { p.error.clone() } else { "No offsite storage is set" }) }
     let (roots, why) = load_roots(p)
@@ -946,21 +985,21 @@ pub fn bring_back(p: Place, backup_dir: str, name: str, tell: |u64, u64| -> bool
     let l = list(p, roots)
     if !l.error.is_empty() { return (move got, l.error) }
     let here = Vec.new<str>()
-    for it in ddd.orchestrator.list_backup_archives(backup_dir) { here.push(it.filename.clone()) }
+    for it in ddd.orchestrator.list_backup_archives(dirs.backup) { here.push(it.filename.clone()) }
     if here.contains(name) { return (move got, "${name} is already in the backup folder") }
     let todo = match needed_for(name, l.copies, here) { .Ok(v) => move v, .Err(e) => return (move got, e) }
     let all: u64 = 0u64
     for c in todo { all = all + c.size }
     // What came back is only safe from the rules of its job once that is noted, together with what was noted before.
-    if ddd.state.read_brought_back(backup_dir) is .Err(u) { return (move got, u.why.clone()) }
+    if ddd.state.read_brought_back(dirs.data) is .Err(u) { return (move got, u.why.clone()) }
     let done: u64 = 0u64
     for c in todo {
         let from = done
-        let err = fetch(p, roots, backup_dir, c, { (n: u64) -> bool => tell(from + n, all) })
+        let err = fetch(p, roots, dirs, c, { (n: u64) -> bool => tell(from + n, all) })
         if !err.is_empty() { return (move got, err) }
         got.push(c.name.clone())
         // It is the user's now: the job that once made it does not delete it again.
-        let noted = match ddd.state.read_brought_back(backup_dir) { .Ok(kept) => { let all = kept.clone(); all.insert(c.name.clone(), "1"); ddd.state.save_brought_back(backup_dir, all) }, .Err(_) => false }
+        let noted = match ddd.state.read_brought_back(dirs.data) { .Ok(kept) => { let all = kept.clone(); all.insert(c.name.clone(), "1"); ddd.state.save_brought_back(dirs, all) }, .Err(_) => false }
         if !noted { return (move got, "${c.name} is back, but that could not be noted. The rules of the job that made it may delete it again") }
         done = done + c.size
     }

@@ -65,8 +65,8 @@ pub fn in_registry(sock_path: str, reference: str) -> str needs { std.sys.Net, s
 pub fn file_name_for(image: str) -> str { ddd.posix.hex_encode_32(std.crypto.sha256(std.bytes.of_str(image).view_of())) }
 
 /// The same, remembered for 30 days: each question counts towards the registry's limit on downloads.
-fn in_registry_remembered(sock_path: str, backup_dir: str, digest: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let dir = "${backup_dir}/.ddd/registry"
+fn in_registry_remembered(sock_path: str, data_dir: str, digest: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let dir = "${data_dir}/.ddd/registry"
     let note = "${dir}/${file_name_for(digest)}"
     let seen = try { (std.sys.Fs.stat(note)?.modified.ns / 1000000000i64).to_u64() } catch { std.sys.IoError { .. } => 0u64 }
     if seen > 0u64 && seen + 2592000u64 > ddd.posix.now_epoch_secs() { return "yes" }
@@ -89,7 +89,7 @@ pub struct Kept {
 /// "never". Services of one stack can share an image: `claim_dir` makes sure only the first one carries it.
 pub fn keep(
     sock_path: str,
-    backup_dir: str,
+    data_dir: str,
     image: str,
     image_id: str,
     fingerprint: str,
@@ -102,7 +102,7 @@ pub fn keep(
     let k = Kept { dir: "", fingerprint: fingerprint.clone(), warning: "", failed: false }
     if image_id.is_empty() { return k }
     if mode != "always" {
-        let state = if digest.is_empty() { "no" } else { in_registry_remembered(sock_path, backup_dir, digest) }
+        let state = if digest.is_empty() { "no" } else { in_registry_remembered(sock_path, data_dir, digest) }
         if state == "yes" { return k }
         if mode == "never" {
             if state == "no" { k.warning = "The image '${image}' is on this computer only and, as you chose, not in the backup. Without it the container cannot be restored elsewhere" }

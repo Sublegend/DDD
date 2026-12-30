@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Cases that seldom happen and must not cost a backup: a full disk, a drive that goes away while DDD runs, a changed
 encryption key, newer MySQL and MariaDB servers, databases whose dump does not have everything, containers that somebody
-starts in the middle of their backup, and the image for ARM.
+starts in the middle of their backup, folders of DDD on several drives, and the image for ARM.
 
 Each case has a throwaway Docker host of its own (`ddd-edge-<case>`), and they run side by side.
 
     docker build -t ddd:drill -f blood/Dockerfile blood
     python blood/drill/edge_checks.py [disk target_disk drive key mysql80 mysql84 mariadb11 arm64 held lone_file deep one_login
-                                       postgres_tls standalone_mongo locked_tables]
+                                       postgres_tls standalone_mongo locked_tables split upgrade]
 
 `arm64` needs an image for ARM (DDD_ARM_IMAGE, otherwise ddd:drill-arm64) and a computer that can run it, also emulated.
 """
@@ -70,9 +70,13 @@ class Host:
         return sh("docker", "exec", "-i", self.name, "docker", *args, check=check, inp=inp)
 
     def ddd(self, *more, backups="ddd_backups"):
+        self.start("-v", f"{backups}:/backups", *more)
+
+    def start(self, *more):
+        """DDD with exactly these mounts, besides the socket."""
         self.docker("rm", "-f", "ddd", check=False)
         self.docker("run", "-d", "--name", "ddd", "-p", "8080:8080", "-v", "/var/run/docker.sock:/var/run/docker.sock",
-                    "-v", f"{backups}:/backups", *more, self.image)
+                    *more, self.image)
         self.up()
 
     def up(self):
@@ -613,6 +617,152 @@ def case_locked_tables(h):
     h.helpers_gone()
 
 
+def job(h, r, secs=90):
+    """The end of a job that runs in the background."""
+    now = lambda: h.api("GET", f"/api/jobs/{r['job_id']}")["job"]
+    wait("the job", lambda: now()["status"] not in ("queued", "running"), secs)
+    return now()
+
+
+def case_split(h):
+    """/data, /staging, /backups and /offsite, each on a disk of its own, and what happens when one of them goes away."""
+    offsite = lambda: h.api("GET", "/api/offsite")["offsite"]
+    h.on("mount --make-rshared /; for d in ssd nas usb; do mkdir -p /mnt/$d; mount -t tmpfs -o size=300m tmpfs /mnt/$d; done; mkdir /mnt/usb/ddd")
+    mounts = ["-v", "ddd_data:/data", "-v", "/mnt/ssd:/staging", "-v", "/mnt/nas:/backups"]
+    all_four = [*mounts, "-v", "/mnt/usb/ddd:/offsite"]
+    h.start(*all_four)
+    s = h.api("GET", "/api/status")
+    h.expect("each folder is found", [s.get(f"{n}_dir") for n in ("data", "staging", "backup", "offsite")], ["/data", "/staging", "/backups", "/offsite"])
+    h.expect("and where it comes from", [s.get(f"{n}_mount_source") for n in ("data", "staging", "backup", "offsite")], ["ddd_data", "/mnt/ssd", "/mnt/nas", "/mnt/usb/ddd"])
+    h.check("each is there, and each disk counts once", all(s.get(f"{n}_ok") for n in ("data", "staging", "backup", "offsite")) and len(s["disks"]) == 4 and s["split"], s)
+    h.app("notes", "notes")
+    h.inside("notes", "echo one > /data/f; head -c 6000000 /dev/urandom > /data/g")
+    a = h.back_up("notes")
+    h.check("a full backup", a.get("ok") and h.look(a["archive_name"]).get("ok"), a)
+    h.inside("notes", "echo two > /data/f")
+    b = h.back_up("notes", style="changes")
+    h.check("a small one builds on it", b.get("ok") and b.get("base") == a["archive_name"] and h.look(b["archive_name"]).get("ok"), b)
+    st = h.api("POST", "/api/backup/stack?sync=1", {"stack": "one", "containers": ["notes"]})
+    h.check("a stack", st.get("ok") and h.look(st["archive_name"]).get("ok"), st)
+    names = {a["archive_name"], b["archive_name"], st["archive_name"]}
+    h.check("both are in the list", {x["filename"] for x in h.api("GET", "/api/backups")["archives"]} == names, h.api("GET", "/api/backups"))
+    h.expect("the backup folder holds nothing else", set(h.on("ls -A /mnt/nas").split()) - {"README.txt", ".ddd-mount-ok", "ddd-config.json"}, names)
+    h.expect("and nothing is left in staging", h.on("find /mnt/ssd -type f ! -name .ddd-mount-ok"), "")
+    r = h.api("GET", f"/api/backups/{b['archive_name']}/files?folder=data/volumes/data")
+    h.check("browse", {"f", "g"} <= {i["name"] for i in r.get("items", [])}, r)
+    x = h.api("POST", "/api/restore/files?wait=true", {"archive_filename": a["archive_name"], "paths": ["data/volumes/data/f"], "overwrite": True})
+    h.check("a single file goes back", h.inside("notes", "cat /data/f") == "one", x)
+    r = h.restore(b["archive_name"])
+    h.check("the small one is restored", r.get("ok") and h.inside("notes", "cat /data/f; wc -c < /data/g").split() == ["two", "6000000"], r)
+    r = h.back_up("ddd")
+    h.check("DDD's own folders are in no backup", not h.on("docker run --rm -v /mnt/nas:/b alpine:3.19 sh -c 'for f in /b/ddd_*.tar.gz; do [ -e $f ] && tar tzf $f; done' | grep '^data/.*tar.gz' || true"), r)
+    j = h.api("POST", "/api/schedules", {"id": "", "name": "Nightly", "target_kind": "all", "schedule": "0 3 * * *", "keep_last": 3})
+    h.check("a job is saved", j.get("ok"), j)
+    wait("the settings beside the backups", lambda: "Nightly" in h.on("cat /mnt/nas/ddd-config.json"), 20)
+    h.check("a copy of the settings is with the backups", True)
+
+    wait("the copies", lambda: not offsite().get("waiting"), 60)
+    o = offsite()
+    h.check("every backup is on the other drive", o.get("kind") == "folder" and names <= set(h.on("ls /mnt/usb/ddd").split()), (o, h.on("ls -la /mnt/usb/ddd")))
+    h.expect("and they are the same", h.on("cd /mnt/nas; for f in notes_*; do cmp $f /mnt/usb/ddd/$f || echo $f; done"), "")
+    for n in (b["archive_name"], a["archive_name"]):
+        h.api("DELETE", f"/api/backups/{n}")
+    h.expect("both are gone here", h.on("ls /mnt/nas | grep -c '^notes_' || true"), "0")
+    r = job(h, h.api("POST", "/api/offsite/fetch", {"archive_filename": b["archive_name"]}))
+    h.check("the small one comes back with the full one", r.get("status") == "done" and {a["archive_name"], b["archive_name"]} <= set(h.on("ls /mnt/nas").split()), r)
+    h.inside("notes", "echo three > /data/f")
+    r = h.restore(b["archive_name"])
+    h.check("and is restored", r.get("ok") and h.inside("notes", "cat /data/f") == "two", r)
+
+    # Killed in the middle, with files in both places
+    h.docker("kill", "ddd")
+    h.on("mkdir -p /mnt/ssd/.staging_x; echo x > /mnt/ssd/.staging_x/dump; echo half > /mnt/nas/web_1700000000.tar.gz.tmp")
+    h.docker("start", "ddd")
+    h.up()
+    h.expect("a start clears what was cut off", h.on("find /mnt/ssd /mnt/nas -name '*.tmp' -o -name dump"), "")
+
+    # The drive with the backups is not there at the start
+    h.docker("stop", "ddd")
+    h.on("mkdir -p /mnt/.keep; mount --bind /mnt/nas /mnt/.keep; umount /mnt/nas")
+    h.docker("start", "ddd")
+    h.up()
+    s = h.api("GET", "/api/status")
+    h.check("without the backups the page is there and says so", s["data_ok"] and not s["backup_ok"] and s["backups_ok"] is False, s)
+    r = h.back_up("notes")
+    h.check("no backup is made", not r.get("ok") and "not mounted" in r.get("error", ""), r)
+    r = h.api("POST", "/api/schedules", {"id": "", "name": "Weekly", "target_kind": "all", "schedule": "7d", "keep_last": 3})
+    h.check("jobs can still be changed", r.get("ok") and {x["name"] for x in h.api("GET", "/api/schedules")["schedules"]} == {"Nightly", "Weekly"}, r)
+    h.expect("nothing is on the computer's own disk", h.on("find /mnt/nas -type f"), "")
+    h.docker("stop", "ddd")
+    h.on("mount --bind /mnt/.keep /mnt/nas")
+    h.docker("start", "ddd")
+    h.up()
+    r = h.back_up("notes")
+    h.check("with the drive it goes on", r.get("ok") and h.api("GET", "/api/status")["backup_ok"], r)
+
+    # The other drive comes and goes while DDD runs. The folder above it is mounted, so that DDD sees that.
+    h.start(*mounts, "-v", "/mnt:/mnt:rslave", "-e", "DDD_OFFSITE_DIR=/mnt/usb/ddd")
+    wait("the copies", lambda: not offsite().get("waiting"), 60)
+    h.check("the same drive under another path is used", offsite().get("kind") == "folder", offsite())
+    h.on("mkdir -p /srv/usb; mount --bind /mnt/usb /srv/usb; umount /mnt/usb")
+    late = h.back_up("notes")
+    h.check("a backup while it is away", late.get("ok"), late)
+    h.api("POST", "/api/offsite/check")
+    wait("a word about it", lambda: "not mounted" in json.dumps(offsite()), 60)
+    h.expect("nothing is written in its place", h.on("find /mnt/usb -type f"), "")
+    h.on("mount --bind /srv/usb /mnt/usb")
+    wait("the copy, without a word from anyone", lambda: late["archive_name"] in h.on("ls /mnt/usb/ddd").split(), 150)
+    h.check("copying goes on by itself when it is back", True)
+
+    h.start(*mounts, "-v", "/mnt/nas:/offsite")
+    r = offsite()
+    h.check("the backup folder is no second drive", r.get("problem") and "/offsite" in json.dumps(r), r)
+    h.helpers_gone()
+
+
+def case_upgrade(h):
+    """From one folder for everything to several."""
+    h.ddd()
+    h.app("notes", "notes")
+    h.inside("notes", "echo one > /data/f")
+    a = h.back_up("notes")
+    j = h.api("POST", "/api/schedules", {"id": "", "name": "Nightly", "target_kind": "all", "schedule": "0 3 * * *", "keep_last": 3})
+    h.check("a backup and a job, all in /backups", a.get("ok") and j.get("ok"), (a, j))
+    s = h.api("GET", "/api/status")
+    h.expect("one folder for everything", {s["data_dir"], s["staging_dir"], s["backup_dir"]}, {"/backups"})
+    vol = lambda v, script: h.docker("run", "--rm", "-v", f"{v}:/v", "alpine:3.19", "sh", "-c", script)
+    h.check("and nothing new in it", "/v/.ddd/" in vol("ddd_backups", "find /v -path '*schedules*'") and not vol("ddd_backups", "ls -A /v | grep -E 'staging|ddd-config|migrated' || true"))
+    jobs = lambda: [x["name"] for x in h.api("GET", "/api/schedules")["schedules"]]
+    archives = lambda: {x["filename"] for x in h.api("GET", "/api/backups?refresh=1")["archives"]}
+
+    h.start("-v", "ddd_data:/data", "-v", "ddd_backups:/backups")
+    h.expect("with /data, the job is still there", jobs(), ["Nightly"])
+    h.expect("and the backup", archives(), {a["archive_name"]})
+    h.check("the old settings are kept aside", vol("ddd_backups", "ls -A /v | grep ddd") .split().count(".ddd.migrated") == 1 and ".ddd" not in vol("ddd_backups", "ls -A /v").split(), vol("ddd_backups", "ls -A /v"))
+    h.start("-v", "ddd_data:/data", "-v", "ddd_backups:/backups")
+    h.expect("a second start changes nothing", (jobs(), archives()), (["Nightly"], {a["archive_name"]}))
+
+    # The same volume in the new place
+    vol("ddd_backups", "mv /v/.ddd.migrated /v/.ddd")
+    h.start("-v", "ddd_backups:/data")
+    h.expect("the old volume at /data has everything", (jobs(), archives()), (["Nightly"], {a["archive_name"]}))
+    h.expect("the backup has moved", vol("ddd_backups", "ls /v/backups | grep notes"), a["archive_name"])
+    b = h.back_up("notes")
+    h.check("and it works", b.get("ok") and h.look(b["archive_name"]).get("ok") and h.restore(a["archive_name"]).get("ok"), b)
+
+    # Another disk for the backups. The older ones stay until somebody asks.
+    h.on("mkdir -p /srv/nas; mount -t tmpfs -o size=200m tmpfs /srv/nas")
+    h.start("-v", "ddd_backups:/data", "-v", "/srv/nas:/backups")
+    s = h.api("GET", "/api/status")
+    h.check("backups on the old disk are counted, not moved", s["leftovers"]["count"] == 2 and s["leftovers"]["bytes"] > 0 and archives() == set(), s["leftovers"])
+    r = job(h, h.api("POST", "/api/storage/move-leftovers"))
+    h.check("they move when asked", archives() == {a["archive_name"], b["archive_name"]} and h.api("GET", "/api/status")["leftovers"]["count"] == 0, r)
+    h.expect("none is there twice", vol("ddd_backups", "ls /v/backups | grep -c notes || true"), "0")
+    h.check("and they are whole", all(h.look(n).get("ok") for n in (a["archive_name"], b["archive_name"])))
+    h.expect("the job is still there", jobs(), ["Nightly"])
+    h.helpers_gone()
+
+
 CASES = {
     "disk": (case_disk, []),
     "target_disk": (case_target_disk, []),
@@ -629,6 +779,8 @@ CASES = {
     "postgres_tls": (case_postgres_tls, ["postgres:16-alpine"]),
     "standalone_mongo": (case_standalone_mongo, ["mongo:7"]),
     "locked_tables": (case_locked_tables, ["mariadb:11"]),
+    "split": (case_split, []),
+    "upgrade": (case_upgrade, []),
 }
 
 

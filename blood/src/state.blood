@@ -203,8 +203,8 @@ pub struct AppState {
     offsite_sent: u64,    // how much of a file has gone out that is sent as a whole
     made: Tally,
     transfers: u64,       // uploads and downloads in progress
-    not_loaded: bool,     // the backup folder was not mounted when DDD started, so nothing here comes from it
-    expect_marker: bool,  // the backup folder must hold the marker file, see `mount_guard`
+    not_loaded: bool,     // that folder was not mounted when DDD started, so nothing here comes from it
+    expect_marker: bool,  // the folder with what DDD knows must hold the marker file, see `mount_guard`
     put_off: Option<Vec<str>>, // someone was at work in the backup folder when DDD started: what may be left over, for later
     owed: Vec<ddd.hooks.Owed>, // commands that backups still owe which were cut off
     stopping: bool, // DDD was told to stop, so nothing new begins
@@ -213,6 +213,8 @@ pub struct AppState {
     looking: u64, // requests that have a container look at something right now, see `take_turn` in `server.blood`
     mount_sizes: Map<str, str>, // short-lived cache: target -> "<epoch>\n<json>"
     making: Vec<str>, // "container:<name>" | "stack:<name>" that jobs back up right now, see `held_back`
+    archives: ddd.storage.Listed, // what is in the backup folder
+    backups_away: bool, // the drive with the archives was missing at the start, so nobody has tidied up there yet
     unread: Vec<str>, // files in `.ddd` that are there and could not be read, so what is here must not replace them
 }
 
@@ -251,63 +253,65 @@ pub fn AppState.empty() -> AppState {
         looking: 0u64,
         mount_sizes: Map.new<str, str>(),
         making: [],
+        archives: ddd.storage.Listed {},
+        backups_away: false,
         unread: [],
     }
 }
 
 /// Without its drive the backup folder is one on the computer's own disk. Then everything stays in memory, and is
 /// saved with the next change after the drive is back.
-pub fn AppState.can_save(st: AppState, backup_dir: str) -> bool needs { std.sys.Fs } {
-    ddd.mount_guard.problem(ddd.docker_api.SelfMountConfig { backup_dir: backup_dir.clone(), expect_marker: st.expect_marker }).is_empty()
+pub fn AppState.can_save(st: AppState, data_dir: str) -> bool needs { std.sys.Fs } {
+    !st.not_loaded && ddd.mount_guard.problem(ddd.docker_api.SelfMountConfig { backup_dir: data_dir.clone(), expect_marker: st.expect_marker }).is_empty()
 }
 
 /// The same for one file in `.ddd`: what is in memory may only take its place when that began with what the file held.
-pub fn AppState.may_save(st: AppState, backup_dir: str, file: str) -> bool needs { std.sys.Fs } { !st.unread.contains(file) && st.can_save(backup_dir) }
+pub fn AppState.may_save(st: AppState, data_dir: str, file: str) -> bool needs { std.sys.Fs } { !st.unread.contains(file) && st.can_save(data_dir) }
 
 /// Read one of the files that memory stands for. One that cannot be read now is noted in `unread` and tried again later.
-fn load_one(mut st: AppState, backup_dir: str, file: str) needs { std.sys.Fs } {
+fn load_one(mut st: AppState, data_dir: str, file: str) needs { std.sys.Fs } {
     let failed: Option<Unread> = .None
     if file == SCHEDULES {
-        match read_schedules(backup_dir) { .Ok(v) => { st.schedules = v.clone() }, .Err(u) => { failed = .Some(u.clone()) } }
-        if fail_interrupted_runs(mut st.schedules) { let _ = save_schedules(backup_dir, st.schedules) }
+        match read_schedules(data_dir) { .Ok(v) => { st.schedules = v.clone() }, .Err(u) => { failed = .Some(u.clone()) } }
+        if fail_interrupted_runs(mut st.schedules) { let _ = save_schedules(data_dir, st.schedules) }
     }
-    if file == SETTINGS { match read_settings(backup_dir) { .Ok(v) => { st.settings = v.clone() }, .Err(u) => { failed = .Some(u.clone()) } } }
-    if file == MADE_BY { match read_archive_notes(backup_dir, MADE_BY) { .Ok(v) => adopt_notes(mut st.made_by, v), .Err(u) => { failed = .Some(u.clone()) } } }
-    if file == STAYS_HERE { match read_archive_notes(backup_dir, STAYS_HERE) { .Ok(v) => adopt_notes(mut st.stays_here, v), .Err(u) => { failed = .Some(u.clone()) } } }
-    if file == CHECKS { match read_checks(backup_dir) { .Ok(v) => adopt_notes(mut st.verified, v), .Err(u) => { failed = .Some(u.clone()) } } }
+    if file == SETTINGS { match read_settings(data_dir) { .Ok(v) => { st.settings = v.clone() }, .Err(u) => { failed = .Some(u.clone()) } } }
+    if file == MADE_BY { match read_archive_notes(data_dir, MADE_BY) { .Ok(v) => adopt_notes(mut st.made_by, v), .Err(u) => { failed = .Some(u.clone()) } } }
+    if file == STAYS_HERE { match read_archive_notes(data_dir, STAYS_HERE) { .Ok(v) => adopt_notes(mut st.stays_here, v), .Err(u) => { failed = .Some(u.clone()) } } }
+    if file == CHECKS { match read_checks(data_dir) { .Ok(v) => adopt_notes(mut st.verified, v), .Err(u) => { failed = .Some(u.clone()) } } }
     // Damaged jobs and settings are safe under another name, and somebody enters them anew.
     if failed is .Some(u) { if !u.aside || is_irreplaceable(file) { st.unread.push(file.clone()) } }
 }
 
 /// Try again what could not be read before.
-pub fn load_unread(mut st: AppState, backup_dir: str) needs { std.sys.Fs } {
+pub fn load_unread(mut st: AppState, dirs: ddd.storage.Dirs) needs { std.sys.Fs } {
     if st.unread.is_empty() { return }
     let before = std.mem.take(mut st.unread)
-    for file in before { load_one(mut st, backup_dir, file) }
+    for file in before { load_one(mut st, dirs.data, file) }
     // What was noted meanwhile is only in memory.
-    if before.contains(MADE_BY) && st.may_save(backup_dir, MADE_BY) { let _ = save_made_by(backup_dir, st.made_by) }
-    if before.contains(CHECKS) && st.may_save(backup_dir, CHECKS) { let _ = save_checks(backup_dir, st.verified) }
-    if before.contains(STAYS_HERE) && st.may_save(backup_dir, STAYS_HERE) { let _ = save_archive_notes(backup_dir, STAYS_HERE, st.stays_here) }
-    let _ = st.note_home(backup_dir)
+    if before.contains(MADE_BY) && st.may_save(dirs.data, MADE_BY) { let _ = save_made_by(dirs, st.made_by) }
+    if before.contains(CHECKS) && st.may_save(dirs.data, CHECKS) { let _ = save_checks(dirs, st.verified) }
+    if before.contains(STAYS_HERE) && st.may_save(dirs.data, STAYS_HERE) { let _ = save_archive_notes(dirs, STAYS_HERE, st.stays_here) }
+    let _ = st.note_home(dirs)
 }
 
 /// Read everything that is kept in the backup folder.
-pub fn load_saved(mut st: AppState, backup_dir: str) needs { std.sys.Fs } {
+pub fn load_saved(mut st: AppState, dirs: ddd.storage.Dirs) needs { std.sys.Fs } {
     st.unread = []
     st.made_by = Map.new<str, str>()
     st.stays_here = Map.new<str, str>()
     st.verified = Map.new<str, str>()
-    for file in [SCHEDULES, SETTINGS, MADE_BY, CHECKS, STAYS_HERE] { load_one(mut st, backup_dir, file) }
-    st.history = load_history(backup_dir)
-    st.audit = load_audit(backup_dir)
-    st.scope_cache = load_scopes(backup_dir)
-    st.drills = load_drills(backup_dir)
-    st.job_titles = load_job_titles(backup_dir)
-    let _ = st.note_home(backup_dir)
+    for file in [SCHEDULES, SETTINGS, MADE_BY, CHECKS, STAYS_HERE] { load_one(mut st, dirs.data, file) }
+    st.history = load_history(dirs.data)
+    st.audit = load_audit(dirs.data)
+    st.scope_cache = load_scopes(dirs.data)
+    st.drills = load_drills(dirs.data)
+    st.job_titles = load_job_titles(dirs.data)
+    let _ = st.note_home(dirs)
 }
 
-pub fn save_offsite(backup_dir: str, m: ddd.offsite.Memory) -> bool needs { std.sys.Fs } {
-    let dir = ensure_meta_dir(backup_dir)
+pub fn save_offsite(data_dir: str, m: ddd.offsite.Memory) -> bool needs { std.sys.Fs } {
+    let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/offsite.json", std.json.encode(m))
 }
 
@@ -353,10 +357,10 @@ pub fn AppState.home_unknown(st: AppState) -> str {
 
 /// Note a new archive of a job that kept its backups here when it began. The job may be gone by now, and only one that
 /// is there and says otherwise may have it copied.
-pub fn AppState.note_local(mut st: AppState, backup_dir: str, filename: str, schedule_id: str) needs { std.sys.Fs } {
+pub fn AppState.note_local(mut st: AppState, dirs: ddd.storage.Dirs, filename: str, schedule_id: str) needs { std.sys.Fs } {
     for s in st.schedules { if s.id == schedule_id && s.offsite { return } }
     st.stays_here.insert(filename.clone(), "1")
-    let _ = st.may_save(backup_dir, STAYS_HERE) && save_archive_notes(backup_dir, STAYS_HERE, st.stays_here)
+    let _ = st.may_save(dirs.data, STAYS_HERE) && save_archive_notes(dirs, STAYS_HERE, st.stays_here)
 }
 
 /// Bring the notes about archives that stay here in line with the jobs there are. Returns whether anything changed.
@@ -374,7 +378,7 @@ pub fn note_who_stays(jobs: Vec<ScheduleItem>, made_by: Map<str, str>, mut stays
 
 /// Note which archives stay here, before the job that says so can go away. False when that is not safe on disk. Then
 /// memory does not claim it either, so the next call tries again.
-pub fn AppState.note_home(mut st: AppState, backup_dir: str) -> bool needs { std.sys.Fs } {
+pub fn AppState.note_home(mut st: AppState, dirs: ddd.storage.Dirs) -> bool needs { std.sys.Fs } {
     // Without knowing who made an archive, those of a job cannot be told either.
     if st.unread.contains(STAYS_HERE) || st.unread.contains(MADE_BY) {
         for s in st.schedules { if !s.offsite { return false } }
@@ -382,7 +386,7 @@ pub fn AppState.note_home(mut st: AppState, backup_dir: str) -> bool needs { std
     }
     let next = st.stays_here.clone()
     if !note_who_stays(st.schedules, st.made_by, mut next) { return true }
-    if !st.can_save(backup_dir) || !save_archive_notes(backup_dir, STAYS_HERE, next) { return false }
+    if !st.can_save(dirs.data) || !save_archive_notes(dirs, STAYS_HERE, next) { return false }
     st.stays_here = next
     true
 }
@@ -442,7 +446,7 @@ pub fn upsert_job(mut st: AppState, move job: JobRecord) {
 }
 
 // ============================================================================
-// Atomic JSON/JSONL Persistence in `<backup_dir>/.ddd/`
+// Atomic JSON/JSONL Persistence in `<data_dir>/.ddd/`
 // ============================================================================
 
 /// Every write has a file of its own until it is complete, so two at once never mix. Whoever saves something that
@@ -478,8 +482,8 @@ pub fn atomic_write_text(path: str, content: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-pub fn ensure_meta_dir(backup_dir: str) -> str needs { std.sys.Fs } {
-    let dir = "${backup_dir}/.ddd"
+pub fn ensure_meta_dir(data_dir: str) -> str needs { std.sys.Fs } {
+    let dir = "${data_dir}/.ddd"
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
     dir
 }
@@ -505,66 +509,66 @@ fn Unread.damaged(file: str) -> Unread {
 fn Unread.closed(file: str) -> Unread { Unread { why: "The file .ddd/${file} in the backup folder cannot be read", aside: false } }
 
 /// Keep a damaged file under another name, so that nothing is written over it.
-fn set_aside(backup_dir: str, file: str) -> Unread needs { std.sys.Fs } {
-    let path = "${backup_dir}/.ddd/${file}"
+fn set_aside(data_dir: str, file: str) -> Unread needs { std.sys.Fs } {
+    let path = "${data_dir}/.ddd/${file}"
     if try { std.sys.Fs.rename(path, "${path}.damaged")?; true } catch { _ => false } { Unread.damaged(file) } else { Unread.closed(file) }
 }
 
 /// The text of a file in `.ddd`, or nothing when there is none. A damaged one that was put aside still counts as not
 /// known: otherwise the second look would take it for one that was never there.
-fn read_kept(backup_dir: str, file: str) -> Result<Option<str>, Unread> needs { std.sys.Fs } {
-    let path = "${backup_dir}/.ddd/${file}"
+fn read_kept(data_dir: str, file: str) -> Result<Option<str>, Unread> needs { std.sys.Fs } {
+    let path = "${data_dir}/.ddd/${file}"
     let raw = try { std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } => {
         if !(kind is std.sys.IoKind.NotFound) { return .Err(Unread.closed(file)) }
         let aside = try { std.sys.Fs.exists("${path}.damaged")? } catch { std.sys.IoError { .. } => return .Err(Unread.closed(file)) }
         return if aside { .Err(Unread.damaged(file)) } else { .Ok(.None) }
     } }
     let text: Option<str> = try { .Some(raw.to_str()?) } catch { _ => .None }
-    if text is .None { return .Err(set_aside(backup_dir, file)) }
+    if text is .None { return .Err(set_aside(data_dir, file)) }
     .Ok(text)
 }
 
 /// The files whose loss would change what DDD backs up or deletes, as problems to show.
-pub fn unread_problems(backup_dir: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn unread_problems(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out = Vec.new<str>()
-    if read_schedules(backup_dir) is .Err(u) { out.push(u.why.clone()) }
-    if read_settings(backup_dir) is .Err(u) { out.push(u.why.clone()) }
-    if read_container_settings(backup_dir) is .Err(u) { out.push("No backups are made: ${u.why}") }
-    if read_archive_notes(backup_dir, STAYS_HERE) is .Err(u) { out.push(u.why.clone()) }
-    for file in [MADE_BY, CHECKS, BROUGHT_BACK] { if read_archive_notes(backup_dir, file) is .Err(u) { out.push("Old backups are not deleted: ${u.why}") } }
+    if read_schedules(data_dir) is .Err(u) { out.push(u.why.clone()) }
+    if read_settings(data_dir) is .Err(u) { out.push(u.why.clone()) }
+    if read_container_settings(data_dir) is .Err(u) { out.push("No backups are made: ${u.why}") }
+    if read_archive_notes(data_dir, STAYS_HERE) is .Err(u) { out.push(u.why.clone()) }
+    for file in [MADE_BY, CHECKS, BROUGHT_BACK] { if read_archive_notes(data_dir, file) is .Err(u) { out.push("Old backups are not deleted: ${u.why}") } }
     out
 }
 
 /// Why the jobs and settings are not all known; empty when they are. A copy of them would lack something.
-pub fn config_problem(backup_dir: str) -> str needs { std.sys.Fs } {
-    if read_schedules(backup_dir) is .Err(u) { return u.why.clone() }
-    if read_settings(backup_dir) is .Err(u) { return u.why.clone() }
-    if read_container_settings(backup_dir) is .Err(u) { return u.why.clone() }
+pub fn config_problem(data_dir: str) -> str needs { std.sys.Fs } {
+    if read_schedules(data_dir) is .Err(u) { return u.why.clone() }
+    if read_settings(data_dir) is .Err(u) { return u.why.clone() }
+    if read_container_settings(data_dir) is .Err(u) { return u.why.clone() }
     ""
 }
 
-pub fn read_schedules(backup_dir: str) -> Result<Vec<ScheduleItem>, Unread> needs { std.sys.Fs } {
-    let text = match read_kept(backup_dir, SCHEDULES) { .Ok(t) => t ?? "[]", .Err(u) => return .Err(u.clone()) }
-    try { .Ok(std.json.decode<Vec<ScheduleItem>>(text)?) } catch { _ => .Err(set_aside(backup_dir, SCHEDULES)) }
+pub fn read_schedules(data_dir: str) -> Result<Vec<ScheduleItem>, Unread> needs { std.sys.Fs } {
+    let text = match read_kept(data_dir, SCHEDULES) { .Ok(t) => t ?? "[]", .Err(u) => return .Err(u.clone()) }
+    try { .Ok(std.json.decode<Vec<ScheduleItem>>(text)?) } catch { _ => .Err(set_aside(data_dir, SCHEDULES)) }
 }
 
 /// The jobs as far as they are known.
-pub fn load_schedules(backup_dir: str) -> Vec<ScheduleItem> needs { std.sys.Fs } { match read_schedules(backup_dir) { .Ok(v) => v.clone(), .Err(_) => [] } }
+pub fn load_schedules(data_dir: str) -> Vec<ScheduleItem> needs { std.sys.Fs } { match read_schedules(data_dir) { .Ok(v) => v.clone(), .Err(_) => [] } }
 
 /// Never over a file that cannot be read now: nobody knows what would be lost.
-pub fn save_schedules(backup_dir: str, items: Vec<ScheduleItem>) -> bool needs { std.sys.Fs } {
-    if read_schedules(backup_dir) is .Err(u) { if !u.aside { return false } }
-    let dir = ensure_meta_dir(backup_dir)
+pub fn save_schedules(data_dir: str, items: Vec<ScheduleItem>) -> bool needs { std.sys.Fs } {
+    if read_schedules(data_dir) is .Err(u) { if !u.aside { return false } }
+    let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/schedules.json", std.json.encode(items))
 }
 
-pub fn read_container_settings(backup_dir: str) -> Result<Vec<ContainerSettings>, Unread> needs { std.sys.Fs } {
-    let text = match read_kept(backup_dir, CONTAINER_SETTINGS) { .Ok(t) => t ?? "[]", .Err(u) => return .Err(u.clone()) }
-    try { .Ok(std.json.decode<Vec<ContainerSettings>>(text)?) } catch { _ => .Err(set_aside(backup_dir, CONTAINER_SETTINGS)) }
+pub fn read_container_settings(data_dir: str) -> Result<Vec<ContainerSettings>, Unread> needs { std.sys.Fs } {
+    let text = match read_kept(data_dir, CONTAINER_SETTINGS) { .Ok(t) => t ?? "[]", .Err(u) => return .Err(u.clone()) }
+    try { .Ok(std.json.decode<Vec<ContainerSettings>>(text)?) } catch { _ => .Err(set_aside(data_dir, CONTAINER_SETTINGS)) }
 }
 
 /// As far as they are known, to show them. A backup has to know them, see `read_container_settings`.
-pub fn load_container_settings(backup_dir: str) -> Vec<ContainerSettings> needs { std.sys.Fs } { match read_container_settings(backup_dir) { .Ok(v) => v.clone(), .Err(_) => [] } }
+pub fn load_container_settings(data_dir: str) -> Vec<ContainerSettings> needs { std.sys.Fs } { match read_container_settings(data_dir) { .Ok(v) => v.clone(), .Err(_) => [] } }
 
 /// "container:web" -> ("container", "web"). The kind is empty when it is neither a container nor a stack.
 pub fn split_target(target: str) -> (str, str) {
@@ -582,23 +586,23 @@ pub fn container_settings_error(item: ContainerSettings) -> str {
     if bad.is_empty() { ddd.hooks.error_in(item.target, item.pre_exec, item.post_exec, item.exec_timeout_s) } else { bad }
 }
 
-pub fn save_all_container_settings(backup_dir: str, all: Vec<ContainerSettings>) -> bool needs { std.sys.Fs } {
+pub fn save_all_container_settings(data_dir: str, all: Vec<ContainerSettings>) -> bool needs { std.sys.Fs } {
     // With what is damaged or cannot be read, the commands and exceptions of other containers would be gone.
-    if read_container_settings(backup_dir) is .Err(_) { return false }
-    let dir = ensure_meta_dir(backup_dir)
+    if read_container_settings(data_dir) is .Err(_) { return false }
+    let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/container_settings.json", std.json.encode(all))
 }
 
 /// Save the settings of one container or stack. Without any wish, its entry goes away. Returns an error text.
-pub fn save_container_settings(backup_dir: str, asked: ContainerSettings) -> str needs { std.sys.Fs } {
-    let before = match read_container_settings(backup_dir) { .Ok(v) => v.clone(), .Err(u) => return u.why.clone() }
+pub fn save_container_settings(data_dir: str, asked: ContainerSettings) -> str needs { std.sys.Fs } {
+    let before = match read_container_settings(data_dir) { .Ok(v) => v.clone(), .Err(u) => return u.why.clone() }
     let item = with_kept_commands(asked, before)
     let bad = container_settings_error(item)
     if !bad.is_empty() { return bad }
     let all = Vec.new<ContainerSettings>()
     for s in before { if s.target != item.target { all.push(s.clone()) } }
     if !item.quiesce_mode.is_empty() || !item.include_image.is_empty() || !item.exclude.is_empty() || !item.leave_out.is_empty() || !item.pre_exec.trim().is_empty() || !item.post_exec.trim().is_empty() || item.media_ok { all.push(item.clone()) }
-    if save_all_container_settings(backup_dir, all) { "" } else { "The backup folder is not writable" }
+    if save_all_container_settings(data_dir, all) { "" } else { "The backup folder is not writable" }
 }
 
 /// Which settings of a container or stack to change. What is not named stays as it is.
@@ -639,21 +643,21 @@ pub fn settings_of(all: Vec<ContainerSettings>, target: str) -> ContainerSetting
 }
 
 /// Change the saved settings of one container or stack. Returns an error text.
-pub fn change_container_settings(backup_dir: str, c: SettingsChange) -> str needs { std.sys.Fs } {
-    let old = match read_container_settings(backup_dir) { .Ok(v) => settings_of(v, c.target), .Err(u) => return u.why.clone() }
+pub fn change_container_settings(data_dir: str, c: SettingsChange) -> str needs { std.sys.Fs } {
+    let old = match read_container_settings(data_dir) { .Ok(v) => settings_of(v, c.target), .Err(u) => return u.why.clone() }
     let next = with_change(old, c)
     let new_command = (c.pre_exec is .Some(_) && next.pre_exec != old.pre_exec) || (c.post_exec is .Some(_) && next.post_exec != old.post_exec)
     if new_command && !c.confirm { return "Safety guard: pre_exec and post_exec are commands that run inside the container, so changing them requires explicit confirm:true. Nothing was changed" }
-    save_container_settings(backup_dir, next)
+    save_container_settings(data_dir, next)
 }
 
-pub fn read_settings(backup_dir: str) -> Result<AppSettings, Unread> needs { std.sys.Fs } {
-    let text = match read_kept(backup_dir, SETTINGS) { .Ok(t) => t ?? "{}", .Err(u) => return .Err(u.clone()) }
-    try { .Ok(std.json.decode<AppSettings>(text)?) } catch { _ => .Err(set_aside(backup_dir, SETTINGS)) }
+pub fn read_settings(data_dir: str) -> Result<AppSettings, Unread> needs { std.sys.Fs } {
+    let text = match read_kept(data_dir, SETTINGS) { .Ok(t) => t ?? "{}", .Err(u) => return .Err(u.clone()) }
+    try { .Ok(std.json.decode<AppSettings>(text)?) } catch { _ => .Err(set_aside(data_dir, SETTINGS)) }
 }
 
 /// The settings as far as they are known.
-pub fn load_settings(backup_dir: str) -> AppSettings needs { std.sys.Fs } { match read_settings(backup_dir) { .Ok(v) => v.clone(), .Err(_) => AppSettings {} } }
+pub fn load_settings(data_dir: str) -> AppSettings needs { std.sys.Fs } { match read_settings(data_dir) { .Ok(v) => v.clone(), .Err(_) => AppSettings {} } }
 
 /// Why these settings cannot be saved; empty when they can.
 pub fn settings_error(s: AppSettings) -> str {
@@ -685,16 +689,16 @@ pub fn keep_unmentioned(mut s: AppSettings, sent: view std.json.Value, old: AppS
     if sent.get_view("backup_load") is .None { s.backup_load = old.backup_load.clone() }
 }
 
-pub fn save_settings(backup_dir: str, s: AppSettings) -> bool needs { std.sys.Fs } {
-    if read_settings(backup_dir) is .Err(u) { if !u.aside { return false } }
-    let dir = ensure_meta_dir(backup_dir)
+pub fn save_settings(data_dir: str, s: AppSettings) -> bool needs { std.sys.Fs } {
+    if read_settings(data_dir) is .Err(u) { if !u.aside { return false } }
+    let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/settings.json", std.json.encode(s))
 }
 
 /// The newest entries, the oldest of them first.
-pub fn load_history(backup_dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+pub fn load_history(data_dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
     let out = Vec.new<HistoryEntry>()
-    let lines = newest_lines("${backup_dir}/.ddd/history", MAX_HISTORY)
+    let lines = newest_lines("${data_dir}/.ddd/history", MAX_HISTORY)
     for line in lines {
         let entry: Option<HistoryEntry> = try { .Some(std.json.decode<HistoryEntry>(line)?) } catch { _ => .None }
         if entry is .Some(e) { out.push(move e) }
@@ -702,8 +706,8 @@ pub fn load_history(backup_dir: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
     out
 }
 
-pub fn append_history(backup_dir: str, entry: HistoryEntry) -> bool needs { std.sys.Fs } {
-    append_line("${ensure_meta_dir(backup_dir)}/history", std.json.encode(entry))
+pub fn append_history(data_dir: str, entry: HistoryEntry) -> bool needs { std.sys.Fs } {
+    append_line("${ensure_meta_dir(data_dir)}/history", std.json.encode(entry))
 }
 
 /// How many entries of the history stay in memory
@@ -779,9 +783,9 @@ pub fn adopt_notes(mut notes: Map<str, str>, on_disk: Map<str, str>) {
     }
 }
 
-pub fn load_audit(backup_dir: str) -> Vec<AuditEntry> needs { std.sys.Fs } {
+pub fn load_audit(data_dir: str) -> Vec<AuditEntry> needs { std.sys.Fs } {
     let out = Vec.new<AuditEntry>()
-    let lines = newest_lines("${backup_dir}/.ddd/audit", 1000u64)
+    let lines = newest_lines("${data_dir}/.ddd/audit", 1000u64)
     for line in lines {
         let entry: Option<AuditEntry> = try { .Some(std.json.decode<AuditEntry>(line)?) } catch { _ => .None }
         if entry is .Some(e) { out.push(move e) }
@@ -790,18 +794,18 @@ pub fn load_audit(backup_dir: str) -> Vec<AuditEntry> needs { std.sys.Fs } {
 }
 
 /// Requests without a login are logged too, so the file must not grow without end.
-pub fn append_audit(backup_dir: str, entry: AuditEntry) -> bool needs { std.sys.Fs } {
-    append_line("${ensure_meta_dir(backup_dir)}/audit", std.json.encode(entry))
+pub fn append_audit(data_dir: str, entry: AuditEntry) -> bool needs { std.sys.Fs } {
+    append_line("${ensure_meta_dir(data_dir)}/audit", std.json.encode(entry))
 }
 
-pub fn load_scopes(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "scopes.json") }
+pub fn load_scopes(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, "scopes.json") }
 
-pub fn save_scopes(backup_dir: str, scopes: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, "scopes.json", scopes) }
+pub fn save_scopes(dirs: ddd.storage.Dirs, scopes: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, "scopes.json", scopes) }
 
 /// Which schedule made which archive. Only those are ever cleaned up by it.
-pub fn load_made_by(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, MADE_BY) }
+pub fn load_made_by(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, MADE_BY) }
 
-pub fn save_made_by(backup_dir: str, made_by: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, MADE_BY, made_by) }
+pub fn save_made_by(dirs: ddd.storage.Dirs, made_by: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, MADE_BY, made_by) }
 
 fn file_stamp(path: str) -> str needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(path)? } catch { _ => return "" }
@@ -833,48 +837,48 @@ pub fn failed_check(backup_dir: str, filename: str, checks: Map<str, str>) -> bo
     check_result(noted, check_stamp(backup_dir, filename)) is .Some(false)
 }
 
-pub fn read_checks(backup_dir: str) -> Result<Map<str, str>, Unread> needs { std.sys.Fs } { read_archive_notes(backup_dir, CHECKS) }
+pub fn read_checks(data_dir: str) -> Result<Map<str, str>, Unread> needs { std.sys.Fs } { read_archive_notes(data_dir, CHECKS) }
 
-pub fn load_checks(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, CHECKS) }
+pub fn load_checks(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, CHECKS) }
 
-pub fn save_checks(backup_dir: str, checks: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, CHECKS, checks) }
+pub fn save_checks(dirs: ddd.storage.Dirs, checks: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, CHECKS, checks) }
 
 /// When each archive was last read from start to end, in seconds since 1970.
-pub fn load_read_at(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "checked_at.json") }
+pub fn load_read_at(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, "checked_at.json") }
 
-pub fn note_read_at(backup_dir: str, filename: str, now_s: u64) needs { std.sys.Fs } {
-    let all = load_read_at(backup_dir)
+pub fn note_read_at(dirs: ddd.storage.Dirs, filename: str, now_s: u64) needs { std.sys.Fs } {
+    let all = load_read_at(dirs.data)
     all.insert(filename.clone(), "${now_s}")
-    let _ = save_archive_notes(backup_dir, "checked_at.json", all)
+    let _ = save_archive_notes(dirs, "checked_at.json", all)
 }
 
-pub fn load_drills(backup_dir: str) -> Vec<DrillRecord> needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read_text("${backup_dir}/.ddd/drills.json")? } catch { _ => return [] }
+pub fn load_drills(data_dir: str) -> Vec<DrillRecord> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text("${data_dir}/.ddd/drills.json")? } catch { _ => return [] }
     try { std.json.decode<Vec<DrillRecord>>(raw)? } catch { _ => [] }
 }
 
-pub fn save_drills(backup_dir: str, all: Vec<DrillRecord>) -> bool needs { std.sys.Fs } {
-    let dir = ensure_meta_dir(backup_dir)
+pub fn save_drills(data_dir: str, all: Vec<DrillRecord>) -> bool needs { std.sys.Fs } {
+    let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/drills.json", std.json.encode(all))
 }
 
 /// What the job that made an archive was called. The name outlives the job.
-pub fn load_job_titles(backup_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(backup_dir, "job_titles.json") }
+pub fn load_job_titles(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, "job_titles.json") }
 
-pub fn save_job_titles(backup_dir: str, titles: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, "job_titles.json", titles) }
+pub fn save_job_titles(dirs: ddd.storage.Dirs, titles: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, "job_titles.json", titles) }
 
 /// Archives that somebody brought back from the offsite storage. No job deletes them.
-pub fn read_brought_back(backup_dir: str) -> Result<Map<str, str>, Unread> needs { std.sys.Fs } { read_archive_notes(backup_dir, BROUGHT_BACK) }
+pub fn read_brought_back(data_dir: str) -> Result<Map<str, str>, Unread> needs { std.sys.Fs } { read_archive_notes(data_dir, BROUGHT_BACK) }
 
-pub fn save_brought_back(backup_dir: str, names: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(backup_dir, BROUGHT_BACK, names) }
+pub fn save_brought_back(dirs: ddd.storage.Dirs, names: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, BROUGHT_BACK, names) }
 
 /// Notes that nothing else could tell again. Whoever writes them anew has to know what a damaged file held: with only
 /// the newest notes in it, a new file would say that the older archives belong to no job, or were never found damaged.
 fn is_irreplaceable(file: str) -> bool { file == BROUGHT_BACK || file == STAYS_HERE || file == MADE_BY || file == CHECKS }
 
-fn read_archive_notes(backup_dir: str, file: str) -> Result<Map<str, str>, Unread> needs { std.sys.Fs } {
-    let text = match read_kept(backup_dir, file) { .Ok(t) => t ?? "[]", .Err(u) => return .Err(u.clone()) }
-    let items = try { std.json.decode<Vec<ScopeRecord>>(text)? } catch { _ => return .Err(set_aside(backup_dir, file)) }
+fn read_archive_notes(data_dir: str, file: str) -> Result<Map<str, str>, Unread> needs { std.sys.Fs } {
+    let text = match read_kept(data_dir, file) { .Ok(t) => t ?? "[]", .Err(u) => return .Err(u.clone()) }
+    let items = try { std.json.decode<Vec<ScopeRecord>>(text)? } catch { _ => return .Err(set_aside(data_dir, file)) }
     let m = Map.new<str, str>()
     for r in items {
         m.insert(r.filename.clone(), r.scope.clone())
@@ -882,16 +886,31 @@ fn read_archive_notes(backup_dir: str, file: str) -> Result<Map<str, str>, Unrea
     .Ok(move m)
 }
 
-fn load_archive_notes(backup_dir: str, file: str) -> Map<str, str> needs { std.sys.Fs } { match read_archive_notes(backup_dir, file) { .Ok(m) => m.clone(), .Err(_) => Map.new<str, str>() } }
+fn load_archive_notes(data_dir: str, file: str) -> Map<str, str> needs { std.sys.Fs } { match read_archive_notes(data_dir, file) { .Ok(m) => m.clone(), .Err(_) => Map.new<str, str>() } }
 
-fn save_archive_notes(backup_dir: str, file: str, scopes: Map<str, str>) -> bool needs { std.sys.Fs } {
-    if read_archive_notes(backup_dir, file) is .Err(u) { if !u.aside || is_irreplaceable(file) { return false } }
-    let dir = ensure_meta_dir(backup_dir)
+fn save_archive_notes(dirs: ddd.storage.Dirs, file: str, scopes: Map<str, str>) -> bool needs { std.sys.Fs } {
+    if read_archive_notes(dirs.data, file) is .Err(u) { if !u.aside || is_irreplaceable(file) { return false } }
+    let dir = ensure_meta_dir(dirs.data)
     let items = Vec.new<ScopeRecord>()
     let present = Set.new<str>()
     let listed = try {
-        for e in std.sys.Fs.list(backup_dir)? { present.insert(e.name.clone()) }
-        true
+        let any = !dirs.is_split()
+        for e in std.sys.Fs.list(dirs.backup)? {
+            any = any || ddd.posix.is_archive_name(e.name)
+            present.insert(e.name.clone())
+        }
+        // Archives that wait to be moved, see `storage.leftovers`
+        if dirs.is_split() {
+            for e in std.sys.Fs.list(dirs.data)? { present.insert(e.name.clone()) }
+            let older = "${dirs.data}/backups"
+            if dirs.backup != older {
+                // Only one that is not there has none. After any other error nobody knows, and all notes stay.
+                let there = try { std.sys.Fs.lstat(older)?; true } catch { std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { false } else { any = false; false } }
+                if there { for e in std.sys.Fs.list(older)? { present.insert(e.name.clone()) } }
+            }
+        }
+        // A folder of its own without any archive may be one whose drive is not mounted.
+        any
     } catch {
         _ => false
     }
@@ -1305,24 +1324,24 @@ pub fn apply_change(mut items: Vec<ScheduleItem>, c: JobChange) -> bool {
 
 /// The same for a process beside the server, which has no jobs in memory. Returns whether anything changed and whether
 /// that is saved.
-pub fn change_jobs_on_disk(backup_dir: str, c: JobChange) -> (bool, bool) needs { std.sys.Fs } {
-    let items: Vec<ScheduleItem> = match read_schedules(backup_dir) { .Ok(v) => v.clone(), .Err(u) => if u.aside { [] } else { return (true, false) } }
+pub fn change_jobs_on_disk(dirs: ddd.storage.Dirs, c: JobChange) -> (bool, bool) needs { std.sys.Fs } {
+    let items: Vec<ScheduleItem> = match read_schedules(dirs.data) { .Ok(v) => v.clone(), .Err(u) => if u.aside { [] } else { return (true, false) } }
     let before = items.clone()
     if !apply_change(mut items, c) { return (false, true) }
     let stays_home = false
     for s in before { if s.id == c.delete && !s.offsite { stays_home = true } }
     if stays_home {
         // Without the job, only this note keeps its archives from being copied.
-        let noted = match (read_archive_notes(backup_dir, MADE_BY), read_archive_notes(backup_dir, STAYS_HERE)) {
-            (.Ok(made), .Ok(old)) => { let stays = old.clone(); !note_who_stays(before, made, mut stays) || save_archive_notes(backup_dir, STAYS_HERE, stays) }
+        let noted = match (read_archive_notes(dirs.data, MADE_BY), read_archive_notes(dirs.data, STAYS_HERE)) {
+            (.Ok(made), .Ok(old)) => { let stays = old.clone(); !note_who_stays(before, made, mut stays) || save_archive_notes(dirs, STAYS_HERE, stays) }
             _ => false,
         }
         if !noted { return (true, false) }
     }
-    (true, save_schedules(backup_dir, items))
+    (true, save_schedules(dirs.data, items))
 }
 
-fn asks_dir(backup_dir: str) -> str { "${backup_dir}/.ddd/asks" }
+fn asks_dir(data_dir: str) -> str { "${data_dir}/.ddd/asks" }
 
 /// How long to wait for the server, in tenths of a second.
 pub const PATIENCE: u64 = 100u64
@@ -1334,9 +1353,9 @@ pub enum Unheard {
 }
 
 /// Put a question to the server into the backup folder and wait `patience` tenths of a second for the answer.
-fn ask_server(backup_dir: str, ending: str, question: str, patience: u64) -> Result<str, Unheard> needs { std.sys.Fs, std.sys.Clock } {
-    let _ = ensure_meta_dir(backup_dir)
-    let dir = asks_dir(backup_dir)
+fn ask_server(data_dir: str, ending: str, question: str, patience: u64) -> Result<str, Unheard> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = ensure_meta_dir(data_dir)
+    let dir = asks_dir(data_dir)
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
     let ask = "${dir}/${std.perf.now_ns()}${ending}"
     if !atomic_write_text(ask, question) { return .Err(Unheard.Lost) }
@@ -1354,10 +1373,10 @@ fn ask_server(backup_dir: str, ending: str, question: str, patience: u64) -> Res
 
 /// Ask the server for a change, for it would overwrite one made below its feet. When none answers for `patience`
 /// tenths of a second, nobody holds the jobs and they change on disk.
-pub fn ask_for_change(backup_dir: str, c: JobChange, patience: u64) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
-    match ask_server(backup_dir, ".json", std.json.encode(c), patience) {
+pub fn ask_for_change(dirs: ddd.storage.Dirs, c: JobChange, patience: u64) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+    match ask_server(dirs.data, ".json", std.json.encode(c), patience) {
         .Ok(said) => (said != "nothing", said != "failed"),
-        .Err(why) => if why is Unheard.Nobody { change_jobs_on_disk(backup_dir, c) } else { (true, false) },
+        .Err(why) => if why is Unheard.Nobody { change_jobs_on_disk(dirs, c) } else { (true, false) },
     }
 }
 
@@ -1376,29 +1395,29 @@ pub struct RunAnswer {
     job: Vec<JobRecord> = [], // one, or none when the server does not know it
 }
 
-pub fn ask_about_run(backup_dir: str, q: RunAsk, patience: u64) -> Result<RunAnswer, Unheard> needs { std.sys.Fs, std.sys.Clock } {
-    let said = match ask_server(backup_dir, ".run", std.json.encode(q), patience) { .Ok(s) => s, .Err(why) => return .Err(why) }
+pub fn ask_about_run(data_dir: str, q: RunAsk, patience: u64) -> Result<RunAnswer, Unheard> needs { std.sys.Fs, std.sys.Clock } {
+    let said = match ask_server(data_dir, ".run", std.json.encode(q), patience) { .Ok(s) => s, .Err(why) => return .Err(why) }
     try { .Ok(std.json.decode<RunAnswer>(said)?) } catch { _ => .Err(Unheard.Lost) }
 }
 
 /// The other end: apply what was asked for.
-pub fn take_asked(backup_dir: str, change: |JobChange| -> (bool, bool)) needs { std.sys.Fs } {
-    answer_asked(backup_dir, ".json") { (text: str) -> str =>
+pub fn take_asked(data_dir: str, change: |JobChange| -> (bool, bool)) needs { std.sys.Fs } {
+    answer_asked(data_dir, ".json") { (text: str) -> str =>
         let asked: Option<JobChange> = try { .Some(std.json.decode<JobChange>(text)?) } catch { _ => .None }
         let (found, saved) = match asked { .Some(c) => change(c), .None => (true, false) }
         if !saved { "failed" } else if found { "changed" } else { "nothing" }
     }
 }
 
-pub fn take_run_asks(backup_dir: str, answer: |RunAsk| -> RunAnswer) needs { std.sys.Fs } {
-    answer_asked(backup_dir, ".run") { (text: str) -> str =>
+pub fn take_run_asks(data_dir: str, answer: |RunAsk| -> RunAnswer) needs { std.sys.Fs } {
+    answer_asked(data_dir, ".run") { (text: str) -> str =>
         let asked: Option<RunAsk> = try { .Some(std.json.decode<RunAsk>(text)?) } catch { _ => .None }
         std.json.encode(match asked { .Some(q) => answer(q), .None => RunAnswer { error: "DDD does not understand this request" } })
     }
 }
 
-fn answer_asked(backup_dir: str, ending: str, answer: |str| -> str) needs { std.sys.Fs } {
-    let dir = asks_dir(backup_dir)
+fn answer_asked(data_dir: str, ending: str, answer: |str| -> str) needs { std.sys.Fs } {
+    let dir = asks_dir(data_dir)
     for e in try { std.sys.Fs.list(dir)? } catch { _ => return } {
         if !e.name.ends_with(ending) { continue }
         let path = "${dir}/${e.name}"
@@ -1518,9 +1537,9 @@ pub fn AppState.forget(mut st: AppState, gone: Vec<str>) {
 }
 
 /// The index of a full backup is of no use without it.
-fn drop_index(backup_dir: str, filename: str) needs { std.sys.Fs } {
+fn drop_index(data_dir: str, filename: str) needs { std.sys.Fs } {
     if !ddd.posix.is_archive_name(filename) { return }
-    let _ = try { std.sys.Fs.remove_tree("${backup_dir}/.ddd/index/${filename}")? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.remove_tree("${data_dir}/.ddd/index/${filename}")? } catch { std.sys.IoError { .. } => () }
 }
 
 /// How far ahead of the clock the time of a backup may be, before it counts as one that was wrong.
@@ -1546,7 +1565,7 @@ pub struct Pruned {
 /// it is not known what has to stay. A backup that is damaged, or builds on a damaged one, counts as incomplete, so it
 /// never takes the place of a good one. `just_made` is the archive that this round follows: it stays whatever its name says.
 pub fn apply_retention(
-    backup_dir: str,
+    dirs: ddd.storage.Dirs,
     target_kind: str,
     target_name: str,
     keep: Keep,
@@ -1557,14 +1576,14 @@ pub fn apply_retention(
 ) -> Pruned needs { std.sys.Fs } {
     let out = Pruned { deleted: [], sizes: [], kept_all: "" }
     if keep.is_all() { return out }
-    let scopes = load_scopes(backup_dir)
-    let made_by = match read_archive_notes(backup_dir, MADE_BY) { .Ok(m) => m.clone(), .Err(u) => { out.kept_all = u.why.clone(); return out } }
-    let brought_back = match read_brought_back(backup_dir) { .Ok(m) => m.clone(), .Err(u) => { out.kept_all = u.why.clone(); return out } }
-    let checks = match read_checks(backup_dir) { .Ok(m) => m.clone(), .Err(u) => { out.kept_all = u.why.clone(); return out } }
+    let scopes = load_scopes(dirs.data)
+    let made_by = match read_archive_notes(dirs.data, MADE_BY) { .Ok(m) => m.clone(), .Err(u) => { out.kept_all = u.why.clone(); return out } }
+    let brought_back = match read_brought_back(dirs.data) { .Ok(m) => m.clone(), .Err(u) => { out.kept_all = u.why.clone(); return out } }
+    let checks = match read_checks(dirs.data) { .Ok(m) => m.clone(), .Err(u) => { out.kept_all = u.why.clone(); return out } }
     let mine = Vec.new<ddd.orchestrator.BackupArchiveItem>()
     let backups = Vec.new<(u64, bool)>()
     // Newest first
-    for item in ddd.orchestrator.list_backup_archives(backup_dir) {
+    for item in ddd.orchestrator.list_backup_archives(dirs.backup) {
         if item.kind != target_kind || (item.target_name != target_name && item.target_name != ddd.golden_record.sanitize_docker_name(target_name)) { continue }
         if (try { made_by.get_str(item.filename)? } catch { _ => "" }) != schedule_id { continue }
         if brought_back.contains_str(item.filename) { continue }
@@ -1573,7 +1592,7 @@ pub fn apply_retention(
         if scope.is_empty() { continue }
         // From a time when the clock was wrong. It stays, but takes the place of none that was made since.
         if item.modified_epoch > now_s + AHEAD_SECS { continue }
-        let damaged = failed_check(backup_dir, item.filename, checks) || (!item.base.is_empty() && failed_check(backup_dir, item.base, checks))
+        let damaged = failed_check(dirs.backup, item.filename, checks) || (!item.base.is_empty() && failed_check(dirs.backup, item.base, checks))
         backups.push((item.modified_epoch, scope != "partial" && !damaged))
         mine.push(item.clone())
     }
@@ -1582,9 +1601,9 @@ pub fn apply_retention(
     for i in 0u64..mine.len() { if !stays[i] && mine[i].filename != just_made { any = true } }
     if !any { return out }
     // A restore reads its archive, and the full one below it, until it is done. A drill has a turn of its own.
-    let (free, lock) = ddd.restore.turn_if_free(backup_dir)
+    let (free, lock) = ddd.restore.turn_if_free(dirs.data)
     defer ddd.restore.end_turn(lock)
-    let (drill_free, drill_lock) = ddd.restore.turn_if_free(backup_dir, "drill")
+    let (drill_free, drill_lock) = ddd.restore.turn_if_free(dirs.data, "drill")
     defer ddd.restore.end_turn(drill_lock)
     if !free || !drill_free { out.kept_all = RESTORE_RUNS.clone(); return out }
     for i in 0u64..mine.len() {
@@ -1593,10 +1612,10 @@ pub fn apply_retention(
         let needed = false
         for n in mine[i].needed_by { if !out.deleted.contains(n) { needed = true } }
         // Another process may have made one since the list was read.
-        if needed || is_built_upon(backup_dir, mine[i].filename) { continue }
+        if needed || is_built_upon(dirs.backup, mine[i].filename) { continue }
         let ok = try { std.sys.Fs.remove(mine[i].path)?; true } catch { _ => false }
         if ok {
-            drop_index(backup_dir, mine[i].filename)
+            drop_index(dirs.data, mine[i].filename)
             out.deleted.push(mine[i].filename.clone())
             out.sizes.push(mine[i].size_bytes)
         }
@@ -1612,9 +1631,9 @@ pub struct Deletion {
 }
 
 /// Delete an archive. One that small backups build on is only deleted together with them, and only when asked to.
-pub fn delete_backup(backup_dir: str, filename: str, with_dependents: bool) -> Deletion needs { std.sys.Fs } {
+pub fn delete_backup(dirs: ddd.storage.Dirs, filename: str, with_dependents: bool) -> Deletion needs { std.sys.Fs } {
     let d = Deletion { ok: false, deleted: [], needed_by: [], error: "" }
-    for item in ddd.orchestrator.list_backup_archives(backup_dir) { if item.filename == filename { d.needed_by = item.needed_by.clone() } }
+    for item in ddd.orchestrator.list_backup_archives(dirs.backup) { if item.filename == filename { d.needed_by = item.needed_by.clone() } }
     if !d.needed_by.is_empty() && !with_dependents {
         d.error = "${d.needed_by.len()} later backup(s) hold only what changed since this one and cannot be restored without it"
         return d
@@ -1623,12 +1642,12 @@ pub fn delete_backup(backup_dir: str, filename: str, with_dependents: bool) -> D
     let all = std.mem.take(mut d.needed_by)
     all.push(filename.clone())
     for f in all {
-        let gone = try { std.sys.Fs.remove("${backup_dir}/${f}")?; true } catch { std.sys.IoError { .. } => false }
+        let gone = try { std.sys.Fs.remove("${dirs.backup}/${f}")?; true } catch { std.sys.IoError { .. } => false }
         if !gone {
             d.error = if f == filename { "Not found" } else { "${f} could not be deleted" }
             return d
         }
-        drop_index(backup_dir, f)
+        drop_index(dirs.data, f)
         d.deleted.push(f.clone())
     }
     d.ok = true

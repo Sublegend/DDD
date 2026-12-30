@@ -165,10 +165,10 @@ fn try_out(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, m: ddd.gold
     let name = "${ddd.docker_api.TRY_VOLUME_PREFIX}${std.perf.now_ns()}"
     let err = create(sock_path, name, m, "{\"ddd.worker\":\"true\",\"${ddd.docker_api.OWNER_LABEL}\":${std.json.encode(self_cfg.self_container_id)}}")
     if !err.is_empty() { return err }
-    let job = "${ddd.state.ensure_meta_dir(self_cfg.backup_dir)}/probe_${std.perf.now_ns()}.json"
+    let job = "${self_cfg.staging()}/.staging_probe_${std.perf.now_ns()}.json"
     let _ = ddd.orchestrator.write_file(job, "[]")
     let body = std.bytes.Bytes.with_capacity(1024u64)
-    ddd.orchestrator.push_worker_container(mut body, self_cfg, "probe", job, "network drive", [ddd.orchestrator.build_backup_mount_entry(self_cfg), "${name}:/drive:ro"].to_vec(), [], "", "fast", "")
+    ddd.orchestrator.push_worker_container(mut body, self_cfg, "probe", job, "network drive", ddd.orchestrator.with_mounts(ddd.orchestrator.build_worker_mounts(self_cfg, "", "rw", ""), ["${name}:/drive:ro"].to_vec()), [], "", "fast", "")
     let (id, why) = ddd.docker_api.create_container_checked(sock_path, "ddd-worker-${name}", try { body.to_str()? } catch { _ => "{}" })
     if !id.is_empty() {
         let (started, text) = ddd.docker_api.start_container_checked(sock_path, id)

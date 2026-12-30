@@ -24,6 +24,8 @@ pub struct Args {
     dry_run: bool = false,
     from_offsite: bool = false,
     sock_path: str = "",
+    data_dir: str = "",
+    staging_dir: str = "",
     backup_dir: str = "",
     worker_image: str = "",
     backup_source: str = "",
@@ -65,9 +67,12 @@ fn form_knows(cmd: str, form: str, flag: str) -> bool {
     own.split(" ").contains(flag)
 }
 
+/// What every command takes.
+const SHARED: str = "--sock --data-dir --staging-dir --backup-dir --worker-image --backup-source"
+
 /// Which options a command knows. A misspelled one must not be ignored: a backup would then hold passwords after all.
 fn knows(cmd: str, flag: str) -> bool {
-    if ["--help", "-h", "--sock", "--backup-dir", "--worker-image", "--backup-source"].to_vec().contains(flag) { return true }
+    if flag == "--help" || flag == "-h" || SHARED.split(" ").contains(flag) { return true }
     let own = if cmd == "serve" || cmd == "health" { "--port" }
         else if cmd == "backup" || cmd == "stack" { "--level --quiesce --no-secrets --changes --json" }
         else if cmd == "list" { "--json --service" }
@@ -158,6 +163,8 @@ pub fn parse(args: Vec<str>) -> Args {
         else if flag == "--dry-run" { a.dry_run = true }
         else if flag == "--from-offsite" { a.from_offsite = true }
         else if flag == "--sock" { a.sock_path = value.clone() }
+        else if flag == "--data-dir" { a.data_dir = value.clone() }
+        else if flag == "--staging-dir" { a.staging_dir = value.clone() }
         else if flag == "--backup-dir" { a.backup_dir = value.clone() }
         else if flag == "--worker-image" { a.worker_image = value.clone() }
         else if flag == "--backup-source" { a.backup_source = value.clone() }
@@ -261,7 +268,7 @@ fn settings_mistake(mut a: Args) -> str {
     }
     let form = a.pos[0u64].clone()
     if !["get", "set", "reset"].to_vec().contains(form) { return "Say get, set or reset" }
-    for f in a.given { if !form_knows("settings", form, f) && !["--sock", "--backup-dir", "--worker-image", "--backup-source"].to_vec().contains(f) { return "ddd settings ${form} has no option ${f}" } }
+    for f in a.given { if !form_knows("settings", form, f) && !SHARED.split(" ").contains(f) { return "ddd settings ${form} has no option ${f}" } }
     if a.pos.len() > 2u64 || (form != "get" && a.pos.len() != 2u64) { return "Name one target, stack:<name> or container:<name>" }
     if a.pos.len() == 2u64 && !is_target(a.pos[1u64]) { return "'${a.pos[1u64]}' ${TARGET_HELP}" }
     if form != "set" { return "" }
@@ -276,7 +283,7 @@ fn settings_mistake(mut a: Args) -> str {
 fn schedule_mistake(a: Args) -> str {
     let form = if a.pos.is_empty() { "" } else { a.pos[0u64].clone() }
     if !["list", "add", "set", "rm", "run"].to_vec().contains(form) { return "Say list, add, set, rm or run" }
-    for f in a.given { if !form_knows("schedule", form, f) && !["--sock", "--backup-dir", "--worker-image", "--backup-source"].to_vec().contains(f) { return "ddd schedule ${form} has no option ${f}" } }
+    for f in a.given { if !form_knows("schedule", form, f) && !SHARED.split(" ").contains(f) { return "ddd schedule ${form} has no option ${f}" } }
     let n = a.pos.len()
     if form == "list" { return if n > 1u64 { "ddd schedule list does not know what to do with '${a.pos[1u64]}'" } else { "" } }
     if form == "rm" || form == "run" { return if n != 2u64 { "Name the id of one job, as 'ddd schedule list' shows it" } else { "" } }
@@ -385,7 +392,7 @@ pub fn changed_schedule(old: ddd.state.ScheduleItem, a: Args) -> ddd.state.Sched
 }
 
 pub fn help_text(cmd: str) -> str {
-    let shared = "\n\nEvery command also takes --sock <docker.sock>, --backup-dir </backups>, --worker-image and --backup-source.\nExit code: 0 when it worked, 1 when it did not, 2 when the command line is wrong."
+    let shared = "\n\nEvery command also takes --sock <docker.sock>, --data-dir </data>, --staging-dir </staging>, --backup-dir </backups>,\n--worker-image and --backup-source. Without them, DDD uses what is mounted.\nExit code: 0 when it worked, 1 when it did not, 2 when the command line is wrong."
     if cmd == "backup" || cmd == "stack" {
         return "${if cmd == "backup" { "ddd backup <container> [options]\n\nBack up one container." } else { "ddd stack <stack> [container...] [options]\n\nBack up a Compose stack into one archive. Without containers: all it has." }}\nPrints the result as JSON.\n\n  --no-secrets     leave out passwords, for an archive to share; a restore needs them again\n  --changes        only what changed since the last full backup\n  --quiesce <how>  auto, live, pause or stop\n  --level <1-9>    compression, otherwise the saved setting${shared}"
     }
@@ -463,11 +470,12 @@ pub fn printable(s: str) -> str {
     try { b.to_str()? } catch { _ => "?" }
 }
 
-fn list(a: Args, dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn list(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let dir = ctx.backup_dir.clone()
     if a.pos.is_empty() {
         let all = ddd.orchestrator.list_backup_archives(dir)
         if a.json { say(std.json.encode(all)); return 0u8 }
-        let checks = ddd.state.load_checks(dir)
+        let checks = ddd.state.load_checks(ctx.data())
         if all.is_empty() { say("No archives in ${dir}") }
         let width: u64 = 8u64
         for b in all { if b.filename.len() > width { width = b.filename.len() } }
@@ -478,7 +486,7 @@ fn list(a: Args, dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Rand
         }
         return 0u8
     }
-    let v = ddd.browse.look(dir, a.pos[0u64], if a.services.is_empty() { "" } else { a.services[0u64].clone() }, if a.pos.len() > 1u64 { a.pos[1u64].clone() } else { "" }, "")
+    let v = ddd.browse.look(ctx.dirs(), a.pos[0u64], if a.services.is_empty() { "" } else { a.services[0u64].clone() }, if a.pos.len() > 1u64 { a.pos[1u64].clone() } else { "" }, "")
     if a.json { say(std.json.encode(v)); return if v.ok { 0u8 } else { 1u8 } }
     if !v.ok { complain(v.error); return 1u8 }
     for s in v.services { say("--service ${s}") }
@@ -513,7 +521,7 @@ fn download(a: Args, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
 }
 
 fn unpack(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Fs, std.sys.Stdio, ddd.posix.PosixPerm } {
-    match ddd.sets.unpack(ctx.backup_dir, a.pos[0u64], { (_: u64, _: u64) -> bool => true }) {
+    match ddd.sets.unpack(ctx.dirs(), a.pos[0u64], { (_: u64, _: u64) -> bool => true }) {
         .Ok(parts) => { for p in parts { say("${printable(p.filename)}${if p.here { "  (was here already)" } else { "" }}") }; 0u8 }
         .Err(why) => { complain(why); 1u8 }
     }
@@ -538,7 +546,7 @@ fn verify(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Fs, std.sys.Cl
         let c = Checked { archive_filename: n.clone(), ok: false, error: "Archive not found", files_verified: 0u64, archive_sha256: "" }
         let stamp = if ddd.posix.is_archive_name(n) { ddd.state.check_stamp(ctx.backup_dir, n) } else { "" }
         if !stamp.is_empty() {
-            let scan = ddd.restore.inspect_archive(ctx.backup_dir, n)
+            let scan = ddd.restore.inspect_archive(ctx.dirs(), n)
             // Without its key nothing is known about an archive.
             if !scan.locked { ddd.mcp.record_check(ctx, n, stamp, scan.ok) }
             c = Checked { archive_filename: n.clone(), ok: scan.ok, error: scan.error.clone(), files_verified: scan.files_verified + scan.base_files, archive_sha256: scan.archive_sha256.clone() }
@@ -604,7 +612,7 @@ fn restore(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.
 
 /// Hand a file to the server, which keeps the jobs in memory. Without a server, write it down here.
 pub fn load_here(ctx: ddd.mcp.McpContext, name: str, text: str, only_look: bool) -> str needs { std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
-    let dir = ctx.backup_dir.clone()
+    let dir = ctx.data()
     let plain = match ddd.config.unpack(name, text) { .Ok(t) => t, .Err(why) => return ddd.config.error_json(why) }
     let here = match ddd.state.read_container_settings(dir) { .Ok(v) => v.clone(), .Err(u) => return ddd.config.error_json(u.why) }
     // What is here and cannot be read is not nothing: the plan would say that everything is new.
@@ -644,7 +652,7 @@ struct Loaded {
 }
 
 fn config(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, ddd.crypt.Keys } {
-    let dir = ctx.backup_dir.clone()
+    let dir = ctx.data()
     if a.pos[0u64] == "export" {
         let lacking = ddd.state.config_problem(dir)
         if !lacking.is_empty() { complain(lacking); return 1u8 }
@@ -739,7 +747,7 @@ fn settings_for(all: Vec<ddd.state.ContainerSettings>, snap: ddd.orchestrator.Di
 /// Whether `measure_mount_sizes` looks at this mount.
 fn is_measured(c: ddd.orchestrator.DiscoveredContainer, m: ddd.golden_record.MountInfo) -> bool {
     if ddd.orchestrator.is_docker_socket(m) || m.source.is_empty() || m.destination.is_empty() { return false }
-    (m.mount_type == "volume" || m.mount_type == "bind") && !(c.is_self && m.destination == "/backups")
+    (m.mount_type == "volume" || m.mount_type == "bind") && !(c.is_self && ["/data", "/staging", "/backups", "/offsite"].to_vec().contains(m.destination))
 }
 
 fn wants_size(c: ddd.orchestrator.DiscoveredContainer) -> bool {
@@ -792,7 +800,7 @@ fn show_container(c: ddd.orchestrator.DiscoveredContainer, all: Vec<ddd.state.Co
 
 fn containers(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
     let .Some(snap) = look_at_docker(ctx) else { return refuse(a, NO_DOCKER) }
-    let all = ddd.state.containers_without_secrets(ddd.state.load_container_settings(ctx.backup_dir))
+    let all = ddd.state.containers_without_secrets(ddd.state.load_container_settings(ctx.data()))
     let target = if a.pos.is_empty() { "" } else { a.pos[0u64].clone() }
     if !target.is_empty() {
         let .Some(one) = only_target(snap, target) else { return refuse(a, "There is no ${target} right now") }
@@ -804,7 +812,7 @@ fn containers(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.s
     let failures = Vec.new<SizeFailure>()
     if with_sizes {
         // So that a DDD that starts now leaves the helper container alone.
-        let work = ddd.restore.begin_work(ctx.backup_dir)
+        let work = ddd.restore.begin_work(ctx.data())
         defer ddd.restore.end_turn(work)
         for t in (if target.is_empty() { size_targets(snap) } else { [target.clone()].to_vec() }) {
             let r = ddd.orchestrator.measure_mount_sizes(ctx.sock_path, ctx.self_cfg, t)
@@ -837,7 +845,7 @@ pub fn settings_json(all: Vec<ddd.state.ContainerSettings>, target: str, notes: 
 }
 
 fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let dir = ctx.backup_dir.clone()
+    let dir = ctx.data()
     let form = a.pos[0u64].clone()
     let target = if a.pos.len() > 1u64 { a.pos[1u64].clone() } else { "" }
     let notes = Vec.new<str>()
@@ -920,7 +928,7 @@ fn job_with(items: Vec<ddd.state.ScheduleItem>, id: str) -> Option<ddd.state.Sch
 }
 
 fn save_job(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let old = job_with(ddd.state.load_schedules(ctx.backup_dir), a.id)
+    let old = job_with(ddd.state.load_schedules(ctx.data()), a.id)
     let item = match old { .Some(o) => changed_schedule(o, a), .None => changed_schedule(ddd.state.ScheduleItem { id: a.id.clone(), target_kind: "", schedule: "" }, a) }
     if old is .None {
         // The rest of the command line was looked at before.
@@ -935,10 +943,10 @@ fn save_job(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys
     }
     let bad = ddd.state.schedule_error(item)
     if !bad.is_empty() { return refuse(a, bad) }
-    let (_, saved) = ddd.state.ask_for_change(ctx.backup_dir, ddd.state.JobChange { add: [item.clone()].to_vec() }, ddd.state.PATIENCE)
+    let (_, saved) = ddd.state.ask_for_change(ctx.dirs(), ddd.state.JobChange { add: [item.clone()].to_vec() }, ddd.state.PATIENCE)
     ddd.mcp.record_audit(ctx, "schedule_save", ddd.state.job_title(item), saved, "schedule=${item.schedule}")
     if !saved { return refuse(a, "The job could not be saved. Is the backup folder writable?") }
-    let now = shown_jobs([job_with(ddd.state.load_schedules(ctx.backup_dir), item.id) ?? item.clone()].to_vec())[0u64].clone()
+    let now = shown_jobs([job_with(ddd.state.load_schedules(ctx.data()), item.id) ?? item.clone()].to_vec())[0u64].clone()
     let warning = ddd.server.joined_notes(ddd.server.target_warning(ctx.sock_path, ctx.self_cfg, item), ddd.server.own_exclusions_hint(item))
     if a.json { say("{\"ok\":true,\"created\":${if old is .None { "true" } else { "false" }},\"schedule\":${std.json.encode(now)},\"warning\":${std.json.encode(warning)}}"); return 0u8 }
     say(if old is .None { "Added" } else { "Changed" })
@@ -971,12 +979,12 @@ fn follow(a: Args, dir: str, jid: str) -> u8 needs { std.sys.Fs, std.sys.Clock, 
     match ddd.server.follow_job(dir, jid, { (stage: str) -> () => if !a.json { complain(printable(stage)) } }) { .Ok(j) => tell_result(a, j), .Err(e) => refuse(a, e) }
 }
 
-fn run_job(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: str) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn run_job(a: Args, ctx: ddd.mcp.McpContext, wanted: ddd.storage.Wanted) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let id = a.pos[1u64].clone()
-    match ddd.state.ask_about_run(ctx.backup_dir, ddd.state.RunAsk { run: id.clone() }, ddd.state.PATIENCE) {
+    match ddd.state.ask_about_run(ctx.data(), ddd.state.RunAsk { run: id.clone() }, ddd.state.PATIENCE) {
         .Ok(r) => {
             if !r.error.is_empty() { return refuse(a, r.error) }
-            if !a.has("--no-wait") { return follow(a, ctx.backup_dir, r.job_id) }
+            if !a.has("--no-wait") { return follow(a, ctx.data(), r.job_id) }
             say(if a.json { "{\"ok\":true,\"job_id\":${std.json.encode(r.job_id)}}" } else { "Started ${r.job_id}" })
             0u8
         }
@@ -984,7 +992,7 @@ fn run_job(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: s
             if why is ddd.state.Unheard.Lost { return refuse(a, ddd.server.NO_ANSWER) }
             if a.has("--no-wait") { return refuse(a, "No DDD server is running that could do this. Leave out --no-wait to run the job in this command") }
             if !a.json { complain("No DDD server is running, so this command runs the job itself") }
-            let self_cfg = ddd.docker_api.discover_self_config(ctx.sock_path, ctx.backup_dir, worker_image, backup_source)
+            let self_cfg = ddd.docker_api.discover_self_config(ctx.sock_path, wanted)
             let unmounted = ddd.mount_guard.problem(self_cfg)
             if !unmounted.is_empty() { return refuse(a, unmounted) }
             match ddd.server.run_schedule_here(ctx.sock_path, self_cfg, ctx.backup_dir, ctx.place, ddd.zones.find(std.sys.Env.var("TZ") ?? "") ?? ddd.zones.Zone.utc(), id, "cli") { .Ok(job) => tell_result(a, job), .Err(e) => refuse(a, e) }
@@ -992,20 +1000,20 @@ fn run_job(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: s
     }
 }
 
-fn schedule(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: str) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn schedule(a: Args, ctx: ddd.mcp.McpContext, wanted: ddd.storage.Wanted) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let form = a.pos[0u64].clone()
     if form == "add" || form == "set" { return save_job(a, ctx) }
-    if form == "run" { return run_job(a, ctx, worker_image, backup_source) }
+    if form == "run" { return run_job(a, ctx, wanted) }
     if form == "rm" {
         let id = a.pos[1u64].clone()
-        let (found, saved) = ddd.state.ask_for_change(ctx.backup_dir, ddd.state.JobChange { delete: id.clone() }, ddd.state.PATIENCE)
+        let (found, saved) = ddd.state.ask_for_change(ctx.dirs(), ddd.state.JobChange { delete: id.clone() }, ddd.state.PATIENCE)
         let bad = if !found { "There is no job '${id}'" } else if !saved { "The change could not be saved. Is the backup folder writable?" } else { "" }
         ddd.mcp.record_audit(ctx, "schedule_delete", id, bad.is_empty(), if bad.is_empty() { "deleted" } else { bad.clone() })
         if !bad.is_empty() { return refuse(a, bad) }
         say(if a.json { "{\"ok\":true,\"id\":${std.json.encode(id)}}" } else { "Deleted ${printable(id)}. Its backups stay" })
         return 0u8
     }
-    let items = shown_jobs(ddd.state.load_schedules(ctx.backup_dir))
+    let items = shown_jobs(ddd.state.load_schedules(ctx.data()))
     let zone = ddd.zones.find(std.sys.Env.var("TZ") ?? "") ?? ddd.zones.Zone.utc()
     let now_s = ddd.posix.now_epoch_secs()
     let next = Map.new<str, u64>()
@@ -1019,20 +1027,33 @@ fn schedule(a: Args, ctx: ddd.mcp.McpContext, worker_image: str, backup_source: 
     0u8
 }
 
+/// The first command after an update can be faster than the server. Returns why nothing may be written now.
+pub fn take_over(self_cfg: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
+    let dirs = self_cfg.dirs()
+    if !ddd.storage.is_new(dirs) { return "" }
+    let (said, ok) = ddd.storage.adopt_state(dirs)
+    if ok { "" } else { said }
+}
+
 /// Everything but `worker`, `serve`, `mcp`, `keygen` and `version`.
-pub fn run(a: Args, sock_path: str, backup_dir: str, worker_image: str, backup_source: str) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn run(a: Args, sock_path: str, wanted: ddd.storage.Wanted) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // None of these needs to know which container this is.
-    let self_cfg = if ["list", "verify", "download", "unpack", "config", "settings", "schedule"].to_vec().contains(a.cmd) { ddd.docker_api.SelfMountConfig { backup_dir: backup_dir.clone(), ca_file: (std.sys.Env.var("DDD_CA_FILE") ?? "").trim(), expect_marker: ddd.mount_guard.expects_marker(backup_dir, ddd.mount_guard.MEMORY, ddd.mount_guard.is_on(std.sys.Env.var("DDD_REQUIRE_MOUNT_MARKER") ?? "")), no_mount: ddd.mount_guard.nothing_mounted(backup_dir) } } else { ddd.docker_api.discover_self_config(sock_path, backup_dir, worker_image, backup_source) }
-    let ctx = ddd.mcp.McpContext { sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), role: ddd.auth.AuthRole.Full, place: ddd.offsite.Place.from_env(self_cfg.ca_file), actor: "cli" }
-    let unmounted = ddd.mount_guard.problem(self_cfg)
+    let quick = ["list", "verify", "download", "unpack", "config", "settings", "schedule"].to_vec().contains(a.cmd)
+    let self_cfg = if quick { ddd.storage.here(wanted) } else { ddd.docker_api.discover_self_config(sock_path, wanted) }
+    self_cfg.ca_file = (std.sys.Env.var("DDD_CA_FILE") ?? "").trim()
+    let backup_dir = self_cfg.backup_dir.clone()
+    let ctx = ddd.mcp.McpContext { sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), role: ddd.auth.AuthRole.Full, place: ddd.offsite.Place.from_env(self_cfg), actor: "cli" }
+    // The jobs and settings are there also while the drive with the backups is not.
+    let unmounted = if ["containers", "settings", "schedule", "config"].to_vec().contains(a.cmd) { ddd.mount_guard.data_problem(self_cfg) } else { ddd.mount_guard.problem(self_cfg) }
+    if unmounted.is_empty() { unmounted = take_over(self_cfg) }
     if !unmounted.is_empty() { complain(unmounted); return 1u8 }
     if a.cmd == "containers" { return containers(a, ctx) }
     if a.cmd == "settings" { return settings(a, ctx) }
-    if a.cmd == "schedule" { return schedule(a, ctx, worker_image, backup_source) }
+    if a.cmd == "schedule" { return schedule(a, ctx, wanted) }
     // So that a DDD that starts now leaves alone what this command makes.
-    let work = ddd.restore.begin_work(backup_dir)
+    let work = ddd.restore.begin_work(ctx.data())
     defer ddd.restore.end_turn(work)
-    if a.cmd == "list" { return list(a, backup_dir) }
+    if a.cmd == "list" { return list(a, ctx) }
     if a.cmd == "verify" { return verify(a, ctx) }
     if a.cmd == "download" { return download(a, backup_dir) }
     if a.cmd == "unpack" { return unpack(a, ctx) }
@@ -1040,7 +1061,7 @@ pub fn run(a: Args, sock_path: str, backup_dir: str, worker_image: str, backup_s
     if a.cmd == "restore" { return restore(a, ctx) }
 
     let name = a.pos[0u64].clone()
-    let level = if a.level == 0u64 { ddd.state.load_settings(backup_dir).default_compression_level } else { a.level.to_u8() }
+    let level = if a.level == 0u64 { ddd.state.load_settings(ctx.data()).default_compression_level } else { a.level.to_u8() }
     let opts = ddd.orchestrator.BackupOptions.full(level, a.quiesce)
     opts.include_secrets = !a.no_secrets
     if a.changes { opts.style = "changes" }

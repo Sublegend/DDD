@@ -213,7 +213,8 @@ pub struct Part {
 }
 
 pub struct Split {
-    dir: str,
+    dir: str,     // where the archives belong
+    staging: str, // where they are put together
     tag: str,
     error: str,
     note: Option<Note>,
@@ -233,8 +234,8 @@ pub fn is_set(head: [u8]) -> bool {
     head.len() >= 512u64 && ddd.tar_gzip.extract_cstr_field(head[0u64..100u64]) == MARK && ddd.tar_gzip.header_checksum_ok(head[0u64..512u64])
 }
 
-pub fn Split.into(dir: str) -> Split {
-    Split { dir: dir.clone(), tag: "upload_${std.perf.now_ns()}.tmp", error: "", note: .None, parts: [], ended: false, head: std.bytes.Bytes.with_capacity(512u64), pax: ddd.tar_gzip.empty_pax(), kind: "skip", text: std.bytes.Bytes.new(), left: 0u64, pad: 0u64, out: -1i32 }
+pub fn Split.into(dirs: ddd.storage.Dirs) -> Split {
+    Split { dir: dirs.backup.clone(), staging: dirs.staging.clone(), tag: "upload_${std.perf.now_ns()}.tmp", error: "", note: .None, parts: [], ended: false, head: std.bytes.Bytes.with_capacity(512u64), pax: ddd.tar_gzip.empty_pax(), kind: "skip", text: std.bytes.Bytes.new(), left: 0u64, pad: 0u64, out: -1i32 }
 }
 
 /// Take the next piece. False when something is wrong: `error` says what.
@@ -316,7 +317,7 @@ fn Split.file_begins(mut s: Split, name: str, size: u64) needs { std.sys.Fs } {
     }
     s.kind = "file"
     let why = ""
-    s.out = try { std.os.into_raw(std.sys.Fs.open("${path}.${s.tag}", std.sys.OpenHow.CreateNew)?) } catch { e => { why = ddd.posix.why_not_written(e.kind); -1i32 } }
+    s.out = try { std.os.into_raw(std.sys.Fs.open("${s.staging}/${name}.${s.tag}", std.sys.OpenHow.CreateNew)?) } catch { e => { why = ddd.posix.why_not_written(e.kind); -1i32 } }
     if s.out < 0i32 { s.error = "The backups in the file could not be written${why}"; return }
     s.parts.push(Part { filename: name.clone(), here: false })
 }
@@ -349,16 +350,16 @@ fn note_of(text: str) -> Option<Note> {
 
 /// Everything has arrived: give the archives their names. All of them, or the reason why not. The full one, which comes
 /// first in the file, gets its name first, so that no small one is ever here without it.
-pub fn Split.finish(mut s: Split) -> Result<Vec<Part>, str> needs { std.sys.Fs } {
+pub fn Split.finish(mut s: Split) -> Result<Vec<Part>, str> needs { std.sys.Fs, ddd.posix.PosixPerm } {
     let count = match s.note { .Some(n) => n.archives.len(), .None => 0u64 }
     if s.error.is_empty() && (!s.ended || count == 0u64 || s.parts.len() != count) { s.error = BROKEN.clone() }
     if !s.error.is_empty() { s.give_up(); return .Err(s.error.clone()) }
     for p in s.parts {
         if p.here { continue }
-        let path = "${s.dir}/${p.filename}"
-        if !ddd.orchestrator.install_new("${path}.${s.tag}", path) {
+        let why = ddd.orchestrator.deliver_archive("${s.staging}/${p.filename}.${s.tag}", "${s.dir}/${p.filename}", { (_: u64, _: u64) -> bool => true })
+        if !why.is_empty() {
             s.give_up()
-            return .Err("'${p.filename}' could not be put into the backup folder")
+            return .Err("'${p.filename}' could not be put into the backup folder: ${why}")
         }
     }
     .Ok(s.parts.clone())
@@ -367,7 +368,7 @@ pub fn Split.finish(mut s: Split) -> Result<Vec<Part>, str> needs { std.sys.Fs }
 /// Leave nothing half done behind.
 pub fn Split.give_up(mut s: Split) needs { std.sys.Fs } {
     s.close_file()
-    for p in s.parts { if !p.here { let _ = try { std.sys.Fs.remove("${s.dir}/${p.filename}.${s.tag}")? } catch { _ => () } } }
+    for p in s.parts { if !p.here { let _ = try { std.sys.Fs.remove("${s.staging}/${p.filename}.${s.tag}")? } catch { _ => () } } }
 }
 
 // ---- Such files in the backup folder ----
@@ -431,7 +432,8 @@ pub fn find(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>) -> Vec<Fou
 
 /// Take a file in the backup folder apart. It is gone afterwards: what was in it is there now. `tell` gets how much is
 /// done, and of how much, and can stop it.
-pub fn unpack(dir: str, name: str, tell: |u64, u64| -> bool) -> Result<Vec<Part>, str> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+pub fn unpack(dirs: ddd.storage.Dirs, name: str, tell: |u64, u64| -> bool) -> Result<Vec<Part>, str> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let dir = dirs.backup.clone()
     let path = "${dir}/${name}"
     if !ddd.posix.is_archive_name(name) { return .Err("Invalid filename") }
     let .Some(note) = read_note(path) else { return .Err("'${name}' is not a file with several backups of DDD") }
@@ -443,10 +445,11 @@ pub fn unpack(dir: str, name: str, tell: |u64, u64| -> bool) -> Result<Vec<Part>
         need = need + a.size_bytes
     }
     let full = ddd.tar_gzip.no_room(ddd.posix.free_bytes(dir), need)
+    if full.is_empty() && dirs.staging != dir { full = ddd.tar_gzip.no_room(ddd.posix.free_bytes(dirs.staging), need) }
     if !full.is_empty() { return .Err(full) }
     let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { _ => return .Err("'${name}' cannot be read") }
     let fd = std.os.from_raw(raw)
-    let s = Split.into(dir)
+    let s = Split.into(dirs)
     let buf = std.bytes.Bytes.with_capacity(PIECE_BYTES)
     let done: u64 = 0u64
     let stopped = false

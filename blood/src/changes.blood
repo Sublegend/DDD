@@ -199,7 +199,7 @@ pub struct Base {
 /// Below this, a small backup may be as large as its full one.
 const RENEW_BYTES: u64 = 67108864u64;
 
-fn index_home(backup_dir: str) -> str { "${backup_dir}/.ddd/index" }
+fn index_home(data_dir: str) -> str { "${data_dir}/.ddd/index" }
 
 fn archive_note(path: str) -> Option<ArchiveNote> needs { std.sys.Fs } {
     try {
@@ -209,21 +209,21 @@ fn archive_note(path: str) -> Option<ArchiveNote> needs { std.sys.Fs } {
 }
 
 /// The newest full backup of a container or stack that left an index, is still the file it was and has not failed a check.
-pub fn find_base(backup_dir: str, kind: str, name: str) -> Base needs { std.sys.Fs, ddd.crypt.Keys } {
+pub fn find_base(dirs: ddd.storage.Dirs, kind: str, name: str) -> Base needs { std.sys.Fs, ddd.crypt.Keys } {
     let none = Base { archive: "", dir: "", why: "There was no full backup to build on yet, so this is one" }
-    let checks = match ddd.state.read_checks(backup_dir) { .Ok(c) => c.clone(), .Err(_) => {
+    let checks = match ddd.state.read_checks(dirs.data) { .Ok(c) => c.clone(), .Err(_) => {
         none.why = "It is not known whether the last full backup passed its check, so this is a new full one"
         return none
     } }
-    let items = ddd.orchestrator.list_backup_archives(backup_dir)
+    let items = ddd.orchestrator.list_backup_archives(dirs.backup)
     for i in items.clone() {
         if i.kind != kind || i.target_name != name || !i.base.is_empty() || time_in_name(i.filename).is_empty() { continue }
-        let dir = "${index_home(backup_dir)}/${i.filename}"
+        let dir = "${index_home(dirs.data)}/${i.filename}"
         let noted = try { std.json.decode<ArchiveNote>(std.sys.Fs.read_text("${dir}/archive.json")?)? } catch { _ => continue }
         let now = match archive_note(i.path) { .Some(n) => move n, .None => continue }
         if now.size != noted.size || now.modified_ns != noted.modified_ns { continue }
         // A new one that builds on it would pass its own check and still be of no use.
-        if ddd.state.failed_check(backup_dir, i.filename, checks) {
+        if ddd.state.failed_check(dirs.backup, i.filename, checks) {
             none.why = "The last full backup failed its check, so this is a new full one"
             continue
         }
@@ -281,15 +281,13 @@ pub fn who_has_image(dir: str, fingerprint: str) -> str needs { std.sys.Fs } {
 }
 
 /// Put the index of a new full backup in its place. Only the newest one of each container or stack is of use.
-pub fn adopt_index(backup_dir: str, from_dir: str, archive: str) needs { std.sys.Fs } {
-    let note = match archive_note("${backup_dir}/${archive}") { .Some(n) => move n, .None => return }
+pub fn adopt_index(dirs: ddd.storage.Dirs, from_dir: str, archive: str) needs { std.sys.Fs } {
+    let note = match archive_note("${dirs.backup}/${archive}") { .Some(n) => move n, .None => return }
     if !ddd.orchestrator.write_file("${from_dir}/archive.json", std.json.encode(note)) { return }
-    let home = index_home(backup_dir)
-    let _ = try {
-        std.sys.Fs.make_dir_all(home)?
-        std.sys.Fs.rename(from_dir, "${home}/${archive}")?
-    } catch { std.sys.IoError { .. } => return }
-    let items = ddd.orchestrator.list_backup_archives(backup_dir)
+    let home = index_home(dirs.data)
+    let _ = try { std.sys.Fs.make_dir_all(home)? } catch { std.sys.IoError { .. } => return }
+    if !ddd.storage.place_folder(from_dir, "${home}/${archive}") { return }
+    let items = ddd.orchestrator.list_backup_archives(dirs.backup)
     let mine = ""
     for i in items { if i.filename == archive { mine = "${i.kind}:${i.target_name}" } }
     let entries = try { std.sys.Fs.list(home)? } catch { std.sys.IoError { .. } => return }

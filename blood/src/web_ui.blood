@@ -862,6 +862,7 @@ fn ui_body_html() -> str {
           <div class="search"><svg class="ic"><use href="#i-search"/></svg><input id="bSearch" class="input" type="search" placeholder="Search" aria-label="Search backups" /></div>
           <select id="bJob" class="input" style="width:auto;max-width:190px" aria-label="Filter by job" hidden></select>
           <input id="uploadInput" type="file" accept=".tar.gz,.gz,.tar,.age" multiple hidden />
+          <button class="icon-btn" id="bRefresh" data-act="refresh-backups" title="Read the backup folder again" aria-label="Refresh backups"><svg class="ic"><use href="#i-refresh"/></svg></button>
           <button class="btn primary" id="uploadBtn" data-act="upload"><svg class="ic"><use href="#i-up"/></svg><span id="uploadLabel">Upload</span></button>
         </div>
       </div>
@@ -871,6 +872,7 @@ fn ui_body_html() -> str {
           <option value="size-down">Largest first</option><option value="size-up">Smallest first</option>
         </select>
       </div>
+      <div id="leftovers" role="status" hidden></div>
       <div id="setList"></div>
       <div id="backupList"></div>
       <div id="offsiteList" hidden></div>
@@ -1015,7 +1017,7 @@ fn ui_body_html() -> str {
       </div>
 
       <div class="sec">
-        <header><h2>Offsite</h2><p>Replicate backups to S3 or WebDAV.</p></header>
+        <header><h2>Offsite</h2><p>Replicate backups to S3, WebDAV, or another drive.</p></header>
         <div id="offsite"></div>
       </div>
 
@@ -1029,6 +1031,11 @@ fn ui_body_html() -> str {
       </div>
 
       <div class="sec">
+        <header><h2>Storage</h2><p>Where DDD keeps its own data, work in progress, and finished backups.</p></header>
+        <div id="storage"></div>
+      </div>
+
+      <div class="sec">
         <header><h2>System</h2></header>
         <dl class="kv" id="sysInfo"></dl>
       </div>
@@ -1039,7 +1046,7 @@ fn ui_body_html() -> str {
       </div>
 
       <div class="sec">
-        <header><h2>Audit log</h2><p>Stored in <span class="mono">/backups/.ddd/audit.jsonl</span></p></header>
+        <header><h2>Audit log</h2><p>Stored in <span class="mono" id="auditPath">/backups/.ddd/audit.jsonl</span></p></header>
         <div id="audit"></div>
       </div>
     </section>
@@ -1286,6 +1293,7 @@ async function loadHealth() {
     $('memory').textContent = h.rss_kb ? (h.rss_kb / 1024).toFixed(1) + ' MiB' : '';
     $('memory').title = 'Memory used by DDD' + (h.peak_rss_kb ? ' (peak ' + (h.peak_rss_kb / 1024).toFixed(1) + ' MiB)' : '');
     renderProblems();
+    renderStorage();
     $('unlocked').hidden = h.auth_enabled !== false || sessionStorage.getItem('ddd-unlocked') === '1';
   } catch { /* the connection indicator covers this */ }
 }
@@ -1293,6 +1301,34 @@ function renderProblems() {
   const ps = state.health.problems || [], el = $('problems');
   el.hidden = !ps.length;
   el.innerHTML = ps.map(p => callout('err', esc(p))).join('') + (ps.length ? '<button class="btn quiet sm" style="margin-left:-11px" data-act="tab" data-view="jobs">Open jobs</button>' : '');
+}
+/* ---------- storage ---------- */
+function renderStorage() {
+  const h = state.health, mono = x => `<span class="mono">${esc(x)}</span>`;
+  if (!h.backup_dir) return;
+  $('auditPath').textContent = (h.data_dir || h.backup_dir) + '/.ddd/audit.jsonl';
+  const free = what => { const d = (h.disks || []).find(x => x.folders.includes(what)); return d ? fmtBytes(d.free_bytes) + ' free' : ''; };
+  const row = (label, dir, source, ok, problem, what, note) => [label, mono(dir) + (source ? ` <span class="muted">from</span> ${mono(source)}` : '') + (ok === false ? ` <span class="err" title="${esc(problem || '')}">Not available</span>` : free(what) ? ` <span class="muted">· ${free(what)}</span>` : '') + tip(note)];
+  const apart = h.split && !(h.disks || []).some(d => d.folders.includes('data') && d.folders.includes('backups'));
+  const every = state.settings.verify_every_days ?? 30;
+  $('storage').innerHTML = kv([
+    row('Data', h.data_dir, h.data_mount_source, h.data_ok, h.data_problem, 'data', 'Jobs, settings, history, and file lists. Small, and best on a fast local disk.'),
+    row('Staging', h.staging_dir, h.staging_mount_source, h.staging_ok, h.staging_problem, 'staging', 'Backups are built and verified here before they move to the backup folder. Needs room for your largest backup.'),
+    row('Backups', h.backup_dir, h.backup_mount_source, h.backup_ok, h.backup_problem, 'backups', 'Finished backups. Can be a slow or remote drive.'),
+    h.offsite_dir ? row('Offsite', h.offsite_dir, h.offsite_mount_source, h.offsite_ok, h.offsite_problem, 'offsite', 'Every backup is copied to this second drive.') : null
+  ]) + (h.split ? '' : `<p class="hint" style="margin-top:12px">Everything shares one folder. Mount ${mono('/data')} for DDD’s own files and ${mono('/backups')} for the archives to keep them on separate drives.</p>`)
+    + (apart ? `<p class="hint" style="margin-top:12px">${every ? `DDD reads each backup again every ${every} days. On a slow or metered drive, choose a longer interval under Verification.` : 'Periodic verification is off. Turning it on under Verification finds damage on the backup drive early.'}</p>` : '');
+  const left = h.leftovers || {}, el = $('leftovers'), busy = Object.values(state.jobs).some(j => isMove(j) && jobActive(j));
+  el.hidden = !left.count;
+  keepHtml(el, left.count ? callout('info', `${plural(left.count, 'backup')} (${fmtBytes(left.bytes)}) ${left.count === 1 ? 'is' : 'are'} still in ${mono(h.data_dir)}. Move ${left.count === 1 ? 'it' : 'them'} so DDD can list and restore ${left.count === 1 ? 'it' : 'them'}.<div style="margin-top:8px"><button class="btn sm" data-act="move-leftovers" ${busy || !h.backup_ok ? 'disabled' : ''}>${busy ? 'Moving…' : `Move to ${esc(h.backup_dir)}`}</button></div>`) : '');
+}
+async function moveLeftovers() {
+  try {
+    const res = await post('/api/storage/move-leftovers');
+    if (!res.ok) throw new Error(res.error || 'no answer');
+    trackJob(res.job_id, state.health.backup_dir, 'move_leftovers');
+    renderStorage();
+  } catch (e) { toast('Could not start: ' + e.message, 'err'); }
 }
 async function loadContainers() {
   try {
@@ -1305,9 +1341,10 @@ async function loadContainers() {
   renderDocker();
   if (!$('schForm').hidden) renderTargets();
 }
-async function loadBackups() {
+/* The server remembers the list for a minute. `afresh` makes it look into the folder again. */
+async function loadBackups(afresh) {
   try {
-    const [res, off] = await Promise.all([api('/api/backups'), api('/api/offsite').catch(() => ({}))]);
+    const [res, off] = await Promise.all([api('/api/backups' + (afresh === true ? '?refresh=1' : '')), api('/api/offsite').catch(() => ({}))]);
     state.offsite = off.offsite || state.offsite;
     state.backups = (res.archives || []).slice().sort((a, b) => b.modified_epoch - a.modified_epoch);
     state.sets = res.sets || [];
@@ -1353,6 +1390,7 @@ async function loadSettings() {
     }
     if (!$('careForm').contains(document.activeElement)) fillCare();
     renderSystem();
+    renderStorage();
     renderDrills();
     renderOffsite();
     renderHistory();
@@ -1804,14 +1842,17 @@ function renderOffsite() {
   if (!o.set) {
     $('offsite').innerHTML = `<p class="none" style="margin-bottom:14px">Disabled. Configure via environment variables:</p>${kv([
       ['S3 bucket', `B2, R2, Wasabi, AWS, or MinIO: ${mono('DDD_S3_ENDPOINT')}, ${mono('DDD_S3_BUCKET')}, ${mono('DDD_S3_ACCESS_KEY')}, ${mono('DDD_S3_SECRET_KEY')}`],
-      ['WebDAV', `Nextcloud, Hetzner Storage Box, or NAS: ${mono('DDD_WEBDAV_URL')}, ${mono('DDD_WEBDAV_USER')}, ${mono('DDD_WEBDAV_PASSWORD')}`]
+      ['WebDAV', `Nextcloud, Hetzner Storage Box, or NAS: ${mono('DDD_WEBDAV_URL')}, ${mono('DDD_WEBDAV_USER')}, ${mono('DDD_WEBDAV_PASSWORD')}`],
+      ['Another drive', `USB disk or second NAS: mount it at ${mono('/offsite')}`]
     ])}`;
     return;
   }
   if ($('offsite').contains(document.activeElement) && document.activeElement.tagName === 'SELECT') return;
-  const left = (o.waiting || []).length, follow = state.settings.offsite_delete === 'follow', dav = o.kind === 'webdav';
+  const left = (o.waiting || []).length, follow = state.settings.offsite_delete === 'follow', dav = o.kind === 'webdav', folder = o.kind === 'folder';
   const delTip = follow
-    ? (dav ? '' : 'Object-locked copies stay protected. ') + 'Manually deleted backups keep their offsite copy. The newest 50 config snapshots stay.'
+    ? (dav || folder ? '' : 'Object-locked copies stay protected. ') + 'Manually deleted backups keep their offsite copy. The newest 50 config snapshots stay.'
+    : folder
+      ? 'DDD never deletes files on this drive automatically. Unplug or snapshot it to protect against ransomware on this host.'
     : dav
       ? 'DDD never deletes remote files automatically, though WebDAV credentials on this host could. Use server-side snapshots for immutability.'
       : 'DDD never deletes offsite copies. Use bucket lifecycle rules for remote retention.';
@@ -1819,10 +1860,10 @@ function renderOffsite() {
     ? 'Encrypted with DDD_ENCRYPTION_KEY, including notification credentials and hooks. Syncs on every change.'
     : 'Excludes notification credentials and hooks until DDD_ENCRYPTION_KEY is set. Syncs on every change.';
   $('offsite').innerHTML = (o.problem ? callout('err', esc(o.problem)) : '') + kv([
-    [dav ? 'Folder' : 'Bucket', mono(o.place)],
+    [dav || folder ? 'Folder' : 'Bucket', mono(o.place)],
     ['Connection', dav && !o.secure ? '<span class="warn">Unencrypted HTTP.</span> Use <span class="mono">https://</span> to protect credentials in transit.' : ''],
     ['Synced', `${plural((o.copied || []).length, 'archive')} of ${state.backups.length}`],
-    ['Pending', left ? `${plural(left, 'archive')}, ${fmtBytes(o.waiting_bytes || 0)}${o.sending ? ` · uploading ${esc(o.sending)} (${Math.floor((o.sent_bytes || 0) / (o.sending_bytes || 1) * 100)}%)` : ''}` : 'None'],
+    ['Pending', left ? `${plural(left, 'archive')}, ${fmtBytes(o.waiting_bytes || 0)}${o.sending ? ` · ${folder ? 'copying' : 'uploading'} ${esc(o.sending)} (${Math.floor((o.sent_bytes || 0) / (o.sending_bytes || 1) * 100)}%)` : ''}` : 'None'],
     ['Retry', o.error && o.next_try ? `${esc(o.error)} · next try ${until(o.next_try)}` : ''],
     ['Encryption', state.health.encryption ? 'Enabled' : '<span class="warn">Off.</span> Set <span class="mono">DDD_ENCRYPTION_KEY</span> before storing sensitive backups offsite.']
   ]) + `<div class="form" style="margin-top:18px"><div class="field"><label for="offDel">Offsite pruning${tip(delTip, 'l')}</label><select id="offDel" class="input"><option value="never">Keep offsite copy (recommended)</option><option value="follow"${follow ? ' selected' : ''}>Mirror local retention</option></select></div>
@@ -2606,16 +2647,18 @@ const isRestore = j => ['restore', 'stack_restore', 'files_restore'].includes(j.
 const isDrill = j => j.kind === 'drill';
 const isFetch = j => j.kind === 'offsite_fetch';
 const isUnpack = j => j.kind === 'unpack';
+const isMove = j => j.kind === 'move_leftovers';
 const jobActive = j => j.status === 'queued' || j.status === 'running';
 function jobStage(j) {
   if (j.kind === 'backup_job' && j.stage) return j.stage;
   if (!j.status || j.status === 'queued') return 'Waiting to start…';
   if (j.kind === 'stack_restore' && j.stage) return j.stage;
   if (isUnpack(j)) return 'Unpacking…';
+  if (isMove(j)) return 'Moving…';
   return isRestore(j) ? 'Verifying and unpacking…' : 'Copying files and writing checksums…';
 }
-/* Only bringing a copy back and unpacking count bytes. Everything else shows that it works and for how long, never a made-up percentage. */
-const jobShare = j => (isFetch(j) || isUnpack(j)) && j.status === 'running' && j.progress_pct > 0 ? j.progress_pct : 0;
+/* Only bringing a copy back, unpacking and moving count bytes. Everything else shows that it works and for how long, never a made-up percentage. */
+const jobShare = j => (isFetch(j) || isUnpack(j) || isMove(j)) && j.status === 'running' && j.progress_pct > 0 ? j.progress_pct : 0;
 const jobTrack = j => jobShare(j) ? `<div class="track"><i style="width:${jobShare(j)}%"></i></div>` : '<div class="track indet"><i></i></div>';
 const jobAmount = j => jobShare(j) ? `<span class="num muted">${jobShare(j)}%</span>` : j.since ? `<span class="num muted" data-since="${j.since}" aria-hidden="true"></span>` : '';
 function howLong(ms) {
@@ -2674,6 +2717,13 @@ function settleToast(j, mine) {
     else { toast(j.status === 'cancelled' ? 'Stopped. The file is as it was' : 'Unpacking failed: ' + (j.error || j.target), j.status === 'cancelled' ? '' : 'err'); loadBackups(); }
     return;
   }
+  if (isMove(j)) {
+    const r = jobResult(j), n = (r.moved || []).length, same = (r.skipped || []).length;
+    if (j.status === 'done') toast(`${plural(n, 'backup')} moved to ${j.target}` + (same ? `. ${same} stayed: a file of the same name is already there` : ''), same ? '' : 'ok');
+    else toast(j.status === 'cancelled' ? `Stopped. ${plural(n, 'backup')} moved so far` : 'Moving failed: ' + (j.error || ''), j.status === 'cancelled' ? '' : 'err');
+    loadBackups();
+    return;
+  }
   const visible = mine && drawer === 'backup';
   if (j.status === 'done') {
     if (mine) {
@@ -2695,7 +2745,7 @@ function settleToast(j, mine) {
 }
 async function cancelJob(id) {
   const j = state.jobs[id];
-  if (!j || !await (isUnpack(j) ? confirmBox('Stop unpacking?', 'The file stays as it is.', 'Stop') : isFetch(j) ? confirmBox('Stop bringing it back?', 'The offsite copy stays.', 'Stop') : confirmBox('Cancel this backup?', 'What was copied so far is thrown away. Earlier backups stay.', 'Cancel backup'))) return;
+  if (!j || !await (isMove(j) ? confirmBox('Stop moving?', 'Backups that have moved stay there. The rest stays where it is.', 'Stop') : isUnpack(j) ? confirmBox('Stop unpacking?', 'The file stays as it is.', 'Stop') : isFetch(j) ? confirmBox('Stop bringing it back?', 'The offsite copy stays.', 'Stop') : confirmBox('Cancel this backup?', 'What was copied so far is thrown away. Earlier backups stay.', 'Cancel backup'))) return;
   try {
     const res = await post('/api/jobs/' + encodeURIComponent(id) + '/cancel');
     if (!res.ok) throw new Error(res.error || 'DDD did not accept it');
@@ -2711,7 +2761,7 @@ function renderJobbar() {
   if (el.hidden) return;
   if (!restoring) {
     const j = active[0];
-    keepHtml(el, `<div><span class="trunc">${isDrill(j) ? 'Testing the restore of' : isRestore(j) ? 'Restoring' : isFetch(j) ? 'Bringing back' : isUnpack(j) ? 'Unpacking' : 'Backing up'} <strong>${esc(j.target)}</strong>${(j.kind === 'backup_job' || j.kind === 'stack_restore' || isDrill(j)) && j.stage && j.status === 'running' ? ` <span class="muted">${esc(j.stage)}</span>` : ''}${active.length > 1 ? ` <span class="muted">and ${active.length - 1} more</span>` : ''}</span>${jobTrack(j)}${jobAmount(j)}${isRestore(j) || isDrill(j) ? '' : `<button class="btn quiet sm" data-act="cancel-job" data-id="${esc(j.id)}" ${j.cancelling ? 'disabled' : ''}>${j.cancelling ? 'Cancelling…' : 'Cancel'}</button>`}</div>`);
+    keepHtml(el, `<div><span class="trunc">${isDrill(j) ? 'Testing the restore of' : isRestore(j) ? 'Restoring' : isFetch(j) ? 'Bringing back' : isUnpack(j) ? 'Unpacking' : isMove(j) ? 'Moving backups to' : 'Backing up'} <strong>${esc(j.target)}</strong>${(j.kind === 'backup_job' || j.kind === 'stack_restore' || isDrill(j)) && j.stage && j.status === 'running' ? ` <span class="muted">${esc(j.stage)}</span>` : ''}${active.length > 1 ? ` <span class="muted">and ${active.length - 1} more</span>` : ''}</span>${jobTrack(j)}${jobAmount(j)}${isRestore(j) || isDrill(j) ? '' : `<button class="btn quiet sm" data-act="cancel-job" data-id="${esc(j.id)}" ${j.cancelling ? 'disabled' : ''}>${j.cancelling ? 'Cancelling…' : 'Cancel'}</button>`}</div>`);
   } else {
     const r = state.jobs[rs.jobId] || {};
     keepHtml(el, `<div><span class="trunc">Restoring <strong>${esc(rs.item.target_name)}</strong>${r.kind === 'stack_restore' && r.stage ? ` <span class="muted">${esc(r.stage)}</span>` : ''}${active.length ? ` <span class="muted">and ${active.length} more</span>` : ''}</span>${jobTrack(r)}${jobAmount(r)}<button class="btn quiet sm" data-act="show-restore">Show</button></div>`);
@@ -3902,7 +3952,7 @@ function renderSystem() {
   const encTip = h.encryption
     ? 'New backups are encrypted in standard age format. Pass multiple keys separated by commas or newlines to rotate keys while still decrypting older backups.'
     : `Run "docker run --rm ${img} keygen" to create an age key, then set DDD_ENCRYPTION_KEY (or DDD_ENCRYPTION_KEY_FILE / DDD_ENCRYPTION_PASSPHRASE) when starting DDD.\n\nKeep a copy of the key off-host — lost keys cannot be recovered.`;
-  const offTip = 'Set S3 env vars (DDD_S3_ENDPOINT, DDD_S3_BUCKET, DDD_S3_ACCESS_KEY, DDD_S3_SECRET_KEY) or WebDAV (DDD_WEBDAV_URL, DDD_WEBDAV_USER, DDD_WEBDAV_PASSWORD) when starting DDD.';
+  const offTip = 'Set S3 env vars (DDD_S3_ENDPOINT, DDD_S3_BUCKET, DDD_S3_ACCESS_KEY, DDD_S3_SECRET_KEY), WebDAV (DDD_WEBDAV_URL, DDD_WEBDAV_USER, DDD_WEBDAV_PASSWORD), or mount another drive at /offsite when starting DDD.';
   const pwTip = 'Set DDD_PASSWORD when starting DDD to require login. Optionally set DDD_API_TOKEN or DDD_READONLY_TOKEN for scripts and monitoring.';
   const limTip = 'Override in Compose env vars: DDD_THREADS (1–32 compress & I/O threads per worker), DDD_STACK_WORKERS (1–8 parallel services per stack), and DDD_WORKER_MEM_LIMIT (e.g. 512m, 2g).';
   const load = state.settings.backup_load || 'auto';
@@ -3913,8 +3963,7 @@ function renderSystem() {
   const memText = fmtBytes(h.worker_mem_limit_bytes || 536870912);
   $('sysInfo').innerHTML = [
     ['Version', '<a href="' + document.querySelector('.brand a').href + '" target="_blank" rel="noopener noreferrer" title="See all versions on GitHub">' + esc(h.version || '') + '</a>'],
-    ['Storage', `${plural(d.archive_count || 0, 'archive')}, ${fmtBytes(d.total_bytes || 0)}`],
-    ['Backup folder', mono(d.backup_dir || '/backups') + (h.backup_mount_source ? ` <span class="muted">from</span> ${mono(h.backup_mount_source)}` : '')],
+    ['Archives', `${plural(d.archive_count || 0, 'archive')}, ${fmtBytes(d.total_bytes || 0)}`],
     ['Docker', esc([h.docker_version, [h.host_os, h.host_arch].filter(Boolean).join('/')].filter(Boolean).join(', '))],
     ['Worker image', mono(img)],
     ['Worker limits', `${esc(thrText)} · ${esc(swText)} · ${esc(memText)}` + tip(limTip)],
@@ -3930,7 +3979,7 @@ function logTable(key, rows, head, line, none) {
   return `<div class="scroll-x"><table><thead><tr>${head}</tr></thead><tbody>${shown.map(line).join('')}</tbody></table></div>` +
     (rows.length > 6 ? `<div class="sec-foot"><button class="btn quiet sm" style="margin-left:-11px" data-act="show-all" data-key="${key}">${state.showAll[key] ? 'Show fewer' : 'Show all ' + rows.length}</button></div>` : '');
 }
-const JOBS = { offsite: 'Offsite copy', offsite_fetch: 'Bring back', unpack: 'Unpack', backup: 'Backup', stack_backup: 'Stack backup', backup_job: 'Backup job', restore: 'Restore', drill: 'Restore test', stack_restore: 'Stack restore', files_restore: 'Files put back', remove_clone: 'Remove clone', verify: 'Verify', upload: 'Upload', delete: 'Delete', cancel: 'Cancelled backup', notify: 'Message', login_failed: 'Failed sign-in', login_locked: 'Sign-in locked', csrf_blocked: 'Blocked request' };
+const JOBS = { offsite: 'Offsite copy', offsite_fetch: 'Bring back', unpack: 'Unpack', move_leftovers: 'Move backups', storage: 'Storage', backup: 'Backup', stack_backup: 'Stack backup', backup_job: 'Backup job', restore: 'Restore', drill: 'Restore test', stack_restore: 'Stack restore', files_restore: 'Files put back', remove_clone: 'Remove clone', verify: 'Verify', upload: 'Upload', delete: 'Delete', cancel: 'Cancelled backup', notify: 'Message', login_failed: 'Failed sign-in', login_locked: 'Sign-in locked', csrf_blocked: 'Blocked request' };
 function renderHistory() {
   $('history').innerHTML = logTable('history', state.history.slice().reverse().slice(0, 50),
     '<th>Job</th><th>Target</th><th class="r hide-sm">Size</th><th class="r hide-sm">Time</th><th class="r">When</th>',
@@ -3953,6 +4002,8 @@ const ACTIONS = {
   tab: d => switchView(d.view),
   'blood-toggle': () => toggleBlood(),
   refresh: () => refreshAll(),
+  'refresh-backups': async (d, el) => { const b = $('bRefresh'); b.disabled = true; await Promise.all([loadBackups(true), loadHealth()]); b.disabled = false; },
+  'move-leftovers': moveLeftovers,
   logout,
   'dismiss-unlocked': () => { sessionStorage.setItem('ddd-unlocked', '1'); $('unlocked').hidden = true; },
   filter: d => { setFilter(d.filter); renderDocker(); },

@@ -63,8 +63,8 @@ pub fn worker_limits_json(load: str) -> str {
     if load == "gentle" { ",\"CpuShares\":64,\"NanoCpus\":1000000000" } else if load == "auto" { ",\"CpuShares\":128" } else { "" }
 }
 
-fn load_of(opts: BackupOptions, backup_dir: str) -> str needs { std.sys.Fs } {
-    if opts.load.is_empty() { ddd.state.load_settings(backup_dir).backup_load } else { opts.load.clone() }
+fn load_of(opts: BackupOptions, data_dir: str) -> str needs { std.sys.Fs } {
+    if opts.load.is_empty() { ddd.state.load_settings(data_dir).backup_load } else { opts.load.clone() }
 }
 
 /// Why these options cannot be used; empty when they can.
@@ -160,31 +160,31 @@ fn holds_db(is_db: bool, place: Option<(u64, str)>, i: u64) -> bool {
 }
 
 /// Forget a finished job's mark, or all of them when no job is running.
-pub fn clear_cancel(backup_dir: str, job_id: str) needs { std.sys.Fs } {
+pub fn clear_cancel(data_dir: str, job_id: str) needs { std.sys.Fs } {
     if job_id.is_empty() {
-        let _ = try { std.sys.Fs.remove_tree("${backup_dir}/.ddd/cancel")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove_tree("${data_dir}/.ddd/cancel")? } catch { std.sys.IoError { .. } => () }
     } else {
-        let _ = try { std.sys.Fs.remove(cancel_mark(backup_dir, job_id))? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove(cancel_mark(data_dir, job_id))? } catch { std.sys.IoError { .. } => () }
     }
 }
 
 /// A file with this name says that the job is to stop.
-pub fn cancel_mark(backup_dir: str, job_id: str) -> str {
-    if job_id.is_empty() { "" } else { "${backup_dir}/.ddd/cancel/${ddd.golden_record.sanitize_docker_name(job_id)}" }
+pub fn cancel_mark(data_dir: str, job_id: str) -> str {
+    if job_id.is_empty() { "" } else { "${data_dir}/.ddd/cancel/${ddd.golden_record.sanitize_docker_name(job_id)}" }
 }
 
-pub fn is_cancelled(backup_dir: str, job_id: str) -> bool needs { std.sys.Fs } {
+pub fn is_cancelled(data_dir: str, job_id: str) -> bool needs { std.sys.Fs } {
     if job_id.is_empty() { return false }
-    try { std.sys.Fs.exists(cancel_mark(backup_dir, job_id))? } catch { std.sys.IoError { .. } => false }
+    try { std.sys.Fs.exists(cancel_mark(data_dir, job_id))? } catch { std.sys.IoError { .. } => false }
 }
 
 pub const CANCELLED: str = "Cancelled"
 
 /// Stop a backup: the mark keeps new steps from starting, and killing the worker ends the current one. The backup itself
 /// then resumes a paused container and deletes what it wrote.
-pub fn cancel_backup(sock_path: str, backup_dir: str, job_id: str) -> bool needs { std.sys.Net, std.sys.Fs } {
-    let _ = try { std.sys.Fs.make_dir_all("${backup_dir}/.ddd/cancel")? } catch { std.sys.IoError { .. } => return false }
-    if !write_file(cancel_mark(backup_dir, job_id), "") { return false }
+pub fn cancel_backup(sock_path: str, data_dir: str, job_id: str) -> bool needs { std.sys.Net, std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all("${data_dir}/.ddd/cancel")? } catch { std.sys.IoError { .. } => return false }
+    if !write_file(cancel_mark(data_dir, job_id), "") { return false }
     let filter = ddd.docker_api.url_encode_segment("{\"label\":[\"ddd.job=${job_id}\"]}")
     let list = try { ddd.docker_api.get_json(sock_path, "/containers/json?filters=${filter}")? } catch { _ => return true }
     for i in 0u64..list.len() {
@@ -811,8 +811,8 @@ pub fn is_docker_socket(m: ddd.golden_record.MountInfo) -> bool {
 
 /// While a container is paused or stopped for a backup, this file says so. It keeps two backups from undoing each
 /// other's pause, and lets the next start of DDD resume the container if this one is killed.
-fn quiesce_marker(backup_dir: str, container_id: str) -> str {
-    "${backup_dir}/.ddd/resume/${container_id}"
+fn quiesce_marker(data_dir: str, container_id: str) -> str {
+    "${data_dir}/.ddd/resume/${container_id}"
 }
 
 /// Write a new marker file. When it cannot be written completely, nothing of it stays: half of one would hold up every
@@ -837,8 +837,8 @@ pub fn make_marker(path: str, content: str) needs { std.sys.Fs } fails { std.sys
 
 /// Put another text into a marker, or leave it as it was. The new one is written beside the folder of the markers, where
 /// nobody takes it for one of them.
-pub fn replace_marker(backup_dir: str, path: str, content: str) -> bool needs { std.sys.Fs } {
-    let tmp = "${backup_dir}/.ddd/marker_${try { path.rsplit_once("/")?.after.clone() } catch { _ => "" }}_${std.perf.now_ns()}.tmp"
+pub fn replace_marker(data_dir: str, path: str, content: str) -> bool needs { std.sys.Fs } {
+    let tmp = "${data_dir}/.ddd/marker_${try { path.rsplit_once("/")?.after.clone() } catch { _ => "" }}_${std.perf.now_ns()}.tmp"
     // When this fails, it leaves nothing of its own, and what is there belongs to somebody else.
     if !(try { make_marker(tmp, content)?; true } catch { std.sys.IoError { .. } => false }) { return false }
     try { std.sys.Fs.rename(tmp, path)?; true } catch {
@@ -862,9 +862,9 @@ pub fn read_marker(text: str) -> (str, str) {
 }
 
 /// Returns an error text, empty when the container is now quiet.
-pub fn quiesce_container(sock_path: str, backup_dir: str, container_id: str, name: str, how: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let _ = try { std.sys.Fs.make_dir_all("${backup_dir}/.ddd/resume")? } catch { _ => () }
-    let marked = try { make_marker(quiesce_marker(backup_dir, container_id), how)?; "" } catch {
+pub fn quiesce_container(sock_path: str, data_dir: str, container_id: str, name: str, how: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let _ = try { std.sys.Fs.make_dir_all("${data_dir}/.ddd/resume")? } catch { _ => () }
+    let marked = try { make_marker(quiesce_marker(data_dir, container_id), how)?; "" } catch {
         e => if e.kind is std.sys.IoKind.Exists { "another backup is holding it" } else { "the backup folder is not writable" }
     }
     if !marked.is_empty() { return marked }
@@ -875,18 +875,18 @@ pub fn quiesce_container(sock_path: str, backup_dir: str, container_id: str, nam
     }
     if err.is_empty() { return "" }
     // Docker may have done it all the same.
-    let left = release_container(sock_path, backup_dir, container_id, name, how)
+    let left = release_container(sock_path, data_dir, container_id, name, how)
     if left.is_empty() || ddd.docker_api.is_missing(err) { err } else { "${err}. ${not_resumed(name, left)}" }
 }
 
 /// Resume a container. When Docker does not do it, the marker stays and says that it is up to `resume_late` now.
-pub fn release_container(sock_path: str, backup_dir: str, container_id: str, name: str, how: str, tries: u64 = 5u64) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn release_container(sock_path: str, data_dir: str, container_id: str, name: str, how: str, tries: u64 = 5u64) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let err = ddd.docker_api.resume_container(sock_path, container_id, how, tries)
-    let marker = quiesce_marker(backup_dir, container_id)
+    let marker = quiesce_marker(data_dir, container_id)
     if err.is_empty() || ddd.docker_api.is_missing(err) {
         let _ = try { std.sys.Fs.remove(marker)? } catch { _ => () }
     } else {
-        let _ = replace_marker(backup_dir, marker, "${how}\n${if name.is_empty() { container_id } else { name }}")
+        let _ = replace_marker(data_dir, marker, "${how}\n${if name.is_empty() { container_id } else { name }}")
     }
     err
 }
@@ -928,8 +928,8 @@ fn end_left_worker(sock_path: str, own: str, name: str) -> bool needs { std.sys.
 
 /// Put right what an earlier backup of this container has left, once. The caller has its lock; `sure` says whether that
 /// means anything here.
-fn mend_left(sock_path: str, backup_dir: str, own: str, container_id: str, sure: bool) -> Left needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let marker = quiesce_marker(backup_dir, container_id)
+fn mend_left(sock_path: str, data_dir: str, own: str, container_id: str, sure: bool) -> Left needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let marker = quiesce_marker(data_dir, container_id)
     let .Some(text) = marker_text(marker) else { return Left.Nothing }
     let (how, late) = read_marker(text)
     if how.is_empty() {
@@ -946,23 +946,23 @@ fn mend_left(sock_path: str, backup_dir: str, own: str, container_id: str, sure:
         if name.is_empty() { name = container_id.clone() }
         if !end_left_worker(sock_path, own, name) { return Left.Busy }
     }
-    Left.Tried { name: name.clone(), err: release_container(sock_path, backup_dir, container_id, name, how, 1u64) }
+    Left.Tried { name: name.clone(), err: release_container(sock_path, data_dir, container_id, name, how, 1u64) }
 }
 
 /// The containers that a backup has paused or stopped, or could not resume.
-pub fn held_containers(backup_dir: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn held_containers(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out = Vec.new<str>()
-    for e in try { std.sys.Fs.list("${backup_dir}/.ddd/resume")? } catch { _ => return out } { out.push(e.name.clone()) }
+    for e in try { std.sys.Fs.list("${data_dir}/.ddd/resume")? } catch { _ => return out } { out.push(e.name.clone()) }
     out
 }
 
 /// Try once more to resume a container that a backup could not, or did not live to. Returns its name and why it is still
 /// not back, empty when it is. None: a backup is working with it, or somebody else has done it.
-pub fn resume_late(sock_path: str, backup_dir: str, own: str, container_id: str) -> Option<(str, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let (free, sure, lock) = try_container(backup_dir, container_id)
+pub fn resume_late(sock_path: str, data_dir: str, own: str, container_id: str) -> Option<(str, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let (free, sure, lock) = try_container(data_dir, container_id)
     defer ddd.restore.end_turn(lock)
     if !free { return .None }
-    match mend_left(sock_path, backup_dir, own, container_id, sure) { Left.Tried { name, err } => .Some((name, err)), _ => .None }
+    match mend_left(sock_path, data_dir, own, container_id, sure) { Left.Tried { name, err } => .Some((name, err)), _ => .None }
 }
 
 // ---------------------------------------------------------------- one backup of a container at a time
@@ -972,8 +972,8 @@ const LONGEST_WAIT_S: u64 = 21600u64
 
 /// Take the lock of a container without waiting. Returns whether it is free, whether that is certain, and the lock, to be
 /// given to `ddd.restore.end_turn`. Some network drives know no locks: then it counts as free, but that is not certain.
-fn try_container(backup_dir: str, container_id: str) -> (bool, bool, i32) needs { std.sys.Fs } {
-    let dir = "${backup_dir}/.ddd/locks"
+fn try_container(data_dir: str, container_id: str) -> (bool, bool, i32) needs { std.sys.Fs } {
+    let dir = "${data_dir}/.ddd/locks"
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${container_id}.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return (true, false, -1i32) }
     let fd = std.os.from_raw(raw)
@@ -983,27 +983,27 @@ fn try_container(backup_dir: str, container_id: str) -> (bool, bool, i32) needs 
 }
 
 /// Does nobody work with this container, for certain?
-pub fn is_left(backup_dir: str, container_id: str) -> bool needs { std.sys.Fs } {
-    let (free, sure, lock) = try_container(backup_dir, container_id)
+pub fn is_left(data_dir: str, container_id: str) -> bool needs { std.sys.Fs } {
+    let (free, sure, lock) = try_container(data_dir, container_id)
     ddd.restore.end_turn(lock)
     free && sure
 }
 
-pub fn container_if_free(backup_dir: str, container_id: str) -> (bool, i32) needs { std.sys.Fs } {
-    let (free, _, lock) = try_container(backup_dir, container_id)
+pub fn container_if_free(data_dir: str, container_id: str) -> (bool, i32) needs { std.sys.Fs } {
+    let (free, _, lock) = try_container(data_dir, container_id)
     (free, lock)
 }
 
 /// Wait until no other backup works with this container. A second one would see it stopped or paused, take that for its
 /// usual state, and copy its files while the first one lets it run again. Returns the lock, why there can be no backup,
 /// and what to mention in it.
-pub fn hold_container(sock_path: str, backup_dir: str, own: str, container_id: str, name: str, job_id: str, longest_s: u64 = LONGEST_WAIT_S) -> (i32, str, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn hold_container(sock_path: str, data_dir: str, own: str, container_id: str, name: str, job_id: str, longest_s: u64 = LONGEST_WAIT_S) -> (i32, str, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let until = std.perf.now_ns() + longest_s * 1000000000u64
     while true {
-        if is_cancelled(backup_dir, job_id) { return (-1i32, CANCELLED, "") }
-        let (free, sure, lock) = try_container(backup_dir, container_id)
+        if is_cancelled(data_dir, job_id) { return (-1i32, CANCELLED, "") }
+        let (free, sure, lock) = try_container(data_dir, container_id)
         if free {
-            match mend_left(sock_path, backup_dir, own, container_id, sure) {
+            match mend_left(sock_path, data_dir, own, container_id, sure) {
                 Left.Nothing => return (lock, "", ""),
                 Left.Tried { err, .. } => return (lock, "", if err.is_empty() { "" } else { "'${name}' could not be resumed after an earlier backup and was not running during this one: ${err}" }),
                 Left.Busy => (),
@@ -1131,7 +1131,7 @@ fn hold_until_copied(sock_path: str, container_id: str, worker_id: str, dir: str
 /// The worker looks for SQLite files. If it finds some, it asks for the container to be paused, copies them aside, and
 /// says when it is done; the long rest of the backup then runs beside the working container. Returns an error text only
 /// when the container could not be resumed.
-fn freeze_on_request(sock_path: str, backup_dir: str, container_id: str, name: str, worker_id: str, dir: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn freeze_on_request(sock_path: str, data_dir: str, container_id: str, name: str, worker_id: str, dir: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let frozen = false
     let asked = false
     let turn: u64 = 0u64
@@ -1142,7 +1142,7 @@ fn freeze_on_request(sock_path: str, backup_dir: str, container_id: str, name: s
         if is_there("${dir}/done") { break }
         if !asked && is_there("${dir}/ask") {
             asked = true
-            let err = quiesce_container(sock_path, backup_dir, container_id, name, "pause")
+            let err = quiesce_container(sock_path, data_dir, container_id, name, "pause")
             frozen = err.is_empty()
             if frozen { before = look_at(sock_path, container_id) }
             leave_note("${dir}/go", if frozen { "ok" } else { "no ${err}" })
@@ -1163,7 +1163,7 @@ fn freeze_on_request(sock_path: str, backup_dir: str, container_id: str, name: s
     if !asked && !trouble.is_empty() { leave_note("${dir}/go", "no DDD could not reach Docker") }
     if !frozen { return "" }
     give_verdict(sock_path, container_id, dir, "done", before, true, trouble)
-    release_container(sock_path, backup_dir, container_id, name, "pause")
+    release_container(sock_path, data_dir, container_id, name, "pause")
 }
 
 /// Take a name for a new archive, unless it is in use or somebody is writing to it. The claim is the `.tmp` file that
@@ -1189,6 +1189,43 @@ pub fn install_new(from: str, path: str) -> bool needs { std.sys.Fs } {
     done
 }
 
+/// Give a finished archive, which may be on another disk, its place among the backups. Never replaces one, and never leaves
+/// a part of one: until all of it is on the disk its name ends in `.tmp`. Where it came from, it is gone afterwards.
+/// `cancel_check` gets how much is copied, and of how much, and answers whether to go on. Returns why it did not work,
+/// "stopped" when it was asked to stop.
+pub fn deliver_archive(from_path: str, to_path: str, cancel_check: |u64, u64| -> bool) -> str needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    if !claim_name(to_path) {
+        if is_there(to_path) { return "There is a backup of that name already" }
+        return if is_there("${to_path}.tmp") { "Somebody else is writing a backup of that name" } else { ddd.posix.folder_problem(ddd.golden_record.split_posix_parent_and_name(to_path).0) }
+    }
+    let why = deliver_claimed(from_path, to_path, cancel_check)
+    drop_claim(to_path)
+    why
+}
+
+/// The same for whoever has the name already, see `claim_name`, and gives it back afterwards.
+fn deliver_claimed(from_path: str, to_path: str, cancel_check: |u64, u64| -> bool) -> str needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let folder = ddd.golden_record.split_posix_parent_and_name(to_path).0
+    if is_there(to_path) { return "There is a backup of that name already" }
+    // One step, when both are on one disk.
+    if try { std.sys.Fs.rename(from_path, to_path)?; true } catch { _ => false } {
+        let _ = ddd.posix.sync_dir(folder)
+        return ""
+    }
+    let copied = ddd.storage.copy_synced(from_path, "${to_path}.tmp", cancel_check)
+    if !copied.why.is_empty() { return copied.why.clone() }
+    if is_there(to_path) { return "There is a backup of that name already" }
+    let why = try { std.sys.Fs.rename("${to_path}.tmp", to_path)?; "" } catch { std.sys.IoError { kind, .. } => "The copy could not be given its name${ddd.posix.why_not_written(kind)}" }
+    if !why.is_empty() { return why }
+    if !ddd.posix.sync_dir(folder) {
+        // The name may be gone after a power cut, so the one it came from has to stay.
+        let _ = try { std.sys.Fs.remove(to_path)? } catch { _ => () }
+        return "The disk with the backups did not confirm that the file is safe"
+    }
+    let _ = try { std.sys.Fs.remove(from_path)? } catch { _ => () }
+    ""
+}
+
 /// The time in an archive's name, which is claimed with it. A second backup within the same second must neither replace
 /// the first nor write to the same file.
 pub fn free_second(dir: str, before: str, epoch: u64, after: str) -> u64 needs { std.sys.Fs } {
@@ -1209,20 +1246,20 @@ pub fn free_second(dir: str, before: str, epoch: u64, after: str) -> u64 needs {
 }
 
 /// Resume whatever an interrupted backup left paused or stopped. Call once at start, before any backup.
-pub fn resume_interrupted(sock_path: str, backup_dir: str) -> Vec<str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn resume_interrupted(sock_path: str, data_dir: str) -> Vec<str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let done = Vec.new<str>()
-    let entries = try { std.sys.Fs.list("${backup_dir}/.ddd/resume")? } catch { _ => return done }
+    let entries = try { std.sys.Fs.list("${data_dir}/.ddd/resume")? } catch { _ => return done }
     for e in entries {
-        let .Some(text) = marker_text(quiesce_marker(backup_dir, e.name)) else { continue }
+        let .Some(text) = marker_text(quiesce_marker(data_dir, e.name)) else { continue }
         let (how, late) = read_marker(text)
         if how.is_empty() {
             // Nothing was paused or stopped yet when this was cut off. Its container may be down because somebody wants it so.
-            let _ = try { std.sys.Fs.remove(quiesce_marker(backup_dir, e.name))? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Fs.remove(quiesce_marker(data_dir, e.name))? } catch { std.sys.IoError { .. } => () }
             done.push("Removed an unfinished note about ${e.name}, and left that container as it is")
             continue
         }
         let name = if late.is_empty() { e.name.clone() } else { late }
-        let err = release_container(sock_path, backup_dir, e.name, name, how)
+        let err = release_container(sock_path, data_dir, e.name, name, how)
         done.push(if err.is_empty() { "Resumed ${name}" } else { "Could not resume ${name}: ${err}" })
     }
     done
@@ -1247,7 +1284,7 @@ fn verify_new_archive(
     expected_roots: Vec<str>,
     dump_file: str,
     with_image: bool,
-    backup_dir: str,
+    dirs: ddd.storage.Dirs,
     list_dir: str,
     name: str,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
@@ -1263,7 +1300,7 @@ fn verify_new_archive(
     }
     if !dump_file.is_empty() && !scan.db_dumps.contains("db_dumps/${dump_file}") { return "the database dump is not in the archive" }
     if with_image && !scan.has_image { return "the image is not in the archive" }
-    if listing && !side.list_lost { ddd.browse.keep_for_later(backup_dir, list_dir, name, scan, listed, body) }
+    if listing && !side.list_lost { ddd.browse.keep_for_later(dirs, list_dir, name, scan, listed, body) }
     ""
 }
 
@@ -1289,17 +1326,34 @@ pub fn leaked_secret_names(env: Vec<str>, record: str) -> Vec<str> {
     out
 }
 
-pub fn build_backup_mount_entry(self_cfg: ddd.docker_api.SelfMountConfig) -> str {
-    let b = std.bytes.Bytes.new()
-    if !self_cfg.backup_mount_source.is_empty() {
-        b.push_str(self_cfg.backup_mount_source)
-        b.push_str(":")
-        b.push_str(if self_cfg.backup_mount_target.is_empty() { self_cfg.backup_dir.clone() } else { self_cfg.backup_mount_target.clone() })
-        b.push_str(":rw")
-    } else {
-        b.push_str("${self_cfg.backup_dir}:${self_cfg.backup_dir}:rw")
+/// What a worker gets to see of DDD's own folders: "" for nothing, "ro" or "rw" for each. Folders on one volume come in
+/// with one entry, which may be written to when one of them may.
+pub fn build_worker_mounts(self_cfg: ddd.docker_api.SelfMountConfig, data: str, staging: str, backups: str) -> Vec<str> {
+    let found = Vec.new<(str, str)>()
+    for m in self_cfg.own_mounts() {
+        let how = if m.what == "data" { data.clone() } else if m.what == "staging" { staging.clone() } else if m.what == "backups" { backups.clone() } else { "" }
+        // Without folders of their own, all of it is in the backup folder.
+        if m.what == "backups" && self_cfg.data_dir.is_empty() { how = more_of(how, data) }
+        if m.what == "backups" && self_cfg.staging_dir.is_empty() && self_cfg.data_dir.is_empty() { how = more_of(how, staging) }
+        if m.what == "data" && self_cfg.staging_dir.is_empty() { how = more_of(how, staging) }
+        if how.is_empty() { continue }
+        let entry = if m.source.is_empty() { "${m.dir}:${m.dir}" } else { "${m.source}:${m.target}" }
+        let known = false
+        for i in 0u64..found.len() { if found[i].0 == entry { found[i] = (entry.clone(), more_of(found[i].1, how)); known = true } }
+        if !known { found.push((entry, how)) }
     }
-    try { b.to_str()? } catch { _ => "/backups:/backups:rw" }
+    let out = Vec.new<str>()
+    for (entry, how) in found { out.push("${entry}:${how}") }
+    out
+}
+
+fn more_of(a: str, b: str) -> str { if a == "rw" || b == "rw" { "rw" } else if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// Both lists of binds as one.
+pub fn with_mounts(own: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let out = own.clone()
+    for m in more { out.push(m.clone()) }
+    out
 }
 
 /// Back up a single container via self-spawned `/ddd worker backup` sister container.
@@ -1330,26 +1384,26 @@ pub fn backup_container_with_options(
     let unmounted = ddd.mount_guard.problem(self_cfg)
     if unmounted.is_empty() { unmounted = ddd.crypt.Keys.problem() }
     if !unmounted.is_empty() { return backup_failed(container_ref, asked.scope, [], std.perf.now_ns(), unmounted) }
-    let work = ddd.restore.begin_work(self_cfg.backup_dir)
+    let work = ddd.restore.begin_work(self_cfg.data())
     defer ddd.restore.end_turn(work)
     // A member of a stack leaves its index with the others.
-    let index_dir = if asked.claim_dir.is_empty() { "${self_cfg.backup_dir}/.staging_index_${std.perf.now_ns()}" } else { "${asked.claim_dir}/index" }
-    let list_dir = if asked.claim_dir.is_empty() { "${self_cfg.backup_dir}/.staging_lists_${std.perf.now_ns()}" } else { "${asked.claim_dir}/lists" }
+    let index_dir = if asked.claim_dir.is_empty() { "${self_cfg.staging()}/.staging_index_${std.perf.now_ns()}" } else { "${asked.claim_dir}/index" }
+    let list_dir = if asked.claim_dir.is_empty() { "${self_cfg.staging()}/.staging_lists_${std.perf.now_ns()}" } else { "${asked.claim_dir}/lists" }
     let owed = ddd.hooks.Owed {}
     let after_error = ""
     let held = -1i32
     let r = make_backup(sock_path, self_cfg, output_dir, container_ref, asked, index_dir, list_dir, mut owed, mut after_error, mut held)
     // Whatever made the backup end early, the container gets its second command.
-    if !owed.container_id.is_empty() { after_error = also(after_error, ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed)) }
+    if !owed.container_id.is_empty() { after_error = also(after_error, ddd.hooks.after(sock_path, self_cfg.data(), mut owed)) }
     ddd.restore.end_turn(held)
     if !after_error.is_empty() {
         r.after_error = after_error.clone()
         if r.ok { r.warnings.push(after_error) } else { r.error = "${r.error}. ${after_error}" }
     }
     if !asked.claim_dir.is_empty() { return r }
-    if !r.archive_name.is_empty() && r.base.is_empty() && is_there("${index_dir}/${r.container_name}.json") { ddd.changes.adopt_index(self_cfg.backup_dir, index_dir, r.archive_name) }
+    if !r.archive_name.is_empty() && r.base.is_empty() && is_there("${index_dir}/${r.container_name}.json") { ddd.changes.adopt_index(self_cfg.dirs(), index_dir, r.archive_name) }
     let _ = try { std.sys.Fs.remove_tree(index_dir)? } catch { std.sys.IoError { .. } => () }
-    if !r.archive_name.is_empty() { ddd.browse.adopt_lists(self_cfg.backup_dir, list_dir, r.archive_name, []) }
+    if !r.archive_name.is_empty() { ddd.browse.adopt_lists(self_cfg.dirs(), list_dir, r.archive_name, []) }
     let _ = try { std.sys.Fs.remove_tree(list_dir)? } catch { std.sys.IoError { .. } => () }
     if !r.base.is_empty() && !is_there("${self_cfg.backup_dir}/${r.base}") {
         let _ = try { std.sys.Fs.remove(r.archive_path)? } catch { std.sys.IoError { .. } => () }
@@ -1377,7 +1431,7 @@ fn make_backup(
     let eff_scope = if opts.scope.is_empty() { "full" } else { opts.scope.clone() }
     let eff_secrets = if eff_scope == "data_only" { false } else { opts.include_secrets }
 
-    if is_cancelled(self_cfg.backup_dir, opts.job_id) { return backup_failed(container_ref, eff_scope, [], t_total_0, CANCELLED) }
+    if is_cancelled(self_cfg.data(), opts.job_id) { return backup_failed(container_ref, eff_scope, [], t_total_0, CANCELLED) }
     let bad = options_error(opts.quiesce_mode, opts.include_image)
     if bad.is_empty() { bad = ddd.patterns.error_in(opts.leave_out) }
     if !bad.is_empty() { return backup_failed(container_ref, eff_scope, [], t_total_0, bad) }
@@ -1386,13 +1440,13 @@ fn make_backup(
     if !["", "full", "changes"].to_vec().contains(opts.style) { return backup_failed(container_ref, eff_scope, [], t_total_0, "Invalid style '${opts.style}': use full or changes") }
     if changes && !whole { return backup_failed(container_ref, eff_scope, [], t_total_0, "Only a backup with the scope full can be limited to what changed") }
     // Without them the commands of the user would not run, and the backup would hold what it should not.
-    let own = match ddd.state.read_container_settings(self_cfg.backup_dir) { .Ok(v) => v.clone(), .Err(u) => return backup_failed(container_ref, eff_scope, [], t_total_0, "The settings for its backup are not known. ${u.why}") }
+    let own = match ddd.state.read_container_settings(self_cfg.data()) { .Ok(v) => v.clone(), .Err(u) => return backup_failed(container_ref, eff_scope, [], t_total_0, "The settings for its backup are not known. ${u.why}") }
 
     // Before anybody looks at the state of the container
     let late_note = ""
     let target = id_of(sock_path, container_ref)
     while !target.is_empty() {
-        let (lock, why, note) = hold_container(sock_path, self_cfg.backup_dir, self_cfg.self_container_id, target, container_ref, opts.job_id)
+        let (lock, why, note) = hold_container(sock_path, self_cfg.data(), self_cfg.self_container_id, target, container_ref, opts.job_id)
         turn = lock
         if !why.is_empty() { return backup_failed(container_ref, eff_scope, [], t_total_0, why) }
         late_note = note
@@ -1409,7 +1463,7 @@ fn make_backup(
     let epoch = ddd.posix.now_epoch_secs()
     let ts_iso = ddd.posix.now_iso_utc()
     // Waiting for the lock can take hours, and they can have changed since.
-    own = match ddd.state.read_container_settings(self_cfg.backup_dir) { .Ok(v) => v.clone(), .Err(u) => return backup_failed(container_ref, eff_scope, [], t_total_0, "The settings for its backup are not known. ${u.why}") }
+    own = match ddd.state.read_container_settings(self_cfg.data()) { .Ok(v) => v.clone(), .Err(u) => return backup_failed(container_ref, eff_scope, [], t_total_0, "The settings for its backup are not known. ${u.why}") }
     let ext = try {
         ddd.golden_record.extract_golden_record_with_options(sock_path, target, ts_iso, eff_secrets)?
     } catch {
@@ -1438,14 +1492,17 @@ fn make_backup(
     if !late_note.is_empty() { warnings.push(late_note) }
     let base = ddd.changes.Base { archive: opts.base.clone(), dir: opts.base_dir.clone(), why: "" }
     if changes && opts.claim_dir.is_empty() {
-        base = ddd.changes.find_base(self_cfg.backup_dir, "container", ext.name)
+        base = ddd.changes.find_base(self_cfg.dirs(), "container", ext.name)
         if base.archive.is_empty() { warnings.push(base.why.clone()) }
     }
     let base_note: Option<ddd.changes.BaseNote> = if changes && !base.archive.is_empty() { ddd.changes.read_note(base.dir, ext.name) } else { .None }
     let small = base_note is .Some(_)
 
     let staging_rel = ".staging_${ext.name}_${epoch}_${std.perf.now_ns() % 1000000u64}"
-    let staging_dir = "${self_cfg.backup_dir}/${staging_rel}"
+    let staging_dir = "${self_cfg.staging()}/${staging_rel}"
+    // The archive waits in a folder of its own until it was read back: by then the other one, with the dump and the image, is gone.
+    let made_dir = "${staging_dir}_made"
+    defer { let _ = try { std.sys.Fs.remove_tree(made_dir)? } catch { _ => () } }
     let db_dir = "${staging_dir}/db_dumps"
     let _ = try { std.sys.Fs.make_dir_all(output_dir)? } catch { _ => () }
     let _ = try { std.sys.Fs.make_dir_all(db_dir)? } catch { _ => () }
@@ -1461,7 +1518,7 @@ fn make_backup(
     }
     if !wrote_gr {
         let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
-        return ContainerBackupResult { ok: false, container_name: ext.name, backup_scope: eff_scope, error: ddd.posix.folder_problem(self_cfg.backup_dir) }
+        return ContainerBackupResult { ok: false, container_name: ext.name, backup_scope: eff_scope, error: ddd.posix.folder_problem(self_cfg.staging()) }
     }
 
     let running = ext.state_status == "running"
@@ -1474,7 +1531,7 @@ fn make_backup(
             warnings.push("The commands before and after the backup were not run, because '${ext.name}' keeps restarting")
         }
         if s.target != "container:${ext.name}" || (s.pre_exec.is_empty() && s.post_exec.is_empty()) || !running || eff_scope == "config_only" { continue }
-        let (o, bad) = ddd.hooks.before(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, s, cancel_mark(self_cfg.backup_dir, opts.job_id))
+        let (o, bad) = ddd.hooks.before(sock_path, self_cfg.data(), ext.container_id, ext.name, s, cancel_mark(self_cfg.data(), opts.job_id))
         owed = o
         if !bad.is_empty() {
             let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
@@ -1484,7 +1541,7 @@ fn make_backup(
 
     // Consistent DB dump via docker exec while container is running (skipped in config_only or when unchecked)
     let dump = if eff_scope != "config_only" && opts.include_db_dump && running {
-        dump_database_to_file(sock_path, ext.container_id, ext.db, db_dir, cancel_mark(self_cfg.backup_dir, opts.job_id))
+        dump_database_to_file(sock_path, ext.container_id, ext.db, db_dir, cancel_mark(self_cfg.data(), opts.job_id))
     } else {
         NO_DUMP.clone()
     }
@@ -1507,7 +1564,7 @@ fn make_backup(
     let image = if !in_base.is_empty() || image_mode.is_empty() || ext.container_id == self_cfg.self_container_id {
         ddd.images.Kept { dir: "", fingerprint: "", warning: "", failed: false }
     } else {
-        ddd.images.keep(sock_path, self_cfg.backup_dir, ext.image, ext.image_id, ext.image_fingerprint, ddd.images.own_digest(ext.image, [ext.image_digest.clone()].to_vec()), image_mode, opts.claim_dir, staging_dir, cancel_mark(self_cfg.backup_dir, opts.job_id))
+        ddd.images.keep(sock_path, self_cfg.data(), ext.image, ext.image_id, ext.image_fingerprint, ddd.images.own_digest(ext.image, [ext.image_digest.clone()].to_vec()), image_mode, opts.claim_dir, staging_dir, cancel_mark(self_cfg.data(), opts.job_id))
     }
     if !image.warning.is_empty() { warnings.push(image.warning.clone()) }
 
@@ -1522,8 +1579,9 @@ fn make_backup(
         }
         let is_volume = m.mount_type == "volume"
         let source = if is_volume { m.source.clone() } else { ddd.golden_record.convert_windows_path_to_docker_desktop(m.source) }
-        if !source.is_empty() && source == self_cfg.backup_mount_source {
-            warnings.push("${m.destination} is the DDD backup folder itself and is not backed up")
+        let own_what = own_mount_named(self_cfg, m.mount_type, source)
+        if !own_what.is_empty() {
+            warnings.push(if own_what == "backups" { "${m.destination} is the DDD backup folder itself and is not backed up" } else { "${m.destination} is DDD's own ${own_what} folder and is not backed up" })
             continue
         }
         if is_left_out(opts, ext.name, m.destination, holds_db(is_db, db_place, i)) { continue }
@@ -1534,8 +1592,10 @@ fn make_backup(
                 warnings.push("${m.destination} (${m.source} on the host) is not backed up, because ${reason}. A restore uses the one it finds")
                 continue
             }
-            let own = if self_cfg.backup_mount_type == "bind" { ddd.golden_record.convert_windows_path_to_docker_desktop(self_cfg.backup_mount_source) } else { "" }
-            for (dir, what) in [(own, "DDD's own backups"), (self_cfg.docker_root.clone(), "Docker's own data")] {
+            let inside = Vec.new<(str, str)>()
+            for own in ddd.folders.own_folders(self_cfg) { inside.push((own.clone(), if own_mount_named(self_cfg, "bind", own) == "backups" { "DDD's own backups" } else { "files of DDD itself" })) }
+            inside.push((self_cfg.docker_root.clone(), "Docker's own data"))
+            for (dir, what) in inside {
                 if dir.is_empty() || !dir.starts_with("${source}/") { continue }
                 let below: view str = dir[(source.len() + 1u64)..dir.len()]
                 skip.push(below.to_owned())
@@ -1660,7 +1720,7 @@ fn make_backup(
             warnings.push("The files of ${db_name} were copied while it ran and may be damaged. Let DDD decide what happens during the backup, or choose Pause or Stop")
         }
     }
-    if ext.db.db_type == "redis" && running && has_data && !is_cancelled(self_cfg.backup_dir, opts.job_id) {
+    if ext.db.db_type == "redis" && running && has_data && !is_cancelled(self_cfg.data(), opts.job_id) {
         let pw = ""
         for i in 1u64..ext.cmd.len() { if ext.cmd[i - 1u64] == "--requirepass" { pw = ext.cmd[i].clone() } }
         let res = try { ddd.docker_api.exec_run_as(sock_path, ext.container_id, ["sh", "-c", script_text(REDIS_SAVE_SCRIPT), "sh", pw].to_vec(), "", 900000i32)?.exit_code } catch { _ => -1i64 }
@@ -1681,9 +1741,11 @@ fn make_backup(
     let archive_path = "${output_dir}/${archive_name}"
     let claimed = archive_path.clone()
     defer drop_claim(claimed)
+    let made_path = "${made_dir}/${archive_name}"
+    let _ = try { std.sys.Fs.make_dir_all(made_dir)? } catch { _ => () }
     let job_spec = ddd.worker.BackupJobSpec {
         container_name: ext.name.clone(),
-        output_path: archive_path.clone(),
+        output_path: made_path.clone(),
         golden_record_path: gr_path.clone(),
         backup_timestamp: ts_iso,
         stack_name: ext.stack_name.clone(),
@@ -1704,6 +1766,7 @@ fn make_backup(
         base_index: if small { "${base.dir}/${ext.name}.idx" } else { "" },
         base_started_ns: match base_note { .Some(n) => n.started_ns, .None => 0i64 },
         seal_header: seal.header.clone(),
+        own_places: places_of(self_cfg),
         mounts: move job_mounts,
         host_files: move host_files,
     }
@@ -1714,19 +1777,19 @@ fn make_backup(
     let job_path = "${staging_dir}/job.json"
     if !write_file(job_path, std.json.encode(job_spec)) {
         let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
-        return backup_failed(ext.name, eff_scope, warnings, t_total_0, ddd.posix.folder_problem(self_cfg.backup_dir))
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, ddd.posix.folder_problem(self_cfg.staging()))
     }
 
     // Spawn sister worker from OUR OWN IMAGE using multi-call `/ddd worker backup <job.json>`.
     // It is created before the target is paused, to keep the pause short.
     let safe_w_slug = ddd.golden_record.sanitize_docker_name(ext.name)
     let worker_name = "ddd-worker-bk-${safe_w_slug}-${epoch}-${std.perf.now_ns() % 100000u64}"
-    let binds = [build_backup_mount_entry(self_cfg)].to_vec()
+    let binds = build_worker_mounts(self_cfg, if small { "ro" } else { "" }, "rw", "")
     if !compose_dir.is_empty() {
         worker_mounts.push(WorkerMount { kind: "bind", source: compose_dir.clone(), target: "/src/compose_dir" })
     }
     // Whoever waits for a stopped container wants it back soon.
-    let load = if quiesce.is_empty() { load_of(opts, self_cfg.backup_dir) } else { "fast" }
+    let load = if quiesce.is_empty() { load_of(opts, self_cfg.data()) } else { "fast" }
     let cbody = std.bytes.Bytes.with_capacity(2048u64)
     let worker_keys = ddd.crypt.worker_env([seal.header.clone()].to_vec())
     push_worker_container(mut cbody, self_cfg, "backup", job_path, ext.name, binds, worker_mounts, opts.job_id, load, worker_keys)
@@ -1745,8 +1808,8 @@ fn make_backup(
         return backup_failed(ext.name, eff_scope, warnings, t_total_0, "Failed to create the backup worker: ${spawn_err}")
     }
 
-    if is_cancelled(self_cfg.backup_dir, opts.job_id) { quiesce = "" }
-    let quiet_err = if quiesce.is_empty() { "" } else { quiesce_container(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, quiesce) }
+    if is_cancelled(self_cfg.data(), opts.job_id) { quiesce = "" }
+    let quiet_err = if quiesce.is_empty() { "" } else { quiesce_container(sock_path, self_cfg.data(), ext.container_id, ext.name, quiesce) }
     if !quiet_err.is_empty() {
         let _ = try { ddd.docker_api.remove_container(sock_path, worker_id)? } catch { _ => () }
         let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
@@ -1756,16 +1819,16 @@ fn make_backup(
     let still = quiesce == "pause" || ext.state_status == "paused"
     let before = if held { look_at(sock_path, ext.container_id) } else { Seen { known: false, there: false, running: false, paused: false, started_at: "" } }
 
-    let (started, start_err) = if is_cancelled(self_cfg.backup_dir, opts.job_id) { (false, CANCELLED) } else { ddd.docker_api.start_container_checked(sock_path, worker_id) }
+    let (started, start_err) = if is_cancelled(self_cfg.data(), opts.job_id) { (false, CANCELLED) } else { ddd.docker_api.start_container_checked(sock_path, worker_id) }
     if started && freeze == "ask" {
-        let err = freeze_on_request(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, worker_id, "${staging_dir}/freeze")
+        let err = freeze_on_request(sock_path, self_cfg.data(), ext.container_id, ext.name, worker_id, "${staging_dir}/freeze")
         if !err.is_empty() { after_error = also(after_error, not_resumed(ext.name, err)) }
     }
     if started && held { hold_until_copied(sock_path, ext.container_id, worker_id, "${staging_dir}/freeze", before, still) }
 
     // Resume the container as soon as everything of it is copied
     if !quiesce.is_empty() {
-        let err = release_container(sock_path, self_cfg.backup_dir, ext.container_id, ext.name, quiesce)
+        let err = release_container(sock_path, self_cfg.data(), ext.container_id, ext.name, quiesce)
         if !err.is_empty() { after_error = also(after_error, not_resumed(ext.name, err)) }
     }
     let exit_code = if started {
@@ -1775,7 +1838,7 @@ fn make_backup(
     }
 
     // Everything is copied. The rest, such as reading the archive again, does not concern the container.
-    after_error = also(after_error, ddd.hooks.after(sock_path, self_cfg.backup_dir, mut owed))
+    after_error = also(after_error, ddd.hooks.after(sock_path, self_cfg.data(), mut owed))
     ddd.restore.end_turn(turn)
     turn = -1i32
 
@@ -1787,8 +1850,7 @@ fn make_backup(
     let _ = try { ddd.docker_api.remove_container(sock_path, worker_id)? } catch { _ => () }
     let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => () }
 
-    if is_cancelled(self_cfg.backup_dir, opts.job_id) {
-        for f in ["${archive_path}.tmp", "${archive_path}.sums.tmp", archive_path.clone()] { let _ = try { std.sys.Fs.remove(f)? } catch { std.sys.IoError { .. } => () } }
+    if is_cancelled(self_cfg.data(), opts.job_id) {
         return backup_failed(ext.name, eff_scope, warnings, t_total_0, CANCELLED)
     }
     let parsed_opt: Option<ddd.worker.BackupWorkerOutput> = try {
@@ -1799,7 +1861,6 @@ fn make_backup(
     let wo = match parsed_opt {
         .Some(w) => move w,
         .None => {
-            for f in ["${archive_path}.tmp", "${archive_path}.sums.tmp"] { let _ = try { std.sys.Fs.remove(f)? } catch { _ => () } }
             return backup_failed(ext.name, eff_scope, warnings, t_total_0, "The backup worker did not finish: ${ddd.docker_api.worker_end(exit_code, self_cfg)}. ${w_out} ${w_err}".trim())
         }
     }
@@ -1808,10 +1869,13 @@ fn make_backup(
         return backup_failed(ext.name, eff_scope, warnings, t_total_0, if wo.error.is_empty() { "The backup worker failed (exit ${exit_code}): ${w_err}" } else { wo.error.clone() })
     }
 
-    let verify_err = verify_new_archive(archive_path, wo, expected_roots, dump.file, !image.dir.is_empty(), self_cfg.backup_dir, list_dir, ext.name)
+    let verify_err = verify_new_archive(made_path, wo, expected_roots, dump.file, !image.dir.is_empty(), self_cfg.dirs(), list_dir, ext.name)
     if !verify_err.is_empty() {
-        let _ = try { std.sys.Fs.remove(archive_path)? } catch { _ => () }
         return backup_failed(ext.name, eff_scope, warnings, t_total_0, "The new archive failed verification and was deleted: ${verify_err}")
+    }
+    let late = deliver_claimed(made_path, archive_path, { (_: u64, _: u64) -> bool => !is_cancelled(self_cfg.data(), opts.job_id) })
+    if !late.is_empty() {
+        return backup_failed(ext.name, eff_scope, warnings, t_total_0, if late == "stopped" { CANCELLED } else { "The backup was made, but could not be moved to ${output_dir}: ${late}" })
     }
 
     if wo.indexed {
@@ -1894,6 +1958,18 @@ fn write_raw_tar_file(fd: std.os.Fd, arc_name: str, disk_path: str, mtime: u64) 
     let zeros: [u8; 512] = [0u8; 512]
     std.sys.Fs.write_all(fd, zeros[0..((512u64 - (size % 512u64)) % 512u64)])?
     ddd.posix.hex_encode_32(sha.finish())
+}
+
+/// Read a new bundle back and compare each archive in it with the one that was checked. Returns an error text.
+fn verify_bundle(path: str, results: Vec<ContainerBackupResult>) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let b = ddd.tar_gzip.Bundle.open(path)
+    if !b.scan.ok { return b.scan.error.clone() }
+    for r in results {
+        if r.archive_path.is_empty() { continue }
+        let .Some(p) = b.of(r.container_name) else { return "'${r.container_name}' is not in it" }
+        if ddd.tar_gzip.sha256_of(p) != r.archive_sha256 { return "'${r.container_name}' differs from what was written" }
+    }
+    ""
 }
 
 fn member_name(r: ContainerBackupResult) -> str { "containers/${r.container_name}${if ddd.posix.is_sealed_name(r.archive_path) { ".tar.gz.age" } else { ".tar.gz" }}" }
@@ -2017,17 +2093,17 @@ pub fn backup_stack_with_service_options(
     if !unmounted.is_empty() {
         return StackBackupResult { ok: false, stack_name: stack_name.clone(), backup_scope: eff_scope, error: unmounted, containers: [], status: "failed" }
     }
-    let work = ddd.restore.begin_work(self_cfg.backup_dir)
+    let work = ddd.restore.begin_work(self_cfg.data())
     defer ddd.restore.end_turn(work)
     // The name can come from a label or a request, and becomes part of two paths.
     let file_name = ddd.golden_record.sanitize_docker_name(stack_name)
-    let per_dir = "${output_dir}/.stack_tmp_${file_name}_${epoch}_${std.perf.now_ns()}"
+    let per_dir = "${self_cfg.staging()}/.stack_tmp_${file_name}_${epoch}_${std.perf.now_ns()}"
     let _ = try { std.sys.Fs.make_dir_all(per_dir)? } catch { _ => () }
 
     let warnings = Vec.new<str>()
     let base = ddd.changes.Base { archive: "", dir: "", why: "" }
     if opts.style == "changes" {
-        base = ddd.changes.find_base(output_dir, "stack", file_name)
+        base = ddd.changes.find_base(self_cfg.dirs(), "stack", file_name)
         if base.archive.is_empty() { warnings.push(base.why.clone()) }
     }
     let eff_opts = Vec.new<BackupOptions>()
@@ -2039,7 +2115,7 @@ pub fn backup_stack_with_service_options(
         eff_opts.push(o)
     }
 
-    let results = std.tasks.for_n_bounded(containers.len(), side_by_side_with(load_of(opts, self_cfg.backup_dir), self_cfg.stack_workers)) { (i: u64) -> ContainerBackupResult =>
+    let results = std.tasks.for_n_bounded(containers.len(), side_by_side_with(load_of(opts, self_cfg.data()), self_cfg.stack_workers)) { (i: u64) -> ContainerBackupResult =>
         backup_container_with_options(sock_path, self_cfg, per_dir, containers[i], eff_opts[i])
     }
 
@@ -2069,7 +2145,7 @@ pub fn backup_stack_with_service_options(
             if first_err.is_empty() { first_err = "${r.container_name}: ${r.error}" }
         }
     }
-    if is_cancelled(self_cfg.backup_dir, opts.job_id) {
+    if is_cancelled(self_cfg.data(), opts.job_id) {
         bundle_ready = false
         all_ok = false
         first_err = CANCELLED
@@ -2082,8 +2158,9 @@ pub fn backup_stack_with_service_options(
     let stack_archive_path = "${output_dir}/${stack_archive_name}"
     let claimed = stack_archive_path.clone()
     defer drop_claim(claimed)
+    let made_path = "${per_dir}/${stack_archive_name}"
     let stack_size: u64 = if bundle_ready {
-        try { bundle_stack_tar(stack_name, stack_archive_path, results, epoch, true)? } catch {
+        try { bundle_stack_tar(stack_name, made_path, results, epoch, true)? } catch {
             e => {
                 if first_err.is_empty() { first_err = "The stack bundle could not be written${ddd.posix.why_not_written(e.kind)}${if e.path.is_empty() { "" } else { " (${e.path})" }}" }
                 0u64
@@ -2093,11 +2170,24 @@ pub fn backup_stack_with_service_options(
         0u64
     }
 
-    if stack_size > 0u64 && !small && is_there("${per_dir}/index") { ddd.changes.adopt_index(output_dir, "${per_dir}/index", stack_archive_name) }
+    if stack_size > 0u64 {
+        let bad = verify_bundle(made_path, results)
+        if !bad.is_empty() { bad = "The new stack bundle failed verification and was deleted: ${bad}" }
+        if bad.is_empty() {
+            let late = deliver_claimed(made_path, stack_archive_path, { (_: u64, _: u64) -> bool => !is_cancelled(self_cfg.data(), opts.job_id) })
+            if !late.is_empty() { bad = if late == "stopped" { CANCELLED } else { "The backup was made, but could not be moved to ${output_dir}: ${late}" } }
+        }
+        if !bad.is_empty() {
+            stack_size = 0u64
+            first_err = bad
+        }
+    }
+
+    if stack_size > 0u64 && !small && is_there("${per_dir}/index") { ddd.changes.adopt_index(self_cfg.dirs(), "${per_dir}/index", stack_archive_name) }
     if stack_size > 0u64 {
         let made = Vec.new<str>()
         for r in results { made.push(r.container_name.clone()) }
-        ddd.browse.adopt_lists(output_dir, "${per_dir}/lists", stack_archive_name, made)
+        ddd.browse.adopt_lists(self_cfg.dirs(), "${per_dir}/lists", stack_archive_name, made)
     }
     let _ = try { std.sys.Fs.remove_tree(per_dir)? } catch { _ => () }
     if stack_size > 0u64 && small && !is_there("${output_dir}/${base.archive}") {
@@ -2144,6 +2234,36 @@ pub struct MountSizesResponse {
     error: str = "",
 }
 
+/// Is one of DDD's own folders mounted here, in its own container?
+pub fn is_own_place(self_cfg: ddd.docker_api.SelfMountConfig, destination: str) -> bool {
+    let at = ddd.posix.plain_path(destination)
+    for m in self_cfg.own_mounts() { if at == ddd.posix.plain_path(m.dir) || at == ddd.posix.plain_path(m.target) { return true } }
+    false
+}
+
+/// Which of DDD's own folders this volume or host path is; empty when it is none.
+fn own_mount_named(self_cfg: ddd.docker_api.SelfMountConfig, kind: str, source: str) -> str {
+    if source.is_empty() { return "" }
+    for m in self_cfg.own_mounts() {
+        if m.source.is_empty() || (!m.kind.is_empty() && (m.kind == "volume") != (kind == "volume")) { continue }
+        let at = if kind == "volume" { m.source.clone() } else { ddd.golden_record.convert_windows_path_to_docker_desktop(m.source) }
+        if at == source || (kind != "volume" && ddd.posix.plain_path(at) == ddd.posix.plain_path(source)) { return m.what.clone() }
+    }
+    ""
+}
+
+/// What tells DDD's own folders on their disks, for a worker that gets to one of them by a link of the host.
+fn places_of(self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+    let out = Vec.new<str>()
+    for m in self_cfg.own_mounts() {
+        for dir in [m.dir.clone(), m.target.clone()] {
+            let id = ddd.worker.place_id(dir)
+            if !id.is_empty() && !out.contains(id) { out.push(id) }
+        }
+    }
+    out
+}
+
 /// Measure all unique mounts of one container or stack using one bounded, read-only worker container.
 pub fn measure_mount_sizes(
     sock_path: str,
@@ -2184,8 +2304,8 @@ pub fn measure_mount_sizes(
         for m in c.mount_details {
             if is_docker_socket(m) || m.source.is_empty() || m.destination.is_empty() { continue }
             if m.mount_type != "volume" && m.mount_type != "bind" { continue }
-            // Skip DDD's own /backups volume when inspecting DDD itself to avoid self-mount conflicts.
-            if c.is_self && m.destination == "/backups" { continue }
+            // DDD's own folders are not measured when it looks at itself: the worker has some of them already.
+            if c.is_self && is_own_place(self_cfg, m.destination) { continue }
             let src_id = "${m.mount_type}:${m.source}"
             let slot_idx: Option<u64> = .None
             for i in 0u64..src_ids.len() {
@@ -2212,12 +2332,12 @@ pub fn measure_mount_sizes(
 
     let unmounted = ddd.mount_guard.problem(self_cfg)
     if !unmounted.is_empty() { return MountSizesResponse { ok: false, target: target.clone(), error: unmounted } }
-    let job = "${ddd.state.ensure_meta_dir(self_cfg.backup_dir)}/sizes_${std.perf.now_ns()}.json"
+    let job = "${self_cfg.staging()}/.staging_sizes_${std.perf.now_ns()}.json"
     if !write_file(job, std.json.encode(specs)) {
         return MountSizesResponse { ok: false, target: target.clone(), error: "Could not write size job" }
     }
     let body = std.bytes.Bytes.with_capacity(1024u64)
-    push_worker_container(mut body, self_cfg, "sizes", job, target, [build_backup_mount_entry(self_cfg)].to_vec(), ro_mounts, "", "auto", "")
+    push_worker_container(mut body, self_cfg, "sizes", job, target, build_worker_mounts(self_cfg, "", "rw", ""), ro_mounts, "", "auto", "")
     let (id, create_err) = ddd.docker_api.create_container_checked(sock_path, "ddd-worker-sizes-${std.perf.now_ns()}", try { body.to_str()? } catch { _ => "{}" })
     let found = Vec.new<ddd.worker.SizeResult>()
     let err = create_err

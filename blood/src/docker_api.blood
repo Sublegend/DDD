@@ -35,6 +35,72 @@ pub struct SelfMountConfig {
     ca_file: str = "",     // the user's own certificate authorities
     expect_marker: bool = false, // the backup folder must hold the marker file, see `mount_guard`
     no_mount: bool = false,      // the backup folder is only a folder in DDD's own container
+    // What DDD knows and what it is just making, see `storage`. Empty: in `backup_dir` as well.
+    data_dir: str = "",
+    data_mount_type: str = "",
+    data_mount_source: str = "",
+    data_mount_target: str = "",
+    staging_dir: str = "",
+    staging_mount_type: str = "",
+    staging_mount_source: str = "",
+    staging_mount_target: str = "",
+    // A drive that every backup is copied to. Empty when there is none.
+    offsite_dir: str = "",
+    offsite_mount_type: str = "",
+    offsite_mount_source: str = "",
+    offsite_mount_target: str = "",
+    // Every folder has its own guard, unless it is inside of another one on the same drive.
+    data_apart: bool = false,
+    staging_apart: bool = false,
+    staging_in_data: bool = false,
+    backup_in_data: bool = false,
+    expect_data_marker: bool = false,
+    no_data_mount: bool = false,
+    expect_staging_marker: bool = false,
+    no_staging_mount: bool = false,
+    expect_offsite_marker: bool = false,
+    no_offsite_mount: bool = false,
+}
+
+/// The folder with what DDD knows.
+pub fn SelfMountConfig.data(c: SelfMountConfig) -> str { if c.data_dir.is_empty() { c.backup_dir.clone() } else { c.data_dir.clone() } }
+
+/// The folder for what is being made.
+pub fn SelfMountConfig.staging(c: SelfMountConfig) -> str { if c.staging_dir.is_empty() { c.data() } else { c.staging_dir.clone() } }
+
+pub fn SelfMountConfig.dirs(c: SelfMountConfig) -> ddd.storage.Dirs { ddd.storage.Dirs { data: c.data(), staging: c.staging(), backup: c.backup_dir.clone() } }
+
+/// One folder of DDD's own container, and what is mounted there.
+pub struct OwnMount {
+    what: str,   // "data" | "staging" | "backups" | "offsite"
+    dir: str,
+    kind: str,   // "volume" | "bind" | ""
+    source: str, // volume name or host path
+    target: str, // where that is mounted: `dir`, or a folder above it
+}
+
+/// Where the folder itself is on the host. That can be a part of what is mounted.
+pub fn OwnMount.on_host(m: OwnMount) -> str {
+    let source = ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(m.source))
+    let (dir, target) = (ddd.posix.plain_path(m.dir), ddd.posix.plain_path(m.target))
+    if source.is_empty() || dir == target || !ddd.posix.is_within(dir, target) { return source }
+    let rest = if target == "/" { dir.clone() } else { dir[target.len()..].clone() }
+    if source == "/" { rest } else { "${source}${rest}" }
+}
+
+/// Every folder of its own that DDD works in. No backup holds them, and no restore writes to them.
+pub fn SelfMountConfig.own_mounts(c: SelfMountConfig) -> Vec<OwnMount> {
+    let out = [OwnMount { what: "backups", dir: c.backup_dir.clone(), kind: c.backup_mount_type.clone(), source: c.backup_mount_source.clone(), target: if c.backup_mount_target.is_empty() { c.backup_dir.clone() } else { c.backup_mount_target.clone() } }].to_vec()
+    if !c.data_dir.is_empty() { out.push(OwnMount { what: "data", dir: c.data_dir.clone(), kind: c.data_mount_type.clone(), source: c.data_mount_source.clone(), target: if c.data_mount_target.is_empty() { c.data_dir.clone() } else { c.data_mount_target.clone() } }) }
+    if !c.staging_dir.is_empty() { out.push(OwnMount { what: "staging", dir: c.staging_dir.clone(), kind: c.staging_mount_type.clone(), source: c.staging_mount_source.clone(), target: if c.staging_mount_target.is_empty() { c.staging_dir.clone() } else { c.staging_mount_target.clone() } }) }
+    if !c.offsite_dir.is_empty() { out.push(OwnMount { what: "offsite", dir: c.offsite_dir.clone(), kind: c.offsite_mount_type.clone(), source: c.offsite_mount_source.clone(), target: if c.offsite_mount_target.is_empty() { c.offsite_dir.clone() } else { c.offsite_mount_target.clone() } }) }
+    out
+}
+
+/// Is this volume one of DDD's own?
+pub fn SelfMountConfig.is_own_volume(c: SelfMountConfig, name: str) -> bool {
+    for m in c.own_mounts() { if m.kind == "volume" && !name.is_empty() && m.source == name { return true } }
+    false
 }
 
 fn find_bytes(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
@@ -1245,30 +1311,39 @@ pub fn mount_holding(container: view std.json.Value, dir: str) -> (str, str, str
     (kind, source, target)
 }
 
+/// What holds a folder of DDD: type, source, and where it is mounted when that is a folder above. `sets`: what the user
+/// says is mounted at a folder, which counts more than what Docker says. The deepest one counts.
+pub fn held_by(me: view std.json.Value, dir: str, sets: Vec<(str, str)>) -> (str, str, str) {
+    let (kind, source, target) = mount_holding(me, dir)
+    let want = ddd.posix.plain_path(dir)
+    for (at, from) in sets {
+        if from.is_empty() || !ddd.posix.is_within(want, ddd.posix.plain_path(at)) || at.len() < target.len() { continue }
+        kind = if from.starts_with("/") { "bind" } else { "volume" }
+        source = from.clone()
+        target = at.clone()
+    }
+    (kind, source, if ddd.posix.plain_path(target) == want { "" } else { target })
+}
+
 /// Inspect our own container to discover:
 /// - our own image tag/ID (so sister workers spawn from the exact same image!)
-/// - the volume or host bind path mounted at `backup_dir` (`/backups`)
+/// - the volumes or host paths that hold its folders, see `storage`
 pub fn discover_self_config(
     sock_path: str,
-    backup_dir: str,
-    override_image: str,
-    override_backup_source: str,
+    wanted: ddd.storage.Wanted,
 ) -> SelfMountConfig needs { std.sys.Net, std.sys.Fs, std.sys.Env } {
     let mem_env = std.sys.Env.var("DDD_WORKER_MEM_LIMIT") ?? ""
     let threads_env = std.sys.Env.var("DDD_THREADS") ?? ""
     let stack_workers_env = std.sys.Env.var("DDD_STACK_WORKERS") ?? ""
     let umask = std.sys.Env.var("DDD_UMASK") ?? ""
-    let cfg = SelfMountConfig {
-        worker_image: if override_image.is_empty() { "ddd:${ddd.version.image_tag()}" } else { override_image.clone() },
-        worker_mem_limit_bytes: parse_mem_limit_bytes(mem_env),
-        worker_threads: parse_worker_threads(threads_env),
-        stack_workers: parse_stack_workers(stack_workers_env),
-        backup_dir: backup_dir.clone(),
-        umask: umask,
-        ca_file: (std.sys.Env.var("DDD_CA_FILE") ?? "").trim(),
-        expect_marker: ddd.mount_guard.expects_marker(backup_dir, ddd.mount_guard.MEMORY, ddd.mount_guard.is_on(std.sys.Env.var("DDD_REQUIRE_MOUNT_MARKER") ?? "")),
-        no_mount: ddd.mount_guard.nothing_mounted(backup_dir),
-    }
+    let override_image = wanted.worker_image.clone()
+    let cfg = ddd.storage.here(wanted)
+    cfg.worker_image = if override_image.is_empty() { "ddd:${ddd.version.image_tag()}" } else { override_image.clone() }
+    cfg.worker_mem_limit_bytes = parse_mem_limit_bytes(mem_env)
+    cfg.worker_threads = parse_worker_threads(threads_env)
+    cfg.stack_workers = parse_stack_workers(stack_workers_env)
+    cfg.umask = umask
+    cfg.ca_file = (std.sys.Env.var("DDD_CA_FILE") ?? "").trim()
 
     // Fetch Docker host version & OS/Arch
     let ver = try { get_json(sock_path, "/version")? } catch { _ => std.json.Value.Null }
@@ -1292,7 +1367,7 @@ pub fn discover_self_config(
         if name.is_empty() || !get_jstr(me, "Id").is_empty() { continue }
         let c = try { get_json(sock_path, "/containers/${url_encode_segment(name)}/json")? } catch { _ => std.json.Value.Null }
         // A host name can also be the name of some other container.
-        if get_jstr(c, "Id").starts_with(name) || !mount_holding(c, backup_dir).1.is_empty() { me = move c }
+        if get_jstr(c, "Id").starts_with(name) || !mount_holding(c, cfg.backup_dir).1.is_empty() { me = move c }
     }
     cfg.self_container_id = get_jstr(me, "Id")
     if override_image.is_empty() {
@@ -1301,16 +1376,24 @@ pub fn discover_self_config(
             if !img.is_empty() { cfg.worker_image = img }
         }
     }
-    if override_backup_source.is_empty() {
-        let (kind, source, target) = mount_holding(me, backup_dir)
-        cfg.backup_mount_type = kind
-        cfg.backup_mount_source = source
-        if ddd.posix.plain_path(target) != ddd.posix.plain_path(backup_dir) { cfg.backup_mount_target = target }
-    }
-
-    if !override_backup_source.is_empty() {
-        cfg.backup_mount_source = override_backup_source.clone()
-        cfg.backup_mount_type = if override_backup_source.starts_with("/") { "bind" } else { "volume" }
+    let sets = [(cfg.data_dir.clone(), wanted.data_source.trim()), (cfg.staging_dir.clone(), wanted.staging_source.trim()), (cfg.backup_dir.clone(), wanted.backup_source.trim())].to_vec()
+    let held = held_by(me, cfg.backup_dir, sets)
+    cfg.backup_mount_type = held.0.clone()
+    cfg.backup_mount_source = held.1.clone()
+    cfg.backup_mount_target = held.2.clone()
+    held = held_by(me, cfg.data_dir, sets)
+    cfg.data_mount_type = held.0.clone()
+    cfg.data_mount_source = held.1.clone()
+    cfg.data_mount_target = held.2.clone()
+    held = held_by(me, cfg.staging_dir, sets)
+    cfg.staging_mount_type = held.0.clone()
+    cfg.staging_mount_source = held.1.clone()
+    cfg.staging_mount_target = held.2.clone()
+    if !cfg.offsite_dir.is_empty() {
+        held = held_by(me, cfg.offsite_dir, [])
+        cfg.offsite_mount_type = held.0.clone()
+        cfg.offsite_mount_source = held.1.clone()
+        cfg.offsite_mount_target = held.2.clone()
     }
 
     cfg
@@ -1413,18 +1496,25 @@ pub fn cleanup_orphans(sock_path: str, own: str) -> u64 needs { std.sys.Net, std
 
 /// What an interrupted backup, restore or upload may have left in the backup folder. Each has a name that is never used
 /// again, so what is in this list now can be deleted later, as soon as nobody works there.
-pub fn unfinished_in(backup_dir: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn unfinished_in(dirs: ddd.storage.Dirs) -> Vec<str> needs { std.sys.Fs } {
     let out = Vec.new<str>()
-    let entries = try { std.sys.Fs.list(backup_dir)? } catch { _ => Vec.new<std.sys.DirEntry>() }
-    for e in entries {
-        if e.name.ends_with(".tmp") || e.name.starts_with(".staging_") || e.name.starts_with(".restore_staging_") || e.name.starts_with(".stack_tmp_") || e.name.starts_with(".stack_pf_") || e.name.starts_with(".stack_rs_") { out.push("${backup_dir}/${e.name}") }
-    }
+    // Before the staging folder was one of its own, all of this was in the backup folder.
+    if dirs.staging != dirs.backup { find_unfinished(dirs.staging, true, mut out) }
+    find_unfinished(dirs.backup, false, mut out)
 
     // Notes of DDD itself that were being written
-    for e in try { std.sys.Fs.list("${backup_dir}/.ddd")? } catch { _ => Vec.new<std.sys.DirEntry>() } {
-        if e.name.ends_with(".tmp") { out.push("${backup_dir}/.ddd/${e.name}") }
+    for e in try { std.sys.Fs.list("${dirs.data}/.ddd")? } catch { _ => Vec.new<std.sys.DirEntry>() } {
+        if e.name.ends_with(".tmp") { out.push("${dirs.data}/.ddd/${e.name}") }
     }
     out
+}
+
+/// `shared`: others may keep files in this folder too, so only names that DDD gives are taken.
+fn find_unfinished(dir: str, shared: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => Vec.new<std.sys.DirEntry>() }
+    for e in entries {
+        if (e.name.ends_with(".tmp") && (!shared || e.name.starts_with(".") || e.name.contains(".tar"))) || e.name.starts_with(".ddd-files-") || e.name.starts_with(".staging_") || e.name.starts_with(".restore_staging_") || e.name.starts_with(".stack_tmp_") || e.name.starts_with(".stack_pf_") || e.name.starts_with(".stack_rs_") { out.push("${dir}/${e.name}") }
+    }
 }
 
 pub fn delete_unfinished(paths: Vec<str>) needs { std.sys.Fs } {

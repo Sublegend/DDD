@@ -1971,6 +1971,28 @@ pub fn Bundle.of(b: Bundle, container: str) -> Option<Place> {
     b.file("${container}.tar.gz")
 }
 
+/// The hash of an archive as it is on the disk, empty when it cannot be read.
+pub fn sha256_of(at: Place) -> str needs { std.sys.Fs } {
+    let raw = try { std.os.into_raw(std.sys.Fs.open(at.path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { std.sys.IoError { .. } => return "" }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = try { std.sys.Fs.stat_fd(fd)?.len } catch { std.sys.IoError { .. } => return "" }
+    if at.from > size || (at.len ?? 0u64) > size - at.from { return "" }
+    let left = at.len ?? (size - at.from)
+    let pos = at.from
+    let sha = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(1048576u64)
+    while left > 0u64 {
+        buf.clear()
+        let n = try { std.sys.Fs.read_at(fd, pos, if left < 1048576u64 { left } else { 1048576u64 }, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { return "" }
+        sha.update(buf.view_of())
+        pos = pos + n
+        left = left - n
+    }
+    ddd.posix.hex_encode_32(sha.finish())
+}
+
 /// What comes with reading an archive besides the result.
 pub struct Side {
     in_bundle: bool,          // `outer` also gets every byte that is read, for the hash of the bundle around it
