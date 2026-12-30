@@ -83,6 +83,19 @@ pub fn data_problem(c: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs
     } else { missing("backup", c.backup_dir, "backups", c.expect_marker, c.no_mount) }
 }
 
+/// The folders that may be made now, because the drive that each of them belongs on is there. Below a drive that is gone
+/// they would end up on the computer's own disk.
+pub fn makeable(c: ddd.docker_api.SelfMountConfig) -> Vec<str> needs { std.sys.Fs } {
+    let data = !c.data_apart || missing("data", c.data_dir, "data", c.expect_data_marker, c.no_data_mount).is_empty()
+    let backup = if c.backup_in_data { data } else { missing("backup", c.backup_dir, "backups", c.expect_marker, c.no_mount).is_empty() }
+    let staging = if c.staging_apart { missing("staging", c.staging_dir, "staging", c.expect_staging_marker, c.no_staging_mount).is_empty() } else if c.staging_in_data { data } else { backup }
+    let out = Vec.new<str>()
+    if if c.data_apart { data } else { backup } { out.push(c.data()) }
+    if staging { out.push(c.staging()) }
+    if backup { out.push(c.backup_dir.clone()) }
+    out
+}
+
 /// Why no archive can be read or written now; empty when all is well.
 pub fn backup_problem(c: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
     if c.backup_in_data { data_problem(c) } else { missing("backup", c.backup_dir, "backups", c.expect_marker, c.no_mount) }

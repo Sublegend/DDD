@@ -1001,7 +1001,8 @@ fn folder_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.M
     if !bad.is_empty() { return bad }
     let came = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool => std.mem.replace(mut st.backups_away, false) }
     if came {
-        // The start could not see what lies there.
+        // The start could not see what lies there, and could not make a folder there either.
+        make_folders(ctx.self_cfg)
         let old = ddd.docker_api.unfinished_in(ctx.dirs())
         let _ = ddd.storage.tidy_layout(ctx.dirs())
         std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
@@ -1013,14 +1014,15 @@ fn folder_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.M
     ""
 }
 
-fn make_folders(dirs: ddd.storage.Dirs) needs { std.sys.Fs } {
-    for dir in [dirs.data.clone(), dirs.staging.clone(), dirs.backup.clone()] { let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () } }
+/// Make the folders of DDD, but none on a drive that is not there.
+pub fn make_folders(self_cfg: ddd.docker_api.SelfMountConfig) needs { std.sys.Fs } {
+    for dir in ddd.mount_guard.makeable(self_cfg) { let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () } }
 }
 
 /// What a start does with its folders, as soon as they are there. Returns why it could not. Then nothing was loaded, and
 /// nothing may be saved.
 fn begin(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.storage.Dirs, mut st: ddd.state.AppState) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
-    make_folders(dirs)
+    make_folders(self_cfg)
     let away = !ddd.mount_guard.problem(self_cfg).is_empty()
     let said = Vec.new<str>()
     if !away {
@@ -1692,6 +1694,7 @@ fn run_move(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<d
         moved.push(n.clone())
         before = before + size
         state_archives_changed(st_shared)
+        std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.offsite_wake = true }
         // Another disk can keep the time less exactly, and the last check still holds.
         let new = ddd.state.check_stamp(dirs.backup, n)
         if new != old {
@@ -4146,8 +4149,7 @@ pub fn run_server(
 
     let auth_cfg = ddd.auth.AuthConfig.from_env()
     let init_state = ddd.state.AppState.empty()
-    // Nothing is made below a drive that is gone.
-    if !data_guard(self_cfg) || ddd.mount_guard.data_problem(self_cfg).is_empty() { make_folders(dirs) }
+    make_folders(self_cfg)
     // A marker in a folder of the container itself would say that all is well, so that one gets none.
     ddd.mount_guard.claim_all(mut self_cfg)
     init_state.expect_marker = data_guard(self_cfg)

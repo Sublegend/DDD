@@ -212,11 +212,16 @@ fn own_places(self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<str> {
 pub fn leads_astray(self_cfg: ddd.docker_api.SelfMountConfig, states: Vec<ddd.worker.PathState>, g: Goal) -> str {
     let real = real_of(states, g.folder)
     let cfg = self_cfg.clone()
+    // Of a drive for copies only its folder was looked at, not all that is mounted, and that folder can be a link itself.
+    for m in self_cfg.own_mounts() {
+        if m.what != "offsite" || m.kind != "bind" { continue }
+        cfg.offsite_mount_source = real_of(states, m.on_host())
+        cfg.offsite_mount_target = ""
+    }
     cfg.docker_root = real_of(states, docker_folder(self_cfg))
     if cfg.backup_mount_type == "bind" { cfg.backup_mount_source = real_of(states, on_host(cfg.backup_mount_source)) }
     if cfg.data_mount_type == "bind" { cfg.data_mount_source = real_of(states, on_host(cfg.data_mount_source)) }
     if cfg.staging_mount_type == "bind" { cfg.staging_mount_source = real_of(states, on_host(cfg.staging_mount_source)) }
-    if cfg.offsite_mount_type == "bind" { cfg.offsite_mount_source = real_of(states, on_host(cfg.offsite_mount_source)) }
     if !no_go(cfg, if g.below.is_empty() { real.clone() } else { "${real}/${g.below}" }, g.whole) { return "" }
     "Security error: refusing to write into ${shown(g.folder)}, which leads to ${shown(real)} on this host"
 }

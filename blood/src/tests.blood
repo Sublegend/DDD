@@ -8127,6 +8127,47 @@ test "each_folder_has_its_own_guard" {
     }
 }
 
+test "no_folder_is_made_below_a_drive_that_is_not_there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_make_folders")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        // Neither the drive for the backups nor the one for the work has its marker.
+        let c = ddd.docker_api.SelfMountConfig { data_dir: "${root}/data", staging_dir: "${root}/ssd/work", backup_dir: "${root}/nas/ddd", data_apart: true, staging_apart: true, expect_marker: true, expect_staging_marker: true }
+        ddd.server.make_folders(c)
+        assert std.sys.Fs.exists("${root}/data")? && !std.sys.Fs.exists("${root}/ssd")? && !std.sys.Fs.exists("${root}/nas")?
+        // Named, but nothing is mounted there
+        c.expect_marker = false
+        c.expect_staging_marker = false
+        c.no_mount = true
+        c.no_staging_mount = true
+        ddd.server.make_folders(c)
+        assert !std.sys.Fs.exists("${root}/ssd")? && !std.sys.Fs.exists("${root}/nas")?
+        // Work on the drive with the backups goes with that one.
+        c.staging_apart = false
+        c.staging_dir = "${root}/nas/ddd/work"
+        ddd.server.make_folders(c)
+        assert !std.sys.Fs.exists("${root}/nas")?
+        c.no_mount = false
+        ddd.server.make_folders(c)
+        assert std.sys.Fs.exists("${root}/nas/ddd/work")?
+        // All of it below /data, which is not there
+        let one = ddd.docker_api.SelfMountConfig { data_dir: "${root}/all", staging_dir: "${root}/all/staging", backup_dir: "${root}/all/backups", data_apart: true, staging_in_data: true, backup_in_data: true, expect_data_marker: true }
+        ddd.server.make_folders(one)
+        assert !std.sys.Fs.exists("${root}/all")?
+        one.expect_data_marker = false
+        ddd.server.make_folders(one)
+        assert std.sys.Fs.exists("${root}/all/staging")? && std.sys.Fs.exists("${root}/all/backups")?
+        // One folder for everything
+        let old = ddd.docker_api.SelfMountConfig { backup_dir: "${root}/old", expect_marker: true }
+        ddd.server.make_folders(old)
+        assert !std.sys.Fs.exists("${root}/old")?
+        old.expect_marker = false
+        ddd.server.make_folders(old)
+        assert std.sys.Fs.exists("${root}/old")?
+    }
+}
+
 test "without_the_backup_drive_the_rest_goes_on" {
     provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm } {
         let dir = std.r#test.TempDir.with_prefix("ddd_guards")?
@@ -8180,6 +8221,16 @@ test "none_of_ddds_own_folders_is_backed_up_or_restored_into" {
     // The own folder can be a link itself.
     let moved = [path_at("/srv/x", "/disk2/usb/a"), path_at("/media/usb/ddd", "/disk2/usb")].to_vec()
     assert ddd.folders.leads_astray(c, moved, ddd.folders.Goal { folder: "/srv/x", below: "", whole: true }).starts_with("Security error")
+    // So can the drive for the copies below a folder that is mounted. Only the drive itself was looked at.
+    c.offsite_dir = "/mnt/drives/usb/ddd"
+    c.offsite_mount_source = "/mnt/drives"
+    c.offsite_mount_target = "/mnt/drives"
+    let below = [path_at("/srv/x", "/srv/real_usb/a"), path_at("/srv/real_usb", "/srv/real_usb"), path_at("/srv/y", "/srv/other"), path_at("/mnt/drives/usb/ddd", "/srv/real_usb")].to_vec()
+    for f in ["/srv/x", "/srv/real_usb"] { assert ddd.folders.leads_astray(c, below, ddd.folders.Goal { folder: f.clone(), below: "", whole: true }).starts_with("Security error") }
+    assert ddd.folders.leads_astray(c, below, ddd.folders.Goal { folder: "/srv/y", below: "", whole: true }).is_empty()
+    c.offsite_dir = "/offsite"
+    c.offsite_mount_source = "/media/usb/ddd"
+    c.offsite_mount_target = "/offsite"
     for d in ["/data", "/staging", "/backups", "/offsite"] { assert ddd.orchestrator.is_own_place(c, d) }
     assert !ddd.orchestrator.is_own_place(c, "/database")
     c.data_mount_type = "volume"
@@ -8403,6 +8454,15 @@ test "a_folder_takes_offsite_copies_like_a_server" {
         assert std.sys.Fs.list("${root}/staging")?.is_empty()
         assert std.sys.Fs.read_text("${root}/data/.ddd/${ddd.state.BROUGHT_BACK}")?.contains(base)
         assert !ddd.offsite.bring_back(p, c.dirs(), base, yes).1.is_empty()
+
+        // Nobody can say what is at that name, here because it is too long: that is no copy, and the file stays.
+        std.sys.write_text("${root}/part", "new")?
+        assert ddd.folder_offsite.give_name("${root}/part", "${root}/${std.text.repeat("x", 300u64)}").contains("could not be given its name")
+        assert std.sys.Fs.read_text("${root}/part")? == "new"
+        // One that is taken stays as it is.
+        std.sys.write_text("${root}/taken", "old")?
+        assert ddd.folder_offsite.give_name("${root}/part", "${root}/taken").is_empty()
+        assert std.sys.Fs.read_text("${root}/taken")? == "old" && !std.sys.Fs.exists("${root}/part")?
 
         // Gone, also when somebody else was faster
         ddd.offsite.look(p, roots, mut m, now)

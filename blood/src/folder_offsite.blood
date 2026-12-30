@@ -95,18 +95,24 @@ pub fn upload(p: ddd.offsite.Place, path: str, name: str, tell: |u64| -> bool) -
 fn install(p: ddd.offsite.Place, name: str) -> str needs { std.sys.Fs } {
     let gone = away(p)
     if !gone.is_empty() { return gone }
-    let part = "${p.folder_path}/${part_name(name)}"
-    let to = "${p.folder_path}/${name}"
+    let why = give_name("${p.folder_path}/${part_name(name)}", "${p.folder_path}/${name}")
+    if !why.is_empty() { return "${p.folder_path}: ${why}" }
+    if ddd.posix.sync_dir(p.folder_path) { "" } else { "${p.folder_path}: the drive did not confirm that the file is safe" }
+}
+
+/// Afterwards `part` is gone, or the answer says why not.
+pub fn give_name(part: str, to: str) -> str needs { std.sys.Fs } {
+    let failed = "The copy could not be given its name"
     // A second name for the same file fails when that is taken, and nothing can come in between. Drives that know no
     // second names, such as USB sticks, get the next best.
     let linked = try { std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(to))?; true } catch { std.sys.IoError { .. } => false }
-    if linked || (try { std.sys.Fs.exists(to)? } catch { std.sys.IoError { .. } => true }) {
-        remove_part(p, name)
-    } else {
-        let why = try { std.sys.Fs.rename(part, to)?; "" } catch { std.sys.IoError { kind, .. } => "The copy could not be given its name${ddd.posix.why_not_written(kind)}" }
-        if !why.is_empty() { return "${p.folder_path}: ${why}" }
+    // A drive that does not answer says nothing about what is there.
+    let taken = linked || try { std.sys.Fs.exists(to)? } catch { std.sys.IoError { kind, .. } => return "${failed}${ddd.posix.why_not_written(kind)}" }
+    if taken {
+        let _ = try { std.sys.Fs.remove(part)? } catch { std.sys.IoError { .. } => () }
+        return ""
     }
-    if ddd.posix.sync_dir(p.folder_path) { "" } else { "${p.folder_path}: the drive did not confirm that the file is safe" }
+    try { std.sys.Fs.rename(part, to)?; "" } catch { std.sys.IoError { kind, .. } => "${failed}${ddd.posix.why_not_written(kind)}" }
 }
 
 /// Delete what a copy left that did not get to its end.
