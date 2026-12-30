@@ -33,6 +33,13 @@ node blood/drill/ui_e2e.mjs             # Web UI changes
 
 Verify any JavaScript edit inside `blood/src/web_ui.blood` with `node --check`.
 
+## Pull Requests & Repo Hygiene
+
+- Only open a PR on explicit request (one request, one PR unless asked to split).
+- PRs are squash-merged using the PR title: use a Conventional Commit title and fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) with the exact checks run.
+- When addressing PR review feedback, verify findings against the source first — fix real issues and briefly explain dismissals.
+- Correct outdated docs in place; most changes need no new doc files. Keep plans, scratch scripts, and PR-only assets (like screenshots) out of the repo.
+
 ## Releasing (Agent Runbook)
 
 1. From `main`, create branch `release/vX.Y.Z` and build both targets (`bash blood/build.sh all`).
