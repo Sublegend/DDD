@@ -1,0 +1,409 @@
+namespace ddd.storage;
+
+// DDD keeps three kinds of things, which want different disks: what it knows (`data`: jobs, settings, locks, notes of
+// restores, indexes), what it is just making (`staging`: large, and gone when a job ends), and the finished archives
+// (`backup`). All three can be one folder, as they were up to v0.1.3, or folders of one volume, or drives of their own.
+// A finished archive goes from `staging` to `backup` in one step, so a slow or lost drive with the backups never holds
+// up what the jobs or the web page need.
+
+/// The folders that a function works in. One that needs only one of them takes that path instead.
+pub struct Dirs {
+    data: str,
+    staging: str,
+    backup: str,
+}
+
+/// Everything in one folder.
+pub fn Dirs.one(dir: str) -> Dirs { Dirs { data: dir.clone(), staging: dir.clone(), backup: dir.clone() } }
+
+/// Are the archives somewhere else than what DDD knows?
+pub fn Dirs.is_split(d: Dirs) -> bool { d.data != d.backup }
+
+/// What the user set, by an option or a variable. Empty where nothing is set.
+pub struct Wanted {
+    data_dir: str = "",
+    staging_dir: str = "",
+    backup_dir: str = "",
+    offsite_dir: str = "",
+    data_source: str = "",
+    staging_source: str = "",
+    backup_source: str = "",
+    worker_image: str = "",
+}
+
+/// Only one folder, for everything.
+pub fn Wanted.one(dir: str) -> Wanted { Wanted { data_dir: dir.clone(), staging_dir: dir.clone(), backup_dir: dir.clone() } }
+
+/// Where a volume or folder is expected in the container, when nothing else is set.
+pub const DATA: str = "/data"
+pub const STAGING: str = "/staging"
+pub const BACKUPS: str = "/backups"
+pub const OFFSITE: str = "/offsite"
+
+/// A path as it is compared later. One that is relative stays as the user wrote it.
+fn clean(path: str) -> str {
+    let p = path.trim()
+    let plain = if p.starts_with("/") { ddd.posix.plain_path(p) } else { "" }
+    if plain.is_empty() { p } else { plain }
+}
+
+/// Which folders to use. `mounted`: those of DATA, STAGING, BACKUPS and OFFSITE that have a volume or folder there.
+/// Never one that is only part of the container, when there is another.
+pub fn layout(w: Wanted, mounted: Vec<str>) -> Dirs {
+    let set = clean(w.backup_dir)
+    let staging_set = clean(w.staging_dir)
+    let data = if !w.data_dir.trim().is_empty() {
+        clean(w.data_dir)
+    } else if !w.backup_dir.trim().is_empty() && set != BACKUPS {
+        // Somebody who names another folder means all of it, as before there were three.
+        set.clone()
+    } else if mounted.contains(DATA) {
+        DATA.clone()
+    } else {
+        BACKUPS.clone()
+    }
+    let backup = if !w.backup_dir.trim().is_empty() {
+        set
+    } else if mounted.contains(BACKUPS) || data == BACKUPS {
+        BACKUPS.clone()
+    } else {
+        "${if data == "/" { "" } else { data }}/backups"
+    }
+    let staging = if !w.staging_dir.trim().is_empty() {
+        staging_set
+    } else if mounted.contains(STAGING) && (w.backup_dir.trim().is_empty() || backup == BACKUPS || !w.data_dir.trim().is_empty()) {
+        STAGING.clone()
+    } else if data == backup {
+        data.clone()
+    } else {
+        "${if data == "/" { "" } else { data }}/staging"
+    }
+    Dirs { data: data, staging: staging, backup: backup }
+}
+
+/// The folder of a drive that every backup is copied to, empty when there is none.
+pub fn offsite_dir(w: Wanted, mounted: Vec<str>) -> str {
+    if !w.offsite_dir.trim().is_empty() { clean(w.offsite_dir) } else if mounted.contains(OFFSITE) { OFFSITE.clone() } else { "" }
+}
+
+/// Where something is mounted, of the places DDD looks at by itself. Outside of a container these are folders of the
+/// computer, which nobody meant for DDD.
+pub fn mounted_in(mountinfo: str, in_container: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !in_container { return out }
+    for line in mountinfo.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 5u64 { continue }
+        for p in [DATA, STAGING, BACKUPS, OFFSITE] { if f[4u64] == p && !out.contains(p) { out.push(p.clone()) } }
+    }
+    out
+}
+
+/// The mounted folder that holds `dir`, "/" when it is none of its own.
+pub fn mount_point(mountinfo: str, dir: str) -> str {
+    let best = "/"
+    let want = ddd.posix.plain_path(dir)
+    for line in mountinfo.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 5u64 { continue }
+        let at = ddd.posix.plain_path(std.text.replace(f[4u64], r#"\040"#, " "))
+        if at.len() > best.len() && ddd.posix.is_within(want, at) { best = at }
+    }
+    best
+}
+
+fn own_mountinfo() -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { _ => "" } }
+
+fn in_container(mountinfo: str) -> bool needs { std.sys.Fs } {
+    if !ddd.docker_api.own_id(mountinfo).is_empty() { return true }
+    for f in ["/.dockerenv", "/run/.containerenv"] { if try { std.sys.Fs.exists(f)? } catch { _ => false } { return true } }
+    false
+}
+
+/// The folders of this process and their guards, without asking Docker. The sources of the mounts stay empty.
+pub fn here(w: Wanted) -> ddd.docker_api.SelfMountConfig needs { std.sys.Fs, std.sys.Env } {
+    let info = own_mountinfo()
+    let mounted = mounted_in(info, in_container(info))
+    let d = layout(w, mounted)
+    let strict = ddd.mount_guard.is_on(std.sys.Env.var("DDD_REQUIRE_MOUNT_MARKER") ?? "")
+    let off = offsite_dir(w, mounted)
+    guarded(d, off, info, strict)
+}
+
+/// Which of the folders are watched on their own. One inside of another, on the same drive, is there when that is.
+pub fn guarded(d: Dirs, off: str, mountinfo: str, strict: bool) -> ddd.docker_api.SelfMountConfig needs { std.sys.Fs } {
+    let at_data = mount_point(mountinfo, d.data)
+    let backup_apart = d.is_split() && !(ddd.posix.is_within(d.backup, d.data) && mount_point(mountinfo, d.backup) == at_data)
+    let staging_with = if ddd.posix.is_within(d.staging, d.data) && mount_point(mountinfo, d.staging) == at_data { "data" } else if ddd.posix.is_within(d.staging, d.backup) && mount_point(mountinfo, d.staging) == mount_point(mountinfo, d.backup) { "backup" } else { "" }
+    let backup_guard = !d.is_split() || backup_apart
+    ddd.docker_api.SelfMountConfig {
+        data_dir: d.data.clone(),
+        staging_dir: d.staging.clone(),
+        backup_dir: d.backup.clone(),
+        offsite_dir: off.clone(),
+        data_apart: d.is_split(),
+        staging_apart: staging_with.is_empty(),
+        staging_in_data: staging_with == "data",
+        backup_in_data: d.is_split() && !backup_apart,
+        expect_marker: backup_guard && ddd.mount_guard.expects_marker(d.backup, ddd.mount_guard.MEMORY, strict),
+        no_mount: backup_guard && ddd.mount_guard.is_inside_container(mountinfo, d.backup),
+        expect_data_marker: d.is_split() && ddd.mount_guard.expects_marker(d.data, ddd.mount_guard.DATA_MEMORY, strict),
+        no_data_mount: d.is_split() && ddd.mount_guard.is_inside_container(mountinfo, d.data),
+        expect_staging_marker: staging_with.is_empty() && ddd.mount_guard.expects_marker(d.staging, ddd.mount_guard.STAGING_MEMORY, strict),
+        no_staging_mount: staging_with.is_empty() && ddd.mount_guard.is_inside_container(mountinfo, d.staging),
+        expect_offsite_marker: !off.is_empty() && ddd.mount_guard.expects_marker(off, ddd.mount_guard.OFFSITE_MEMORY, strict),
+        no_offsite_mount: !off.is_empty() && ddd.mount_guard.is_inside_container(mountinfo, off),
+    }
+}
+
+// ------------------------------------------------------------ from one disk to another
+
+const PIECE_BYTES: u64 = 1048576u64
+
+/// What copying a file came to. `why` is empty when all of it is on the disk.
+pub struct Copied {
+    why: str,
+    stopped: bool = false,    // somebody asked for that
+    unreadable: bool = false, // it is about the file that was read
+    full: bool = false,       // there is no more room
+}
+
+/// Copy a file, and wait until it is on the disk. `tell` gets how much is done, and of how much, and can stop it. What
+/// is written so far stays there when it goes wrong. The copy has the time of the file.
+pub fn copy_synced(from: str, to: str, tell: |u64, u64| -> bool) -> Copied needs { std.sys.Fs } {
+    let before = try { std.sys.Fs.stat(from)? } catch { std.sys.IoError { .. } => return Copied { why: "The file cannot be read", unreadable: true } }
+    let read_from = try { std.os.into_raw(std.sys.Fs.open(from, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => return Copied { why: "The file cannot be read", unreadable: true } }
+    let src = std.os.from_raw(read_from)
+    defer std.sys.Fs.close_quiet(move src)
+    let out = Copied { why: "" }
+    let written_to = try { std.os.into_raw(std.sys.Fs.open(to, std.sys.OpenHow.Truncate)?) } catch { std.sys.IoError { kind, .. } => {
+        out.why = "The copy could not be written${ddd.posix.why_not_written(kind)}"
+        out.full = is_full(kind)
+        -1i32
+    } }
+    if written_to < 0i32 { return out }
+    let dst = std.os.from_raw(written_to)
+    let buf = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+    let done: u64 = 0u64
+    while out.why.is_empty() {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some_max(src, mut buf, PIECE_BYTES)? } catch { std.sys.IoError { .. } => {
+            out.why = "The file cannot be read"
+            out.unreadable = true
+            0u64
+        } }
+        if n == 0u64 { break }
+        try { std.sys.Fs.write_all(dst, buf.view_of())? } catch { std.sys.IoError { kind, .. } => {
+            out.why = "The copy could not be written${ddd.posix.why_not_written(kind)}"
+            out.full = is_full(kind)
+        } }
+        done = done + n
+        if out.why.is_empty() && !tell(done, before.len) {
+            out.why = "stopped"
+            out.stopped = true
+        }
+    }
+    if out.why.is_empty() {
+        try { std.sys.Fs.sync(dst, std.os.SyncMode.Stable)? } catch { std.sys.IoError { kind, .. } => {
+            out.why = "The copy could not be written${ddd.posix.why_not_written(kind)}"
+            out.full = is_full(kind)
+        } }
+    }
+    // Some network drives say only now that something went wrong.
+    try { std.sys.Fs.close(move dst)? } catch { std.sys.IoError { kind, .. } => {
+        if out.why.is_empty() {
+            out.why = "The copy could not be written${ddd.posix.why_not_written(kind)}"
+            out.full = is_full(kind)
+        }
+    } }
+    if !out.why.is_empty() { return out }
+    let there = try { std.sys.Fs.stat(to)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    if done != before.len { out.why = "The file changed while it was copied"; out.unreadable = true; return out }
+    if there != before.len { out.why = "The copy has ${there} bytes instead of ${before.len}"; return out }
+    let _ = try { std.sys.Fs.set_times(to, std.sys.FileTime.Omit, std.sys.FileTime.At { value: before.modified })? } catch { std.sys.IoError { .. } => () }
+    out
+}
+
+/// ENOSPC, EDQUOT and EFBIG
+fn is_full(kind: std.sys.IoKind) -> bool {
+    match kind { std.sys.IoKind.Other { code } => code == 28i32 || code == 122i32 || code == 27i32, _ => false }
+}
+
+/// Give a file of DDD itself its place, which may be on another disk. It replaces what is there. Returns whether it worked.
+pub fn place_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    if try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false } { return true }
+    let tmp = "${to}.${std.perf.now_ns()}.tmp"
+    let ok = copy_synced(from, tmp, { (_: u64, _: u64) -> bool => true }).why.is_empty() && try { std.sys.Fs.rename(tmp, to)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(if ok { from } else { tmp })? } catch { std.sys.IoError { .. } => () }
+    ok
+}
+
+/// The same for a folder with all that is in it. There must be nothing at `to` yet.
+pub fn place_folder(from: str, to: str) -> bool needs { std.sys.Fs } {
+    if try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false } { return true }
+    let tmp = "${to}.${std.perf.now_ns()}.tmp"
+    let ok = copy_folder(from, tmp) && try { std.sys.Fs.rename(tmp, to)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove_tree(if ok { from } else { tmp })? } catch { std.sys.IoError { .. } => () }
+    ok
+}
+
+/// Copy a folder of DDD itself. Each file keeps its time. Links are not followed, and DDD makes none.
+pub fn copy_folder(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let left = [""].to_vec()
+    while !left.is_empty() {
+        let rel = try { left.pop()? } catch { _ => break }
+        let made = try { std.sys.Fs.make_dir_all("${to}${rel}")?; true } catch { std.sys.IoError { .. } => false }
+        if !made { return false }
+        for e in try { std.sys.Fs.list("${from}${rel}")? } catch { std.sys.IoError { .. } => return false } {
+            let below = "${rel}/${e.name}"
+            let st = try { std.sys.Fs.lstat("${from}${below}")? } catch { std.sys.IoError { .. } => return false }
+            if st.kind is std.sys.FileKind.Dir { left.push(below); continue }
+            if !(st.kind is std.sys.FileKind.File) { continue }
+            if !copy_synced("${from}${below}", "${to}${below}", { (_: u64, _: u64) -> bool => true }).why.is_empty() { return false }
+        }
+        if !ddd.posix.sync_dir("${to}${rel}") { return false }
+    }
+    true
+}
+
+// ------------------------------------------------------------ after an update
+
+/// The place of what DDD knew before it had a folder for that. Kept, so that an older version can be used again.
+pub const MIGRATED: str = ".ddd.migrated"
+
+/// Does DDD know anything there? Folders such as those of the locks say nothing.
+pub fn has_state(dir: str) -> bool needs { std.sys.Fs } {
+    for e in try { std.sys.Fs.list("${dir}/.ddd")? } catch { std.sys.IoError { .. } => return false } {
+        if e.name.ends_with(".json") || e.name.ends_with(".jsonl") { return true }
+    }
+    false
+}
+
+/// Must what DDD knows still come from the folder with the backups? Until that one is there, nothing may be written down.
+pub fn is_new(d: Dirs) -> bool needs { std.sys.Fs } { d.is_split() && !has_state(d.data) }
+
+/// Take over what an older version kept in the backup folder. `.ddd` appears as a whole or not at all. Returns what to
+/// tell, and whether all is well.
+pub fn adopt_state(d: Dirs) -> (str, bool) needs { std.sys.Fs } {
+    if !is_new(d) || !has_state(d.backup) { return ("", true) }
+    let (old, new) = ("${d.backup}/.ddd", "${d.data}/.ddd")
+    let tmp = "${new}.${std.perf.now_ns()}.tmp"
+    if !copy_folder(old, tmp) {
+        let _ = try { std.sys.Fs.remove_tree(tmp)? } catch { std.sys.IoError { .. } => () }
+        return ("The jobs and settings in ${old} could not be copied to ${new}. DDD changes nothing until that works", false)
+    }
+    // Only empty folders and locks can be in the way. Somebody else may have been faster, though.
+    if has_state(d.data) { let _ = try { std.sys.Fs.remove_tree(tmp)? } catch { std.sys.IoError { .. } => () }; return ("", true) }
+    let _ = try { std.sys.Fs.remove_tree(new)? } catch { std.sys.IoError { .. } => () }
+    if !(try { std.sys.Fs.rename(tmp, new)?; true } catch { std.sys.IoError { .. } => false }) || !ddd.posix.sync_dir(d.data) {
+        let _ = try { std.sys.Fs.remove_tree(tmp)? } catch { std.sys.IoError { .. } => () }
+        return ("The jobs and settings in ${old} could not be copied to ${new}. DDD changes nothing until that works", false)
+    }
+    let kept = "${d.backup}/${MIGRATED}"
+    if try { std.sys.Fs.exists(kept)? } catch { std.sys.IoError { .. } => true } { kept = "${kept}.${std.perf.now_ns()}" }
+    let named = try { std.sys.Fs.rename(old, kept)?; true } catch { std.sys.IoError { .. } => false }
+    ("The jobs and settings are now in ${new}. ${if named { "What was in ${old} is kept as ${kept}" } else { "${old} is not used any more" }}", true)
+}
+
+/// Archives that lie where an older version kept them, although there is another folder for them now.
+pub struct Leftovers {
+    count: u64 = 0u64,
+    bytes: u64 = 0u64,
+    names: Vec<str> = [],
+    folders: Vec<str> = [], // where each of them is
+}
+
+/// Looks at `/data` itself, and at `/data/backups` when the archives were there until `/backups` got a mount of its own.
+/// Those that others build on come first, so that none is ever without the one it needs.
+pub fn leftovers(d: Dirs) -> Leftovers needs { std.sys.Fs } {
+    let out = Leftovers {}
+    if !d.is_split() { return out }
+    let later = Vec.new<(str, str)>()
+    let here = ddd.folder_offsite.folder_id(d.backup)
+    for folder in [d.data.clone(), "${d.data}/backups"] {
+        // The same folder can be mounted at both places.
+        if folder == d.backup || (!here.is_empty() && ddd.folder_offsite.folder_id(folder) == here) { continue }
+        for e in try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => [] } {
+            if !ddd.posix.is_archive_name(e.name) || (!e.name.contains(".tar.gz") && !e.name.starts_with("stack_")) { continue }
+            let st = try { std.sys.Fs.lstat("${folder}/${e.name}")? } catch { std.sys.IoError { .. } => continue }
+            if !(st.kind is std.sys.FileKind.File) { continue }
+            out.count = out.count + 1u64
+            out.bytes = out.bytes + st.len
+            if ddd.changes.base_in_name(e.name).is_empty() { out.names.push(e.name.clone()); out.folders.push(folder.clone()) } else { later.push((e.name.clone(), folder.clone())) }
+        }
+    }
+    for (n, folder) in later { out.names.push(n.clone()); out.folders.push(folder.clone()) }
+    out
+}
+
+/// `/data/backups` is a new folder on the disk that holds the archives already, so they only get another name. Nothing is
+/// ever copied here: that can take hours, and is for somebody to start. Returns how many there were.
+pub fn tidy_layout(d: Dirs) -> u64 needs { std.sys.Fs } {
+    if !d.is_split() || d.backup != "${if d.data == "/" { "" } else { d.data }}/backups" { return 0u64 }
+    let moved: u64 = 0u64
+    let names = leftovers(d).names.clone()
+    if !names.is_empty() { names.push("README.txt") }
+    for n in names {
+        let to = "${d.backup}/${n}"
+        if try { std.sys.Fs.exists(to)? } catch { std.sys.IoError { .. } => true } { continue }
+        if (try { std.sys.Fs.rename("${d.data}/${n}", to)?; true } catch { std.sys.IoError { .. } => false }) && n != "README.txt" { moved = moved + 1u64 }
+    }
+    if moved > 0u64 { let _ = ddd.posix.sync_dir(d.backup) && ddd.posix.sync_dir(d.data) }
+    moved
+}
+
+// ------------------------------------------------------------ what there is
+
+/// Free space for each disk that holds one or more of these folders, which are given as (name, path).
+pub struct Disk {
+    folders: Vec<str>,
+    free_bytes: u64,
+}
+
+pub fn disks(places: Vec<(str, str)>) -> Vec<Disk> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let out = Vec.new<Disk>()
+    let known = Vec.new<u64>()
+    for (what, dir) in places {
+        if dir.is_empty() { continue }
+        let dev = try { std.sys.Fs.stat("${dir}/.")?.dev } catch { std.sys.IoError { .. } => continue }
+        let at: Option<u64> = .None
+        for i in 0u64..known.len() { if known[i] == dev { at = .Some(i) } }
+        if at is .Some(i) { out[i].folders.push(what.clone()); continue }
+        let .Some(free) = ddd.posix.free_bytes(dir) else { continue }
+        known.push(dev)
+        out.push(Disk { folders: [what.clone()].to_vec(), free_bytes: free })
+    }
+    out
+}
+
+/// The archives of a folder, remembered for a minute: a network drive takes its time to list them.
+pub struct Listed {
+    items: Vec<ddd.orchestrator.BackupArchiveItem> = [],
+    at_ns: u64 = 0u64,      // when, 0 for never
+    folder_ns: i64 = 0i64,  // the time of the folder then
+    changes: u64 = 0u64,    // counts what DDD itself changed
+}
+
+const LISTED_NS: u64 = 60000000000u64
+
+/// Can this still be shown? `folder_ns`: the time of the folder now, which changes with each file that comes or goes.
+pub fn Listed.is_fresh(l: Listed, now_ns: u64, folder_ns: i64) -> bool { l.at_ns > 0u64 && now_ns >= l.at_ns && now_ns - l.at_ns < LISTED_NS && l.folder_ns == folder_ns }
+
+/// Something in the folder is another now.
+pub fn Listed.forget(mut l: Listed) {
+    l.at_ns = 0u64
+    l.items = []
+    l.changes = l.changes + 1u64
+}
+
+/// The time of a folder, 0 when it is not there.
+pub fn folder_time(dir: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.stat("${dir}/.")?.modified.ns } catch { std.sys.IoError { .. } => 0i64 } }
+
+/// Keep a list that was made between two looks at the folder. One of a folder that had just changed is not kept, because
+/// a further change within the same moment would not show.
+pub fn Listed.keep(mut l: Listed, items: Vec<ddd.orchestrator.BackupArchiveItem>, changes: u64, before_ns: i64, after_ns: i64, now_ns: u64, clock_ns: i64) {
+    if l.changes != changes || before_ns != after_ns || clock_ns - after_ns < 2000000000i64 { return }
+    l.items = items.clone()
+    l.at_ns = now_ns
+    l.folder_ns = after_ns
+}

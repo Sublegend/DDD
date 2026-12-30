@@ -9,6 +9,9 @@ pub const MARKER: str = ".ddd-mount-ok"
 
 /// Where the container remembers which folder had the marker. It outlives a restart, but not a new container.
 pub const MEMORY: str = "/.ddd-backup-folder"
+pub const DATA_MEMORY: str = "/.ddd-data-folder"
+pub const STAGING_MEMORY: str = "/.ddd-staging-folder"
+pub const OFFSITE_MEMORY: str = "/.ddd-offsite-folder"
 
 /// A worker is a new container, and so it does not see a drive that was unmounted after DDD began to use it.
 pub const UNSEEN: str = "The worker does not find what DDD has just written into the backup folder. The drive with the backups was probably unmounted while DDD was running. Mount it again and restart DDD"
@@ -57,9 +60,46 @@ pub fn nothing_mounted(backup_dir: str) -> bool needs { std.sys.Fs } {
     is_inside_container(try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { _ => "" }, backup_dir)
 }
 
-/// Why nothing may be written into the backup folder now; empty when all is well.
-pub fn problem(self_cfg: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
-    if self_cfg.no_mount { return "No backup folder is mounted: what DDD writes to ${self_cfg.backup_dir} would be gone with this container. Start it with a volume or folder there, such as -v ddd-backups:${self_cfg.backup_dir}" }
-    if !self_cfg.expect_marker || has_marker(self_cfg.backup_dir) { return "" }
-    "The backup folder is not mounted: ${self_cfg.backup_dir} has no file ${MARKER}. If it is on a network drive, mount that and restart DDD. If this is the right folder, create an empty file with that name in it"
+/// Mark each folder that has a guard of its own, or remember that it is marked already. From now on it must stay so.
+pub fn claim_all(mut c: ddd.docker_api.SelfMountConfig) needs { std.sys.Fs } {
+    if !c.backup_in_data && !c.no_mount { c.expect_marker = claim(c.backup_dir, MEMORY, c.expect_marker) || c.expect_marker }
+    if c.data_apart && !c.no_data_mount { c.expect_data_marker = claim(c.data_dir, DATA_MEMORY, c.expect_data_marker) || c.expect_data_marker }
+    if c.staging_apart && !c.no_staging_mount { c.expect_staging_marker = claim(c.staging_dir, STAGING_MEMORY, c.expect_staging_marker) || c.expect_staging_marker }
+}
+
+fn missing(what: str, dir: str, usual: str, expect: bool, none: bool) -> str needs { std.sys.Fs } {
+    if none { return "No ${what} folder is mounted: what DDD writes to ${dir} would be gone with this container. Start it with a volume or folder there, such as -v ddd-${usual}:${dir}" }
+    if !expect || has_marker(dir) { return "" }
+    "The ${what} folder is not mounted: ${dir} has no file ${MARKER}. If it is on a network drive, mount that and restart DDD. If this is the right folder, create an empty file with that name in it"
+}
+
+/// Why nothing that DDD knows can be saved now; empty when all is well.
+pub fn data_problem(c: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
+    if c.data_apart {
+        let bad = missing("data", c.data_dir, "data", c.expect_data_marker, c.no_data_mount)
+        // What an older version knows may still be in the backup folder. Something new here would hide it for good.
+        if bad.is_empty() && !c.backup_in_data && ddd.storage.is_new(c.dirs()) { return backup_problem(c) }
+        bad
+    } else { missing("backup", c.backup_dir, "backups", c.expect_marker, c.no_mount) }
+}
+
+/// Why no archive can be read or written now; empty when all is well.
+pub fn backup_problem(c: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
+    if c.backup_in_data { data_problem(c) } else { missing("backup", c.backup_dir, "backups", c.expect_marker, c.no_mount) }
+}
+
+/// Why nothing can be made now; empty when all is well.
+pub fn staging_problem(c: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
+    if c.staging_apart { missing("staging", c.staging_dir, "staging", c.expect_staging_marker, c.no_staging_mount) } else if c.staging_in_data { data_problem(c) } else { backup_problem(c) }
+}
+
+/// Why nothing may be copied to the offsite folder now; empty when all is well.
+pub fn offsite_problem(dir: str, expect: bool, none: bool) -> str needs { std.sys.Fs } { missing("offsite", dir, "offsite", expect, none) }
+
+/// Why no backup can be made and nothing restored now; empty when all is well.
+pub fn problem(c: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
+    let bad = data_problem(c)
+    if bad.is_empty() { bad = staging_problem(c) }
+    if bad.is_empty() { bad = backup_problem(c) }
+    bad
 }

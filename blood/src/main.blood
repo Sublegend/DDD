@@ -89,9 +89,17 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.N
     }
 
     let sock_path = given(a.sock_path, "DOCKER_SOCK", "/var/run/docker.sock")
-    let backup_dir = given(a.backup_dir, "DDD_BACKUP_DIR", "/backups")
-    let worker_image = given(a.worker_image, "DDD_WORKER_IMAGE", "")
-    let backup_source = given(a.backup_source, "DDD_BACKUP_SOURCE", "")
+    // Where nothing is set, what is mounted decides.
+    let wanted = ddd.storage.Wanted {
+        data_dir: given(a.data_dir, "DDD_DATA_DIR", ""),
+        staging_dir: given(a.staging_dir, "DDD_STAGING_DIR", ""),
+        backup_dir: given(a.backup_dir, "DDD_BACKUP_DIR", ""),
+        offsite_dir: given("", "DDD_OFFSITE_DIR", ""),
+        data_source: given("", "DDD_DATA_SOURCE", ""),
+        staging_source: given("", "DDD_STAGING_SOURCE", ""),
+        backup_source: given(a.backup_source, "DDD_BACKUP_SOURCE", ""),
+        worker_image: given(a.worker_image, "DDD_WORKER_IMAGE", ""),
+    }
     if cmd == "serve" || cmd == "health" {
         let port = port_of(a.port)
         if port == 0u16 {
@@ -99,10 +107,10 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.N
             return 2u8
         }
         if cmd == "health" { return ddd.cli.health(port) }
-        return ddd.server.run_server(sock_path, backup_dir, worker_image, backup_source, port)
+        return ddd.server.run_server(sock_path, wanted, port)
     }
-    if cmd == "mcp" { return ddd.mcp.run_mcp_stdio(sock_path, backup_dir, worker_image, backup_source) }
-    ddd.cli.run(a, sock_path, backup_dir, worker_image, backup_source)
+    if cmd == "mcp" { return ddd.mcp.run_mcp_stdio(sock_path, wanted) }
+    ddd.cli.run(a, sock_path, wanted)
 }
 
 /// The port from the command line, or else from `DDD_PORT`. 0 when that is none.

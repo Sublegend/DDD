@@ -29,6 +29,8 @@ pub struct Facts {
     waiting_bytes: u64,
     rss_kb: u64,
     peak_rss_kb: u64,
+    folders: Vec<(str, bool)> = [], // "data", "staging", "backups" and "offsite", and whether each is there
+    disks: Vec<ddd.storage.Disk> = [],
 }
 
 fn family(mut b: std.bytes.Bytes, name: str, kind: str, help: str) { b.push_str("# HELP ${name} ${help}\n# TYPE ${name} ${kind}\n") }
@@ -62,6 +64,14 @@ pub fn page(f: Facts) -> str {
     one(mut b, "ddd_backups_ok", "1 while nothing about the backups needs attention, as backups_ok in /api/health.", bit(f.ok))
     one(mut b, "ddd_problems", "How many things need attention. DDD's first page names them.", f.problems)
     one(mut b, "ddd_backup_folder_mounted", "0 when the backup folder is missing. DDD makes no backups then.", bit(f.mounted))
+    if !f.folders.is_empty() {
+        family(mut b, "ddd_folder_mounted", "gauge", "0 when one of the folders of DDD is missing.")
+        for (what, there) in f.folders { line(mut b, "ddd_folder_mounted", [("folder", what.clone())], bit(there)) }
+    }
+    if !f.disks.is_empty() {
+        family(mut b, "ddd_disk_free_bytes", "gauge", "Free space on each disk that DDD uses, and which of its folders are there.")
+        for d in f.disks { line(mut b, "ddd_disk_free_bytes", [("folders", std.text.join(d.folders, ","))], d.free_bytes) }
+    }
     one(mut b, "ddd_encryption_enabled", "1 when new backups are encrypted.", bit(f.encrypted))
 
     family(mut b, "ddd_backups_total", "counter", "Backups of containers and stacks since DDD started, by how they ended.")

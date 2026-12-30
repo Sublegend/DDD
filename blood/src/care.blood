@@ -56,13 +56,13 @@ pub fn not_tried(items: Vec<ddd.orchestrator.BackupArchiveItem>, tried: Map<str,
     out
 }
 
-/// A stack archive is unpacked next to itself to restore it. Without room for that nothing can be said about it.
-fn room_error(backup_dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem) -> str needs { ddd.posix.PosixPerm } {
+/// A stack archive is unpacked in the staging folder to restore it. Without room for that nothing can be said about it.
+fn room_error(staging_dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem) -> str needs { ddd.posix.PosixPerm } {
     if it.kind != "stack" { return "" }
     let need = it.size_bytes
     for b in items { if b.filename == it.base { need = need + b.size_bytes } }
-    match ddd.posix.free_bytes(backup_dir) {
-        .Some(free) => if free < need + 67108864u64 { "There is not enough free space in the backup folder to test '${it.filename}'" } else { "" },
+    match ddd.posix.free_bytes(staging_dir) {
+        .Some(free) => if free < need + 67108864u64 { "There is not enough free space in ${staging_dir} to test '${it.filename}'" } else { "" },
         .None => "",
     }
 }
@@ -211,7 +211,7 @@ pub fn how_it_went(parts: Vec<(str, str)>) -> str {
 /// access to the host, and no way out of its own network unless `internet` is set: a second copy of an app must not
 /// send the same mails or fetch the same jobs as the first. Only one drill may run at a time.
 pub fn run_drill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, it: ddd.orchestrator.BackupArchiveItem, internet: bool, on_step: (u64, str) -> ()) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
-    let no_room = room_error(self_cfg.backup_dir, ddd.orchestrator.list_backup_archives(self_cfg.backup_dir), it)
+    let no_room = room_error(self_cfg.staging(), ddd.orchestrator.list_backup_archives(self_cfg.backup_dir), it)
     if !no_room.is_empty() { return (false, no_room) }
     let stuck = clear_drill(sock_path, self_cfg.self_container_id)
     if !stuck.is_empty() { return (false, "What an earlier restore test made cannot be removed: ${std.text.join(stuck, ", ")}") }
@@ -245,7 +245,7 @@ pub fn run_drill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, it: d
     let left = clear_drill(sock_path, self_cfg.self_container_id)
     // Images that came only for the drill. Docker refuses to remove one that something else uses by now, and a restore
     // that has found one but not made its container yet has to come first.
-    let lock = ddd.restore.wait_for_turn(self_cfg.backup_dir)
+    let lock = ddd.restore.wait_for_turn(self_cfg.data())
     for i in images {
         if i.is_empty() || i.contains("@") || !came_later(ddd.images.facts(sock_path, i).id, before) { continue }
         let _ = try { let _ = ddd.docker_api.delete_req(sock_path, "/images/${ddd.docker_api.url_encode_segment(i)}")? } catch { _ => () }

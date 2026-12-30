@@ -527,6 +527,7 @@ struct Underway {
     part: StackPart,
     archive_path: str,
     stage: str,
+    note_file: str,        // see `note_path`
     gr: std.json.Value,
     db: DbPlan,
     safe: Vec<str>,
@@ -556,12 +557,13 @@ struct Underway {
 
 fn no_plan() -> MountPlan { MountPlan { worker_binds: [], targets: [], mounts: [], created: [], fresh: [], error: "", dump_fills: "", can_wait: true, covered: [], through: [], mixed: [] } }
 
-fn set_out(archive_path: str, req: RestoreRequest, part: StackPart, stage: str) -> Underway {
+fn set_out(archive_path: str, req: RestoreRequest, part: StackPart, stage: str, data_dir: str) -> Underway {
     Underway {
         req: req.clone(),
         part: part.clone(),
         archive_path: archive_path.clone(),
         stage: stage.clone(),
+        note_file: note_path(data_dir, stage),
         gr: std.json.Value.Null,
         db: DbPlan { use_dump: false, in_part: false, engine: "", mount: 0u64, skip: "", message: "", error: "" },
         safe: [],
@@ -669,11 +671,14 @@ fn number_in(name: str) -> u64 {
     std.text.parse_u64(last) ?? 0u64
 }
 
-/// Each restore has one of its own, named after its staging folder.
-fn note_path(stage: str) -> str { "${std.text.replace(stage, "/.restore_staging_", "/.ddd/restoring/")}.json" }
+/// Each restore has one of its own, named after its staging folder. It is among what DDD knows, not beside the files that
+/// are being made: it has to be there after a power cut.
+pub fn note_path(data_dir: str, stage: str) -> str {
+    let id = try { stage.split_once("/.restore_staging_")?.after.clone() } catch { _ => "0" }
+    "${data_dir}/.ddd/restoring/${id}.json"
+}
 
-fn save_note(stage: str, n: HalfDone) -> bool needs { std.sys.Fs } {
-    let path = note_path(stage)
+fn save_note(path: str, n: HalfDone) -> bool needs { std.sys.Fs } {
     let dir = ddd.posix.parent_dir(path)
     if !(try { std.sys.Fs.exists(dir)? } catch { _ => false }) {
         let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
@@ -687,8 +692,8 @@ fn save_note(stage: str, n: HalfDone) -> bool needs { std.sys.Fs } {
 /// Undoing did not work for all old files, so the note stays for those. Everything else of the restore is gone, and what has
 /// the same name later belongs to somebody else. `volumes`: new ones that may still be there.
 fn only_old_files(u: Underway, volumes: Vec<str>) needs { std.sys.Fs } {
-    if !is_noted(u.stage) { return }
-    let _ = save_note(u.stage, what_is_left(u.held.note, read_note(note_path(u.stage)), volumes))
+    if !is_noted(u.note_file) { return }
+    let _ = save_note(u.note_file, what_is_left(u.held.note, read_note(u.note_file), volumes))
 }
 
 /// `ours`: the note as it was last known here. `there`: as it is now, with what the worker added; None when it cannot be read.
@@ -720,10 +725,10 @@ fn remove_created(sock_path: str, names: Vec<str>) -> Vec<str> needs { std.sys.N
     left
 }
 
-fn is_noted(stage: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(note_path(stage))? } catch { _ => false } }
+fn is_noted(note_file: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(note_file)? } catch { _ => false } }
 
-fn drop_note(stage: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove(note_path(stage))? } catch { _ => () }
+fn drop_note(note_file: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(note_file)? } catch { _ => () }
 }
 
 /// What a second worker needs of the volumes and folders of a restore that was cut off, and why it must not touch them.
@@ -770,7 +775,7 @@ pub struct Older {
 /// is returned, and may not be touched. Needs the lock of the restores.
 pub fn end_older(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, lock: i32, mut said: Vec<str>) -> Vec<Older> needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let left = Vec.new<Older>()
-    let dir = "${self_cfg.backup_dir}/.ddd/restoring"
+    let dir = "${self_cfg.data()}/.ddd/restoring"
     // Without a lock, one of them may be under way at this moment.
     let mine = is_locked(lock)
     // Without an id of its own, DDD cannot tell its other workers from left-overs, so it waits for all of them.
@@ -852,8 +857,8 @@ pub fn is_later(a: HalfDone, id_a: str, b: HalfDone, id_b: str) -> bool {
 }
 
 /// Is there a restore that was cut off, or one that is under way?
-pub fn has_notes(backup_dir: str) -> bool needs { std.sys.Fs } {
-    for e in try { std.sys.Fs.list("${backup_dir}/.ddd/restoring")? } catch { _ => return false } { if e.name.ends_with(".json") { return true } }
+pub fn has_notes(data_dir: str) -> bool needs { std.sys.Fs } {
+    for e in try { std.sys.Fs.list("${data_dir}/.ddd/restoring")? } catch { _ => return false } { if e.name.ends_with(".json") { return true } }
     false
 }
 
@@ -971,7 +976,7 @@ fn sources_of(binds: Vec<str>) -> Vec<str> {
 fn look_into(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDone, id: str, since: i64, busy: Busy, states: Vec<ddd.worker.PathState>, stage: str) -> Found needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let waits = busy.stands_in_the_way(n)
     if !waits.is_empty() { return Found { waits: waits } }
-    let note = "${self_cfg.backup_dir}/.ddd/restoring/${id}.json"
+    let note = "${self_cfg.data()}/.ddd/restoring/${id}.json"
     let (binds, folders, _) = binds_to_end(n, busy.existing, busy.running, busy.binds)
     if n.is_untouched() { binds = []; folders = [] }
     let gone = missing_drive(sources_of(binds), states, note)
@@ -980,7 +985,7 @@ fn look_into(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDo
     if n.is_complete() { return Found { waits: emptied_drive(n, binds, states, note) } }
 
     let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], look: true, since: since, after: number_in(id) }
-    let all = [ddd.orchestrator.build_backup_mount_entry(self_cfg)].to_vec()
+    let all = ddd.orchestrator.build_worker_mounts(self_cfg, "", "rw", "")
     for b in binds { all.push(b.clone()) }
     let source_at = Vec.new<str>()
     for f in folders {
@@ -1036,7 +1041,7 @@ fn belong_together(a: HalfDone, b: HalfDone) -> bool { a.target == b.target || (
 /// Returns for each one whether that worked, the container and what to say.
 pub fn end_interrupted(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<(bool, str, str)> needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let out = Vec.new<(bool, str, str)>()
-    let dir = "${self_cfg.backup_dir}/.ddd/restoring"
+    let dir = "${self_cfg.data()}/.ddd/restoring"
     let names = Vec.new<str>()
     for e in try { std.sys.Fs.list(dir)? } catch { _ => return out } { names.push(e.name.clone()) }
     if names.is_empty() { return out }
@@ -1062,7 +1067,7 @@ pub fn end_interrupted(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig)
 
     let busy = busy_now(sock_path)
     let waiting = Vec.new<str>()
-    let stage = "${self_cfg.backup_dir}/.restore_staging_${std.perf.now_ns()}"
+    let stage = "${self_cfg.staging()}/.restore_staging_${std.perf.now_ns()}"
     let _ = try { std.sys.Fs.make_dir_all(stage)? } catch { _ => () }
     defer { let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () } }
 
@@ -1097,7 +1102,7 @@ pub fn end_interrupted(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig)
                 for k in 0u64..notes.len() {
                     if !err.is_empty() || !belong_together(n, notes[k]) || notes[k].is_complete() || notes[k].undoing { continue }
                     notes[k].undoing = true
-                    if !ddd.state.atomic_write_text(paths[k], std.json.encode(notes[k])) { notes[k].undoing = false; err = "The backup folder is not writable" }
+                    if !ddd.state.atomic_write_text(paths[k], std.json.encode(notes[k])) { notes[k].undoing = false; err = "The folder with DDD's own notes is not writable" }
                 }
                 if err.is_empty() {
                     let (e, t) = end_one(sock_path, self_cfg, n, ids[i], busy, stage)
@@ -1146,12 +1151,12 @@ fn end_one(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDone
     let (binds, folders, _) = binds_to_end(n, busy.existing, busy.running, busy.binds)
     if n.is_untouched() { binds = []; folders = [] }
 
-    let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], undo: !n.is_complete(), after: number_in(id), note: if n.is_complete() { "${self_cfg.backup_dir}/.ddd/restoring/${id}.json" } else { "" } }
+    let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], undo: !n.is_complete(), after: number_in(id), note: if n.is_complete() { "${self_cfg.data()}/.ddd/restoring/${id}.json" } else { "" } }
     for f in folders { job.targets.push(ddd.tar_gzip.ExtractTarget { arc_prefix: "", dest_dir: f.clone(), replace_existing: !n.files.contains(f), single_file: n.files.contains(f) }) }
     for a in n.finish { if folders.contains(a.dir) { job.finish.push(a.clone()) } }
     let back: u64 = 0u64
     if (job.undo && !folders.is_empty()) || !job.finish.is_empty() {
-        let all = [ddd.orchestrator.build_backup_mount_entry(self_cfg)].to_vec()
+        let all = ddd.orchestrator.build_worker_mounts(self_cfg, "rw", "rw", "")
         for b in binds { all.push(b.clone()) }
         let w = run_unpacker(sock_path, self_cfg, job, n.target, all, stage)
         if !w.problem.is_empty() { return ("${w.problem}. Solve that", "") }
@@ -1220,12 +1225,12 @@ pub fn restore_archive(
         failed.error = "Archive not found: ${req.archive_filename}"
         return failed
     }
-    let work = begin_work(self_cfg.backup_dir)
+    let work = begin_work(self_cfg.data())
     defer end_turn(work)
-    let lock = wait_for_turn(self_cfg.backup_dir, if req.drill.is_empty() { "restore" } else { "drill" })
+    let lock = wait_for_turn(self_cfg.data(), if req.drill.is_empty() { "restore" } else { "drill" })
     let said = Vec.new<str>()
     let older = if req.drill.is_empty() { end_older(sock_path, self_cfg, lock, mut said) } else { [] }
-    let bases = "${self_cfg.backup_dir}/.restore_staging_base_${std.perf.now_ns()}"
+    let bases = "${self_cfg.staging()}/.restore_staging_base_${std.perf.now_ns()}"
     let scan = scan_backup(self_cfg.backup_dir, req.archive_filename, bases, false)
     let shared = Vec.new<Prepared>()
     let mounts = Vec.new<ddd.golden_record.TargetMount>()
@@ -1266,7 +1271,7 @@ fn fetch_bases(backup_dir: str, stage: str, scans: Vec<ddd.tar_gzip.TarScanResul
         if names.is_empty() { continue }
         let dir = "${stage}/${base}"
         let ready = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
-        if !ready { return ddd.posix.folder_problem(backup_dir) }
+        if !ready { return ddd.posix.folder_problem(ddd.posix.parent_dir(stage)) }
         let r = ddd.tar_gzip.unpack_stack_members("${backup_dir}/${base}", dir, names)
         if !r.ok { return "The full backup '${base}' cannot be used: ${r.error}" }
     }
@@ -1354,13 +1359,13 @@ fn with_base(scan: ddd.tar_gzip.TarScanResult, base: BaseCheck) -> ddd.tar_gzip.
 }
 
 /// The same for looking at an archive only. Nothing is unpacked.
-pub fn look_at_backup(backup_dir: str, archive_filename: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let work = begin_work(backup_dir)
+pub fn look_at_backup(dirs: ddd.storage.Dirs, archive_filename: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let work = begin_work(dirs.data)
     defer end_turn(work)
     let side = ddd.tar_gzip.Side.new()
-    let (scan, listed) = ddd.browse.check(backup_dir, archive_filename, "", ddd.tar_gzip.whole("${backup_dir}/${archive_filename}"), collect_entries, mut side)
+    let (scan, listed) = ddd.browse.check(dirs, archive_filename, "", ddd.tar_gzip.whole("${dirs.backup}/${archive_filename}"), collect_entries, mut side)
     if !scan.ok || scan.base_archive.is_empty() { return scan }
-    let bases = Bases { backup_dir: backup_dir.clone(), open: [] }
+    let bases = Bases { backup_dir: dirs.backup.clone(), open: [] }
     with_base(scan, bases.check(scan, listed))
 }
 
@@ -1370,20 +1375,20 @@ pub struct LastCheck {
     at: u64, // 0 when it is not known
 }
 
-pub fn last_check(backup_dir: str, archive_filename: str) -> LastCheck needs { std.sys.Fs } {
-    let noted = try { ddd.state.load_checks(backup_dir).get_str(archive_filename)?.clone() } catch { _ => "" }
-    let result = ddd.state.check_result(noted, ddd.state.check_stamp(backup_dir, archive_filename))
+pub fn last_check(dirs: ddd.storage.Dirs, archive_filename: str) -> LastCheck needs { std.sys.Fs } {
+    let noted = try { ddd.state.load_checks(dirs.data).get_str(archive_filename)?.clone() } catch { _ => "" }
+    let result = ddd.state.check_result(noted, ddd.state.check_stamp(dirs.backup, archive_filename))
     if result is .None { return LastCheck { result: .None, at: 0u64 } }
-    let at = try { std.num.parse_u64(ddd.state.load_read_at(backup_dir).get_str(archive_filename)?)? } catch { _ => 0u64 }
+    let at = try { std.num.parse_u64(ddd.state.load_read_at(dirs.data).get_str(archive_filename)?)? } catch { _ => 0u64 }
     LastCheck { result: result, at: at }
 }
 
 /// What there is to show about an archive before anybody checks it. Only its beginning is read, and what is known about
 /// its files from before. `ok` says that it can be opened, not that it is intact.
-pub fn glance(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let path = "${backup_dir}/${archive_filename}"
+pub fn glance(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let path = "${dirs.backup}/${archive_filename}"
     if archive_filename.ends_with(".tar") { return ddd.tar_gzip.Bundle.open(path).scan }
-    if ddd.browse.has_list(backup_dir, archive_filename, "") { return ddd.browse.known(backup_dir, archive_filename, "", ddd.tar_gzip.whole(path)) }
+    if ddd.browse.has_list(dirs, archive_filename, "") { return ddd.browse.known(dirs, archive_filename, "", ddd.tar_gzip.whole(path)) }
     let r = ddd.tar_gzip.read_record(ddd.tar_gzip.whole(path))
     r.ok = !r.golden_record_json.is_empty() && !r.locked
     if r.ok { r.error = "" }
@@ -1393,22 +1398,22 @@ pub fn glance(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanRes
 /// What a restore of one container has to know before anything is asked. An archive that passed its last check is not read
 /// again for that: the restore itself checks everything. Any other one is checked now. Returns when it was checked last,
 /// and whether that is now.
-pub fn preview_backup(backup_dir: str, archive_filename: str) -> (ddd.tar_gzip.TarScanResult, u64, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let last = last_check(backup_dir, archive_filename)
+pub fn preview_backup(dirs: ddd.storage.Dirs, archive_filename: str) -> (ddd.tar_gzip.TarScanResult, u64, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let last = last_check(dirs, archive_filename)
     if (last.result ?? false) && last.at > 0u64 {
-        let scan = ddd.browse.known(backup_dir, archive_filename, "", ddd.tar_gzip.whole("${backup_dir}/${archive_filename}"))
+        let scan = ddd.browse.known(dirs, archive_filename, "", ddd.tar_gzip.whole("${dirs.backup}/${archive_filename}"))
         if scan.ok {
-            let bases = Bases { backup_dir: backup_dir.clone(), open: [] }
+            let bases = Bases { backup_dir: dirs.backup.clone(), open: [] }
             scan = with_base(scan, bases.opens(scan))
         }
         if scan.ok { return (scan, last.at, false) }
     }
-    (look_at_backup(backup_dir, archive_filename, false), ddd.posix.now_epoch_secs(), true)
+    (look_at_backup(dirs, archive_filename, false), ddd.posix.now_epoch_secs(), true)
 }
 
 /// The same for an archive of any kind, without the list of its files.
-pub fn check_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    if archive_filename.ends_with(".tar") { inspect_archive(backup_dir, archive_filename) } else { look_at_backup(backup_dir, archive_filename, false) }
+pub fn check_archive(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    if archive_filename.ends_with(".tar") { inspect_archive(dirs, archive_filename) } else { look_at_backup(dirs, archive_filename, false) }
 }
 
 pub fn guide_part(service: str, scan: ddd.tar_gzip.TarScanResult) -> ddd.folders.GuidePart {
@@ -1420,8 +1425,8 @@ pub fn guide_part(service: str, scan: ddd.tar_gzip.TarScanResult) -> ddd.folders
 /// A drill has all its volumes and containers for itself and can take many minutes. It has a turn of its own ("drill"),
 /// so that nobody who needs a restore now waits for it. Only getting images is done one at a time by all ("images"),
 /// because loading one moves names of images around.
-pub fn wait_for_turn(backup_dir: str, what: str = "restore") -> i32 needs { std.sys.Fs } {
-    let dir = ddd.state.ensure_meta_dir(backup_dir)
+pub fn wait_for_turn(data_dir: str, what: str = "restore") -> i32 needs { std.sys.Fs } {
+    let dir = ddd.state.ensure_meta_dir(data_dir)
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${what}.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return -1i32 }
     let fd = std.os.from_raw(raw)
     // Some network drives know no locks. Restoring without one is better than not at all.
@@ -1430,8 +1435,8 @@ pub fn wait_for_turn(backup_dir: str, what: str = "restore") -> i32 needs { std.
 }
 
 /// The same without waiting: is it free? Where there are no locks, nobody can tell, and it counts as free.
-pub fn turn_if_free(backup_dir: str, what: str = "restore") -> (bool, i32) needs { std.sys.Fs } {
-    let dir = ddd.state.ensure_meta_dir(backup_dir)
+pub fn turn_if_free(data_dir: str, what: str = "restore") -> (bool, i32) needs { std.sys.Fs } {
+    let dir = ddd.state.ensure_meta_dir(data_dir)
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${what}.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return (true, -1i32) }
     let fd = std.os.from_raw(raw)
     let free = try { std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?; true } catch { e => !(e.kind is std.sys.IoKind.WouldBlock) }
@@ -1442,8 +1447,8 @@ pub fn turn_if_free(backup_dir: str, what: str = "restore") -> (bool, i32) needs
 /// alone (`turn_if_free` with "work") knows that nothing half done in the backup folder is still being worked on.
 /// Whoever makes a file there for a while, such as an upload, holds it too. Undoing something never makes one this way,
 /// so nobody waits for themselves.
-pub fn begin_work(backup_dir: str) -> i32 needs { std.sys.Fs } {
-    let dir = ddd.state.ensure_meta_dir(backup_dir)
+pub fn begin_work(data_dir: str) -> i32 needs { std.sys.Fs } {
+    let dir = ddd.state.ensure_meta_dir(data_dir)
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/work.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return -1i32 }
     let fd = std.os.from_raw(raw)
     let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Shared)? } catch { std.sys.IoError { .. } => () }
@@ -1487,12 +1492,12 @@ fn restore_scanned(
     mut out_mounts: Vec<ddd.golden_record.TargetMount>,
 ) -> RestoreResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     let t0 = std.perf.now_ns()
-    let stage = "${self_cfg.backup_dir}/.restore_staging_${t0}"
-    let u = set_out(archive_path, req, part, stage)
+    let stage = "${self_cfg.staging()}/.restore_staging_${t0}"
+    let u = set_out(archive_path, req, part, stage, self_cfg.data())
     let err = restore_steps(sock_path, self_cfg, scan, mut shared, mut u)
     let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
     let _ = ddd.docker_api.remove_volume(sock_path, dump_volume(stage))
-    if !u.unfinished { drop_note(stage) }
+    if !u.unfinished { drop_note(u.note_file) }
     let undone = !err.is_empty() && u.cid.is_empty() && !u.committed
     for m in u.plan.mounts { out_mounts.push(m.clone()) }
     let r = u.r.clone()
@@ -1529,10 +1534,10 @@ fn restore_steps(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan:
     }
     // Not later: some programs do not start when there is a folder in their data that is not theirs.
     if u.held.loading { err = finish_held(sock_path, self_cfg, mut u, true) }
-    if err.is_empty() && is_noted(u.stage) && !u.held.folders.is_empty() {
+    if err.is_empty() && is_noted(u.note_file) && !u.held.folders.is_empty() {
         let n = u.held.note.clone()
         n.finish = u.held.folders.clone()
-        if !save_note(u.stage, n) { err = "The backup folder is not writable" }
+        if !save_note(u.note_file, n) { err = "The folder with DDD's own notes is not writable" }
     }
     if !err.is_empty() {
         drop_container(sock_path, mut u)
@@ -1628,11 +1633,11 @@ fn get_ready(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd
 
     // The image comes before the data: which version of a database it holds decides how that is brought back.
     let stage_ok = try { std.sys.Fs.make_dir_all(u.stage)?; true } catch { _ => false }
-    if !stage_ok { return ddd.posix.folder_problem(self_cfg.backup_dir) }
+    if !stage_ok { return ddd.posix.folder_problem(self_cfg.staging()) }
     let carried = if scan.has_image { u.archive_path.clone() } else { part.image_archive.clone() }
     let image = match gr.get_view("image") { .Some(iv) => ddd.orchestrator.get_jstr(iv, "name"), .None => "" }
     if live || db.use_dump || !carried.is_empty() {
-        let lock = wait_for_turn(self_cfg.backup_dir, "images")
+        let lock = wait_for_turn(self_cfg.data(), "images")
         let got = ddd.images.provide_for(sock_path, gr, carried, u.stage, req.image_source)
         end_turn(lock)
         for n in got.notes { u.r.logs.push(n.clone()) }
@@ -1734,7 +1739,7 @@ fn fill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd.tar_
     let note = HalfDone { target: u.target.clone(), archive: u.req.archive_filename.clone(), live: u.live, binds: u.plan.worker_binds.clone(), folders: [], created: u.plan.created.clone(), group: u.group.clone(), networks: u.new_networks.clone(), made: ddd.posix.now_epoch_secs(), turn: u.turn, tracked: true }
     for t in u.plan.targets { if t.single_file { note.files.push(t.dest_dir.clone()) } else if keeps_old(t) { note.folders.push(t.dest_dir.clone()) } }
     // What a drill leaves is cleared away as a whole.
-    if u.req.drill.is_empty() && !save_note(u.stage, note) { return ddd.posix.folder_problem(self_cfg.backup_dir) }
+    if u.req.drill.is_empty() && !save_note(u.note_file, note) { return ddd.posix.folder_problem(self_cfg.data()) }
     u.held = Held { folders: [], loading: false, note: note }
     let unpack_err = unpack(sock_path, self_cfg, mut u)
     if !unpack_err.is_empty() {
@@ -1747,10 +1752,10 @@ fn fill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd.tar_
 
     u.r.db_import_message = u.db.message.clone()
     if u.db.use_dump {
-        if is_noted(u.stage) {
+        if is_noted(u.note_file) {
             let n = u.held.note.clone()
             n.loading = true
-            if !save_note(u.stage, n) { return "The backup folder is not writable.${give_back(sock_path, self_cfg, mut u, mut shared)}" }
+            if !save_note(u.note_file, n) { return "The folder with DDD's own notes is not writable.${give_back(sock_path, self_cfg, mut u, mut shared)}" }
         }
         let err = load_dump(sock_path, u.gr, u.plan.mounts, u.target, u.db, u.stage, u.live, u.held.loading, helper_labels(self_cfg), mut u.r)
         if !err.is_empty() {
@@ -1758,7 +1763,7 @@ fn fill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd.tar_
             return "The database dump could not be loaded: ${err}.${if back.is_empty() { "" } else { "${back}." }} Restore again with the copied database files instead (db_source \"files\") if this keeps failing."
         }
         u.r.db_imported = true
-        if is_noted(u.stage) && !save_note(u.stage, u.held.note) { return "The backup folder is not writable.${give_back(sock_path, self_cfg, mut u, mut shared)}" }
+        if is_noted(u.note_file) && !save_note(u.note_file, u.held.note) { return "The folder with DDD's own notes is not writable.${give_back(sock_path, self_cfg, mut u, mut shared)}" }
     }
     if !u.r.db_import_message.is_empty() { u.r.logs.push(u.r.db_import_message.clone()) }
 
@@ -1777,7 +1782,7 @@ fn fill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, scan: ddd.tar_
     if !u.group.is_empty() {
         let n = u.held.note.clone()
         n.finish = u.held.folders.clone()
-        if !save_note(u.stage, n) { return "The backup folder is not writable.${give_back(sock_path, self_cfg, mut u, mut shared)}" }
+        if !save_note(u.note_file, n) { return "The folder with DDD's own notes is not writable.${give_back(sock_path, self_cfg, mut u, mut shared)}" }
     }
     ""
 }
@@ -2028,7 +2033,7 @@ fn plan_mounts(
     mut r: RestoreResult,
 ) -> MountPlan needs { std.sys.Net } {
     let originals = ddd.folders.use_originals(req.folders, req.mode, clone)
-    let p = MountPlan { worker_binds: [ddd.orchestrator.build_backup_mount_entry(self_cfg)].to_vec(), targets: [], mounts: [], created: [], fresh: [], error: "", dump_fills: "", can_wait: true, covered: [], through: [], mixed: [] }
+    let p = MountPlan { worker_binds: ddd.orchestrator.build_worker_mounts(self_cfg, "rw", "rw", "ro"), targets: [], mounts: [], created: [], fresh: [], error: "", dump_fills: "", can_wait: true, covered: [], through: [], mixed: [] }
     let .Some(existing) = list_existing_volume_names(sock_path) else { p.error = NO_VOLUME_LIST; return p }
     let filled = Vec.new<(str, str, str)>() // host folders of this container that are filled as a whole, the worker's names for them, and where they are in the archive
     let .Some(running) = list_running_mounted_volumes(sock_path) else { p.error = NO_VOLUME_LIST; return p }
@@ -2106,7 +2111,7 @@ fn plan_mounts(
             }
             // Whoever can write there can give DDD commands to run.
             let own = place.as_is && !m.read_only && ddd.folders.meets_own(self_cfg, host, false)
-            if own { warn(mut r, "${m.destination} is DDD's own backup folder. The container can only read it") }
+            if own { warn(mut r, "${m.destination} is a folder of DDD itself. The container can only read it") }
             if place.as_is && !m.read_only && !own && ddd.posix.is_sensitive_host_path(host) { warn(mut r, "The container can change ${host}, which belongs to the system") }
             p.mounts.push(ddd.golden_record.TargetMount { kind: "bind", source: host.clone(), destination: m.destination.clone(), read_only: m.read_only || own, propagation: m.propagation.clone() })
             r.restored_volumes.push(host.clone())
@@ -2180,6 +2185,10 @@ fn plan_mounts(
                     m.source.clone()
                 }
                 let existed = existing.contains(vol)
+                if self_cfg.is_own_volume(vol) {
+                    p.error = "Security error: refusing to restore into '${vol}', which DDD keeps its own files in"
+                    return p
+                }
                 if (archived || is_db) && running.contains(vol) {
                     p.error = "Refusing to overwrite live volume '${vol}' currently mounted by a running container. Choose a different target name (e.g. '${orig_name}-restored') or stop the container first."
                     return p
@@ -2453,7 +2462,7 @@ pub fn run_worker(
     stage: str,
 ) -> WorkerEnd needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let job_path = "${stage}/restore_job.json"
-    if !ddd.orchestrator.write_file(job_path, job_json) { return WorkerEnd { problem: "The backup folder is not writable", made: false } }
+    if !ddd.orchestrator.write_file(job_path, job_json) { return WorkerEnd { problem: "The staging folder is not writable", made: false } }
     let body = std.bytes.Bytes.with_capacity(1024u64)
     ddd.orchestrator.push_worker_container(mut body, self_cfg, action, job_path, target, binds, [], "", "fast", ddd.crypt.worker_env(headers))
     let name = "ddd-worker-rs-${ddd.golden_record.sanitize_docker_name(target)}-${std.perf.now_ns()}"
@@ -2509,7 +2518,7 @@ fn give_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Un
         u.unfinished = true
         u.not_back = back.clone()
     } else if !u.held.folders.is_empty() {
-        if is_noted(u.stage) { let _ = save_note(u.stage, u.held.note) }
+        if is_noted(u.note_file) { let _ = save_note(u.note_file, u.held.note) }
         let (worked, text, alive) = undo_unpack(sock_path, self_cfg, u.plan.targets, u.target, u.plan.worker_binds, u.stage)
         back = text.clone()
         if !worked { u.unfinished = true; u.worker_alive = alive; u.not_back = text.clone() }
@@ -2534,7 +2543,7 @@ fn give_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Un
 fn delete_old(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, mut shared: Vec<Prepared>) needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     u.committed = true
     let err = finish_held(sock_path, self_cfg, mut u)
-    if err.is_empty() && u.kept.is_empty() { drop_note(u.stage); return }
+    if err.is_empty() && u.kept.is_empty() { drop_note(u.note_file); return }
     u.unfinished = true
     for k in u.kept {
         let place = place_behind(u.plan.worker_binds, k.dir)
@@ -2554,7 +2563,7 @@ fn keep_down(sock_path: str, mut u: Underway, why: str) -> str needs { std.sys.N
 /// Delete the old contents. `only_move`: not yet, but put everything new where it belongs. Returns an error text.
 fn finish_held(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, only_move: bool = false) -> str needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     if u.held.folders.is_empty() { return "" }
-    let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], finish: u.held.folders.clone(), only_move: only_move, note: if is_noted(u.stage) { note_path(u.stage) } else { "" } }
+    let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], finish: u.held.folders.clone(), only_move: only_move, note: if is_noted(u.note_file) { u.note_file.clone() } else { "" } }
     let w = run_unpacker(sock_path, self_cfg, job, u.target, u.plan.worker_binds, u.stage)
     let ro = try { std.json.decode<ddd.worker.RestoreWorkerOutput>(w.out.trim())? } catch {
         _ => {
@@ -2598,7 +2607,7 @@ fn unpack(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Under
         base_path: u.part.base_path.clone(),
         hold: move hold,
         loading: u.plan.dump_fills.clone(),
-        note: if is_noted(u.stage) { note_path(u.stage) } else { "" },
+        note: if is_noted(u.note_file) { u.note_file.clone() } else { "" },
     }
     // Until it is known that all is well or as it was before, the note stays.
     u.unfinished = true
@@ -3394,7 +3403,7 @@ struct Checked {
 /// Check every service archive of a stack bundle where it is, against the manifest and file by file. The bundle is read
 /// once from start to end, and nothing is written but the lists of its files. Returns them in the order of the manifest,
 /// and the SHA-256 of the whole bundle, empty when it could not be read to its end.
-fn check_members(backup_dir: str, bundle: ddd.tar_gzip.Bundle, archive_filename: str, members: Vec<StackMemberMeta>) -> (Vec<Checked>, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn check_members(dirs: ddd.storage.Dirs, bundle: ddd.tar_gzip.Bundle, archive_filename: str, members: Vec<StackMemberMeta>) -> (Vec<Checked>, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // In the order they have in the file
     let order = Vec.new<(u64, u64)>()
     for i in 0u64..members.len() { order.push((match bundle.file(members[i].inner_file) { .Some(p) => p.from, .None => 18446744073709551615u64 }, i)) }
@@ -3406,7 +3415,7 @@ fn check_members(backup_dir: str, bundle: ddd.tar_gzip.Bundle, archive_filename:
     let whole = true
     let got = Vec.new<Option<Checked>>()
     for _ in 0u64..members.len() { got.push(.None) }
-    let bases = Bases { backup_dir: backup_dir.clone(), open: [] }
+    let bases = Bases { backup_dir: dirs.backup.clone(), open: [] }
     for (_, i) in order {
         let mem = members[i]
         let .Some(at) = bundle.file(mem.inner_file) else {
@@ -3418,7 +3427,7 @@ fn check_members(backup_dir: str, bundle: ddd.tar_gzip.Bundle, archive_filename:
         let again = at.from < hashed
         side.in_bundle = !again
         if !again { whole = ddd.crypt.hash_part(bundle.path, hashed, .Some(at.from - hashed), mut side.outer) && whole }
-        let (scan, listed) = ddd.browse.check(backup_dir, archive_filename, mem.name, at, false, mut side)
+        let (scan, listed) = ddd.browse.check(dirs, archive_filename, mem.name, at, false, mut side)
         if !again {
             // What is left of an archive that is damaged or has no key
             let end = at.from + (at.len ?? 0u64)
@@ -3444,11 +3453,11 @@ fn check_members(backup_dir: str, bundle: ddd.tar_gzip.Bundle, archive_filename:
 
 /// Scan an archive for the inspector. A stack bundle carries no checksums of its own, so every service archive
 /// inside it is hashed against the manifest and verified file by file; the counts cover all of them.
-pub fn inspect_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    if !archive_filename.ends_with(".tar") { return look_at_backup(backup_dir, archive_filename, true) }
-    let work = begin_work(backup_dir)
+pub fn inspect_archive(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    if !archive_filename.ends_with(".tar") { return look_at_backup(dirs, archive_filename, true) }
+    let work = begin_work(dirs.data)
     defer end_turn(work)
-    let path = "${backup_dir}/${archive_filename}"
+    let path = "${dirs.backup}/${archive_filename}"
     let bundle = ddd.tar_gzip.Bundle.open(path)
     let scan = bundle.scan.clone()
     if !scan.ok || scan.stack_manifest_json.is_empty() {
@@ -3460,7 +3469,7 @@ pub fn inspect_archive(backup_dir: str, archive_filename: str) -> ddd.tar_gzip.T
         scan.ok = false
         scan.error = NO_SERVICES
     }
-    let (all, sha) = check_members(backup_dir, bundle, archive_filename, members)
+    let (all, sha) = check_members(dirs, bundle, archive_filename, members)
     scan.archive_sha256 = sha
     for i in 0u64..members.len() {
         let part = all[i].scan
@@ -3499,7 +3508,7 @@ pub fn preflight_stack_archive(
     if !ddd.posix.is_archive_name(archive_filename) {
         return StackPreflightResponse { ok: false, error: "Invalid stack archive filename", services: [] }
     }
-    let work = begin_work(self_cfg.backup_dir)
+    let work = begin_work(self_cfg.data())
     defer end_turn(work)
     let bundle = ddd.tar_gzip.Bundle.open("${self_cfg.backup_dir}/${archive_filename}")
     let outer = bundle.scan.clone()
@@ -3526,20 +3535,20 @@ pub fn preflight_stack_archive(
 
     // A bundle that passed its last check is not read again: the restore itself checks everything before it changes
     // anything. Any other one is checked now, which also tells which service is damaged.
-    let last = last_check(self_cfg.backup_dir, archive_filename)
+    let last = last_check(self_cfg.dirs(), archive_filename)
     let read = Vec.new<Checked>()
     let light = (last.result ?? false) && last.at > 0u64
     if light {
         let bases = Bases { backup_dir: self_cfg.backup_dir.clone(), open: [] }
         for mem in members {
-            let scan = match bundle.file(mem.inner_file) { .Some(at) => ddd.browse.known(self_cfg.backup_dir, archive_filename, mem.name, at), .None => ddd.tar_gzip.scan_failure("missing") }
+            let scan = match bundle.file(mem.inner_file) { .Some(at) => ddd.browse.known(self_cfg.dirs(), archive_filename, mem.name, at), .None => ddd.tar_gzip.scan_failure("missing") }
             if !scan.ok || !bases.opens(scan).error.is_empty() { light = false; break }
             read.push(Checked { scan: scan, error: "", locked: false })
         }
     }
     let checked_at = last.at
     if !light {
-        read = check_members(self_cfg.backup_dir, bundle, archive_filename, members).0
+        read = check_members(self_cfg.dirs(), bundle, archive_filename, members).0
         checked_at = ddd.posix.now_epoch_secs()
     }
     for p in read {
@@ -3716,10 +3725,10 @@ pub fn restore_stack_and_tell(
     if !ddd.posix.is_archive_name(req.archive_filename) {
         return stack_failure(req, "", "Invalid stack archive filename")
     }
-    let stage = "${self_cfg.backup_dir}/.stack_rs_${std.perf.now_ns()}"
-    let work = begin_work(self_cfg.backup_dir)
+    let stage = "${self_cfg.staging()}/.stack_rs_${std.perf.now_ns()}"
+    let work = begin_work(self_cfg.data())
     defer end_turn(work)
-    let lock = wait_for_turn(self_cfg.backup_dir, if req.drill.is_empty() { "restore" } else { "drill" })
+    let lock = wait_for_turn(self_cfg.data(), if req.drill.is_empty() { "restore" } else { "drill" })
     on_step(10u64, "Checking the archive")
     let said = Vec.new<str>()
     let older = if req.drill.is_empty() { end_older(sock_path, self_cfg, lock, mut said) } else { [] }
@@ -3814,7 +3823,7 @@ fn restore_together(
     // Nothing of the user's is touched here.
     for i in 0u64..n {
         on_step(15u64 + 10u64 * i / n, "Preparing ${i + 1u64} of ${n}: ${jobs[i].sub.target_name}")
-        let u = set_out(jobs[i].path, jobs[i].sub, jobs[i].part, "${self_cfg.backup_dir}/.restore_staging_${std.perf.now_ns()}")
+        let u = set_out(jobs[i].path, jobs[i].sub, jobs[i].part, "${self_cfg.staging()}/.restore_staging_${std.perf.now_ns()}", self_cfg.data())
         u.group = group.clone()
         let err = get_ready(sock_path, self_cfg, scans[jobs[i].member], mut u)
         under.push(move u)
@@ -3860,10 +3869,10 @@ fn restore_together(
             if !why.is_empty() { failed = .Some(i); break }
         }
     }
-    let commit = "${self_cfg.backup_dir}/.ddd/restoring/${group}.commit"
+    let commit = "${self_cfg.data()}/.ddd/restoring/${group}.commit"
     if failed is .None && !ddd.state.atomic_write_text(commit, "") {
         failed = .Some(0u64)
-        why = "The backup folder is not writable"
+        why = "The folder with DDD's own notes is not writable"
         // It may be there although it was not safe yet. Then the next start would finish what is undone now.
         let _ = try { std.sys.Fs.remove(commit)? } catch { _ => () }
     }
@@ -3880,7 +3889,7 @@ fn restore_together(
             // As for a single container
             if under[i].worker_alive { continue }
             let volumes = remove_created(sock_path, under[i].plan.created)
-            if under[i].unfinished { only_old_files(under[i], volumes) } else { drop_note(under[i].stage) }
+            if under[i].unfinished { only_old_files(under[i], volumes) } else { drop_note(under[i].note_file) }
         }
         for w in made { remove_network(sock_path, w) }
         return (at, "${why}. ${if left.is_empty() { "The whole stack was put back as it was before" } else { "The stack was put back, except:${left}" }}", left.is_empty())

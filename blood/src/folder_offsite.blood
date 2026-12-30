@@ -1,0 +1,162 @@
+namespace ddd.folder_offsite;
+
+// Offsite copies in a folder of this computer that has a drive of its own mounted: a USB disk, or a second NAS. It is
+// never more than a file away, so there is no server to ask, and nothing has to be set besides the folder.
+//
+// As on a WebDAV server, a file is written under a name of its own, `<archive>.uploading`, and only gets its real one when
+// all of it is on the disk. A copy is either whole or absent, and none is replaced. While the drive is not there, nothing
+// is written: Docker would put the files on the computer's own disk instead. As soon as it is back, copying goes on.
+
+/// Everything about the folder, checked. An empty `offsite_dir` means that there is none.
+pub fn place_of(c: ddd.docker_api.SelfMountConfig) -> ddd.offsite.Place needs { std.sys.Fs } {
+    let p = ddd.offsite.Place { is_set: false, folder: true, folder_path: c.offsite_dir.clone(), folder_expect: c.expect_offsite_marker, folder_none: c.no_offsite_mount, error: "", address: ddd.outbound.Address { secure: true, host: c.offsite_dir.clone(), port: 0u16, path: "/" }, bucket: "", area: "", prefix: "", key_id: "", secret: "", ca_file: c.ca_file.clone() }
+    if c.offsite_dir.is_empty() { return p }
+    p.is_set = true
+    if !c.offsite_dir.starts_with("/") || ddd.posix.plain_path(c.offsite_dir) != c.offsite_dir || c.offsite_dir == "/" { p.error = "DDD_OFFSITE_DIR must be the full path of a folder in DDD's container, such as /offsite"; return p }
+    p.error = overlap(c)
+    p
+}
+
+/// A copy in the folder of the originals is none: whatever happens to them happens to it.
+fn overlap(c: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
+    let same = folder_id(c.offsite_dir)
+    for (what, dir) in [("backup", c.backup_dir.clone()), ("data", c.data()), ("staging", c.staging())] {
+        let id = folder_id(dir)
+        if ddd.posix.is_within(c.offsite_dir, dir) || ddd.posix.is_within(dir, c.offsite_dir) || (!id.is_empty() && id == same) {
+            return "The offsite folder ${c.offsite_dir} and the ${what} folder ${dir} overlap, so a copy there would be lost together with the backup. Mount another drive at ${c.offsite_dir}"
+        }
+    }
+    // Two paths in the container can lead to one volume, or into one folder of the computer.
+    let mine = ""
+    for m in c.own_mounts() { if m.what == "offsite" { mine = m.on_host() } }
+    for m in c.own_mounts() {
+        if m.what == "offsite" || m.source.is_empty() || c.offsite_mount_source.is_empty() || (m.kind == "bind") != (c.offsite_mount_type == "bind") { continue }
+        let meets = if m.kind == "bind" { ddd.posix.is_within(m.on_host(), mine) || ddd.posix.is_within(mine, m.on_host()) } else { m.source == c.offsite_mount_source }
+        if meets { return "The offsite folder ${c.offsite_dir} and the ${m.what} folder ${m.dir} are on the same ${if m.kind == "bind" { "folder of this computer" } else { "volume" }}, so a copy there would be lost together with the backup. Mount another drive at ${c.offsite_dir}" }
+    }
+    ""
+}
+
+pub fn folder_id(dir: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat("${dir}/.")? } catch { std.sys.IoError { .. } => return "" }
+    if st.inode == 0u64 { "" } else { "${st.dev}:${st.inode}" }
+}
+
+/// Why the folder cannot be used now; empty when it can.
+pub fn away(p: ddd.offsite.Place) -> str needs { std.sys.Fs } { ddd.mount_guard.offsite_problem(p.folder_path, p.folder_expect, p.folder_none) }
+
+/// Mark the folder at the start of the server. From then on it must stay marked.
+pub fn claim(mut p: ddd.offsite.Place) needs { std.sys.Fs } {
+    if !p.folder || !p.usable() || p.folder_none { return }
+    if !p.folder_expect { let _ = try { std.sys.Fs.make_dir_all(p.folder_path)? } catch { std.sys.IoError { .. } => () } }
+    p.folder_expect = ddd.mount_guard.claim(p.folder_path, ddd.mount_guard.OFFSITE_MEMORY, p.folder_expect) || p.folder_expect
+}
+
+fn part_name(name: str) -> str { "${name}.uploading" }
+
+/// All archives and copies of the settings in the folder.
+pub fn list(p: ddd.offsite.Place) -> ddd.offsite.Listing needs { std.sys.Fs } {
+    let l = ddd.offsite.Listing { copies: [], configs: [], error: away(p), lasting: false }
+    if !l.error.is_empty() { return l }
+    let entries = try { std.sys.Fs.list(p.folder_path)? } catch { std.sys.IoError { kind, .. } => { l.error = "${p.folder_path} cannot be read${ddd.posix.why_not_written(kind)}"; return l } }
+    for e in entries {
+        let st = try { std.sys.Fs.stat("${p.folder_path}/${e.name}")? } catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is std.sys.FileKind.File) { continue }
+        ddd.offsite.sort_in(mut l.copies, mut l.configs, e.name, st.len, if st.modified.ns > 0i64 { (st.modified.ns / 1000000000i64).to_u64() } else { 0u64 })
+    }
+    l
+}
+
+/// Is there a file of this name, and how large is it?
+pub fn size_there(p: ddd.offsite.Place, name: str) -> Result<Option<u64>, (str, bool)> needs { std.sys.Fs } {
+    let gone = away(p)
+    if !gone.is_empty() { return .Err((gone, false)) }
+    try { .Ok(.Some(std.sys.Fs.stat("${p.folder_path}/${name}")?.len)) } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { .Ok(.None) } else { .Err(("${p.folder_path} cannot be read", false)) }
+    }
+}
+
+/// Copy the whole file, then give it its name.
+pub fn upload(p: ddd.offsite.Place, path: str, name: str, tell: |u64| -> bool) -> ddd.webdav.Sent needs { std.sys.Fs } {
+    let gone = away(p)
+    if !gone.is_empty() { return ddd.webdav.Sent { why: gone, lasting: false } }
+    let c = ddd.storage.copy_synced(path, "${p.folder_path}/${part_name(name)}", { (n: u64, _: u64) -> bool => tell(n) })
+    if !c.why.is_empty() {
+        // What did arrive only takes up room.
+        remove_part(p, name)
+        return ddd.webdav.Sent { why: if c.stopped { "stopped" } else if c.unreadable { c.why.clone() } else { "${p.folder_path}: ${c.why}" }, lasting: c.full, status: if c.full { 507u64 } else { 0u64 }, unreadable: c.unreadable }
+    }
+    let why = install(p, name)
+    if !why.is_empty() { remove_part(p, name) }
+    ddd.webdav.Sent { why: why, lasting: false }
+}
+
+/// Give a file that is complete its name, but never one that is taken. Whoever asks next what is there finds out by what.
+fn install(p: ddd.offsite.Place, name: str) -> str needs { std.sys.Fs } {
+    let gone = away(p)
+    if !gone.is_empty() { return gone }
+    let part = "${p.folder_path}/${part_name(name)}"
+    let to = "${p.folder_path}/${name}"
+    // A second name for the same file fails when that is taken, and nothing can come in between. Drives that know no
+    // second names, such as USB sticks, get the next best.
+    let linked = try { std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(to))?; true } catch { std.sys.IoError { .. } => false }
+    if linked || (try { std.sys.Fs.exists(to)? } catch { std.sys.IoError { .. } => true }) {
+        remove_part(p, name)
+    } else {
+        let why = try { std.sys.Fs.rename(part, to)?; "" } catch { std.sys.IoError { kind, .. } => "The copy could not be given its name${ddd.posix.why_not_written(kind)}" }
+        if !why.is_empty() { return "${p.folder_path}: ${why}" }
+    }
+    if ddd.posix.sync_dir(p.folder_path) { "" } else { "${p.folder_path}: the drive did not confirm that the file is safe" }
+}
+
+/// Delete what a copy left that did not get to its end.
+pub fn remove_part(p: ddd.offsite.Place, name: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove("${p.folder_path}/${part_name(name)}")? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Delete one copy. Answers like a server, so that what to do next is the same for all of them.
+pub fn remove(p: ddd.offsite.Place, name: str) -> ddd.outbound.Answer needs { std.sys.Fs } {
+    let a = ddd.outbound.failed(away(p))
+    if !a.error.is_empty() { return a }
+    a.status = try { std.sys.Fs.remove("${p.folder_path}/${name}")?; 204u64 } catch { std.sys.IoError { kind, .. } => {
+        if kind is std.sys.IoKind.NotFound { 404u64 } else if kind is std.sys.IoKind.Denied || kind is std.sys.IoKind.NotPermitted { 403u64 } else { 0u64 }
+    } }
+    if a.status == 0u64 { a.error = "${p.folder_path}: ${name} could not be deleted" }
+    a
+}
+
+/// A short text, under a name that is not taken.
+pub fn send_text(p: ddd.offsite.Place, name: str, text: str) -> str needs { std.sys.Fs } {
+    let gone = away(p)
+    if !gone.is_empty() { return gone }
+    let part = "${p.folder_path}/${part_name(name)}"
+    let why = try {
+        let fd = std.sys.Fs.open(part, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        ""
+    } catch { std.sys.IoError { kind, .. } => "${p.folder_path}: the copy could not be written${ddd.posix.why_not_written(kind)}" }
+    if why.is_empty() { why = install(p, name) }
+    if !why.is_empty() { remove_part(p, name) }
+    why
+}
+
+/// Jobs and settings are a few KiB. Nothing that is much larger is one of them.
+const MAX_TEXT: u64 = 67108864u64
+
+pub fn read_text(p: ddd.offsite.Place, name: str) -> Result<str, str> needs { std.sys.Fs } {
+    match size_there(p, name) {
+        .Err((why, _)) => return .Err(why),
+        .Ok(.None) => return .Err("There is no ${name} in ${p.folder_path}"),
+        .Ok(.Some(n)) => if n > MAX_TEXT { return .Err("${name} is too large") },
+    }
+    try { .Ok(std.sys.Fs.read_text("${p.folder_path}/${name}")?) } catch { _ => .Err("${p.folder_path}/${name} cannot be read") }
+}
+
+/// Copy an archive from there to `into`, a file that does not exist yet. Returns why not.
+pub fn read(p: ddd.offsite.Place, name: str, into: str, tell: |u64| -> bool) -> str needs { std.sys.Fs } {
+    let gone = away(p)
+    if !gone.is_empty() { return gone }
+    ddd.storage.copy_synced("${p.folder_path}/${name}", into, { (n: u64, _: u64) -> bool => tell(n) }).why
+}

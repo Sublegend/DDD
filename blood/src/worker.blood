@@ -47,6 +47,7 @@ pub struct BackupJobSpec {
     base_started_ns: i64 = 0i64,
     dump_in_part: bool = false, // the database dump has one database, not all of the server
     seal_header: str = "",     // the beginning of an encrypted archive; its key comes in a variable
+    own_places: Vec<str> = [], // DDD's own folders as `place_id` calls them, which stay out wherever they turn up
     mounts: Vec<MountSpec>,
     host_files: Vec<HostFileCopySpec>,
 }
@@ -205,6 +206,7 @@ struct Loaded {
     data: std.bytes.Bytes,
     sha256: str,
     stamp: ddd.changes.Stamp,
+    dev: u64,
     in_base: bool, // unchanged since the full backup, which has it
 }
 
@@ -258,6 +260,7 @@ fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Load
         data: std.bytes.Bytes.new(),
         sha256: "",
         stamp: ddd.changes.Stamp { ino: 0u64, size: 0u64, mtime: 0i64, ctime: 0i64 },
+        dev: 0u64,
         in_base: false,
     }
     let raw = try { std.os.lstat(path)? } catch {
@@ -274,6 +277,7 @@ fn load_entry(path: str, arc: str, earlier: Option<ddd.changes.Earlier>) -> Load
     out.mode = std.sys.stat_mode(raw).to_u32() & 4095u32
     out.mtime = timestamp_secs(st.modified)
     out.stamp = ddd.changes.stamp_of(raw)
+    out.dev = std.sys.stat_dev(raw)
     if earlier is .Some(e) && st.kind is std.sys.FileKind.File {
         out.sha256 = ddd.changes.hash_if_same(e, arc, out.stamp)
         out.in_base = !out.sha256.is_empty()
@@ -645,6 +649,14 @@ fn is_of_server(engine: str, e: std.sys.DirEntry, here: str) -> bool needs { std
     listing.invalid.is_empty() && ddd.databases.is_server_folder(engine, inside)
 }
 
+/// What tells a folder on its disk, by whatever path one gets to it. Empty when nobody can say.
+pub fn place_id(dir: str) -> str needs { std.os.Libc } {
+    let st = try { std.os.lstat("${dir}/.")? } catch { _ => return "" }
+    id_of(std.sys.stat_dev(st), std.sys.stat_ino(st))
+}
+
+fn id_of(dev: u64, ino: u64) -> str { if ino == 0u64 { "" } else { "${dev}:${ino}" } }
+
 /// Archive a mount. A source that is not there is an error: an archive without it would pass for a good backup.
 fn walk_and_archive(
     mut writer: ddd.tar_gzip.GzipTarWriter,
@@ -657,6 +669,7 @@ fn walk_and_archive(
     mut misses: Misses,
     mut io_buf: std.bytes.Bytes,
     io_threads: u64,
+    own_places: Vec<str>,
 ) -> WalkStats needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let stats = WalkStats { files: 0u64, bytes: 0u64, is_file: false, base_files: 0u64, base_bytes: 0u64, left_out: 0u64 }
     let disk_dir = m.source_dir.clone()
@@ -682,6 +695,11 @@ fn walk_and_archive(
         fail std.sys.io_of(2i32, arc_prefix)
     }
     writer.add_dir(arc_prefix, root.mode, root.uid, root.gid, root.mtime)?
+    // A link on the host can lead here from a path that says nothing about it.
+    if own_places.contains(id_of(root.dev, root.stamp.ino)) {
+        add_note(mut warnings, "${if m.container_path.is_empty() { arc_prefix } else { m.container_path.clone() }} leads to a folder of DDD itself, so its files were left out")
+        return stats
+    }
     let real_root = try { std.sys.Fs.resolve(disk_dir)? } catch { std.sys.IoError { .. } => disk_dir.clone() }
 
     let dir_stack = [disk_dir.clone()].to_vec()
@@ -764,6 +782,10 @@ fn walk_and_archive(
                         let inside: view str = child_path[(disk_dir.len() + 1u64)..child_path.len()]
                         // The app may need the folder itself, with its owner and mode.
                         if m.skip.contains(inside.to_owned()) || emptied.contains(names[base + i - 1u64]) { continue }
+                        if !own_places.is_empty() && own_places.contains(id_of(e.dev, e.stamp.ino)) {
+                            add_note(mut warnings, "${child_arc} is a folder of DDD itself, so its files were left out")
+                            continue
+                        }
                         dir_stack.push(child_path)
                         rel_stack.push(child_arc)
                     }
@@ -1020,6 +1042,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
                 mut misses,
                 mut io_buf,
                 io_threads,
+                job.own_places,
             )?
             total_files = total_files + ws.files
             total_bytes = total_bytes + ws.bytes

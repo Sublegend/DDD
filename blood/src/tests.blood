@@ -241,27 +241,27 @@ test "retention_counts_only_complete_full_backups" {
         std.sys.write_text("${root}/other_1001.tar.gz", "x")?
         scopes.insert("other_1001.tar.gz", "full")
         scopes.insert("deleted_long_ago.tar.gz", "full")
-        assert ddd.state.save_scopes(root, scopes)
+        assert ddd.state.save_scopes(ddd.storage.Dirs.one(root), scopes)
         // Everything but the custom one comes from the schedule. That one was made by hand, and stays.
         let made = Map.new<str, str>()
         for i in 0u64..kinds.len() { if kinds[i] != "custom" { made.insert("app_100${i}.tar.gz", "sch") } }
-        assert ddd.state.save_made_by(root, made)
+        assert ddd.state.save_made_by(ddd.storage.Dirs.one(root), made)
         let titles = Map.new<str, str>()
         titles.insert("app_1000.tar.gz", "Nightly")
         titles.insert("deleted_long_ago.tar.gz", "Nightly")
-        assert ddd.state.save_job_titles(root, titles)
+        assert ddd.state.save_job_titles(ddd.storage.Dirs.one(root), titles)
         assert (try { ddd.state.load_job_titles(root).get_str("app_1000.tar.gz")? == "Nightly" } catch { _ => false })
         assert !(try { ddd.state.load_job_titles(root).get_str("deleted_long_ago.tar.gz")?; true } catch { _ => false })
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "another", 1900000000u64).deleted.is_empty()
+        assert ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "another", 1900000000u64).deleted.is_empty()
         assert !(try { ddd.state.load_scopes(root).get_str("deleted_long_ago.tar.gz")?; true } catch { _ => false })
 
         // Two full ones stay (7, 4). Partials newer than those stay (9, 8, but at most two); older ones go.
-        let deleted = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(2u64), ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted
+        let deleted = ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(2u64), ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted
         assert deleted.len() == 4u64
         for n in ["0", "1", "2", "5"] { assert deleted.contains("app_100${n}.tar.gz") }
 
         // Failing for a while must never eat the last good backup.
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.len() == 2u64
+        assert ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.len() == 2u64
         assert std.sys.Fs.exists("${root}/app_1007.tar.gz")?
         assert std.sys.Fs.exists("${root}/app_1003.tar.gz")?
     }
@@ -1183,7 +1183,7 @@ test "stack_inspect_verifies_every_service_file" {
 
         let good = ddd.orchestrator.ContainerBackupResult { ok: true, container_name: "web", archive_path: bres.archive_path.clone(), archive_sha256: bres.archive_sha256 }
         let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_app.tar", [good.clone()], 1700000000u64, false)?
-        let scan = ddd.restore.inspect_archive(root, "stack_app.tar")
+        let scan = ddd.restore.inspect_archive(ddd.storage.Dirs.one(root), "stack_app.tar")
         assert scan.ok
         assert scan.files_verified == 3u64
         assert scan.checksums_expected == 3u64
@@ -1192,12 +1192,12 @@ test "stack_inspect_verifies_every_service_file" {
         // A service archive that differs from the one in the manifest must not pass, even if it is intact itself.
         let swapped = ddd.orchestrator.ContainerBackupResult { ok: true, container_name: "web", archive_path: bres.archive_path, archive_sha256: "00" }
         let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_bad.tar", [swapped], 1700000000u64, false)?
-        assert !ddd.restore.inspect_archive(root, "stack_bad.tar").ok
+        assert !ddd.restore.inspect_archive(ddd.storage.Dirs.one(root), "stack_bad.tar").ok
 
         // Neither may a service that is listed but missing.
         let missing = ddd.orchestrator.ContainerBackupResult { ok: false, container_name: "db" }
         let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_gap.tar", [good, missing], 1700000000u64, false)?
-        let gap = ddd.restore.inspect_archive(root, "stack_gap.tar")
+        let gap = ddd.restore.inspect_archive(ddd.storage.Dirs.one(root), "stack_gap.tar")
         assert !gap.ok
         assert gap.error.contains("db")
 
@@ -1241,28 +1241,28 @@ test "a_stack_is_checked_and_seen_where_it_is" {
             std.sys.Fs.make_dir_all("${here}/.ddd")?
             let ids = ddd.posix.stat_meta_ids(here)
             assert ddd.posix.apply_metadata(here, ids.uid, ids.gid, 0o555u32, 1700000000u64, false)
-            let scan = ddd.restore.inspect_archive(here, file)
+            let scan = ddd.restore.inspect_archive(ddd.storage.Dirs.one(here), file)
             assert scan.error == "" && scan.ok
             assert scan.files_verified == 6u64 && scan.checksums_expected == 6u64
             // The hash of the whole bundle is that of the file, although it is put together from its parts.
             assert scan.archive_sha256 == before
             assert scan.entries.len() == 3u64 && scan.entries[1u64].sha256.len() == 64u64
-            let quick = ddd.restore.glance(here, file)
+            let quick = ddd.restore.glance(ddd.storage.Dirs.one(here), file)
             assert quick.ok && quick.files_verified == 0u64 && quick.stack_manifest_json.contains("\"db\"")
-            assert ddd.restore.last_check(here, file).result is .None
+            assert ddd.restore.last_check(ddd.storage.Dirs.one(here), file).result is .None
             assert ddd.posix.apply_metadata(here, ids.uid, ids.gid, 0o755u32, 1700000000u64, false)
 
             // The check leaves the lists behind, but never those of an encrypted backup.
-            assert ddd.restore.inspect_archive(here, file).ok
-            assert ddd.browse.has_list(here, file, "web") == !seal && ddd.browse.has_list(here, file, "db") == !seal
-            let top = ddd.browse.look(here, file, "db", "data/volumes/data", "")
+            assert ddd.restore.inspect_archive(ddd.storage.Dirs.one(here), file).ok
+            assert ddd.browse.has_list(ddd.storage.Dirs.one(here), file, "web") == !seal && ddd.browse.has_list(ddd.storage.Dirs.one(here), file, "db") == !seal
+            let top = ddd.browse.look(ddd.storage.Dirs.one(here), file, "db", "data/volumes/data", "")
             assert top.error == "" && top.items.len() == 2u64
-            assert ddd.browse.has_list(here, file, "db")
-            let t = ddd.browse.take(here, file, "db", "data/volumes/data/hello")
+            assert ddd.browse.has_list(ddd.storage.Dirs.one(here), file, "db")
+            let t = ddd.browse.take(ddd.storage.Dirs.one(here), file, "db", "data/volumes/data/hello")
             assert t.error == "" && std.sys.Fs.read_text(t.file)? == "hello from db"
             assert std.sys.Fs.list(t.stage)?.len() == 1u64 // the file, and no archive
             std.sys.Fs.remove_tree(t.stage)?
-            let none = ddd.browse.look(here, file, "cache", "", "")
+            let none = ddd.browse.look(ddd.storage.Dirs.one(here), file, "cache", "", "")
             assert none.error.contains("cache")
 
             // Damage in the middle of one service: that one is named, and the hash still covers all of the file.
@@ -1272,18 +1272,18 @@ test "a_stack_is_checked_and_seen_where_it_is" {
             let .Some(web) = bundle.of("web") else { assert false; continue }
             bytes.put_u32_le(web.from + (web.len ?? 0u64) / 2u64, 7u32)
             std.sys.Fs.write("${here}/${file}", bytes.view_of().to_vec())?
-            let bad = ddd.restore.inspect_archive(here, file)
+            let bad = ddd.restore.inspect_archive(ddd.storage.Dirs.one(here), file)
             assert !bad.ok && !bad.locked && bad.error.starts_with("web: ")
             assert bad.archive_sha256 == ddd.crypt.sha256_as_stored("${here}/${file}")
-            assert !ddd.browse.look(here, file, "web", "", "").ok
-            assert ddd.browse.look(here, file, "db", "", "").ok
+            assert !ddd.browse.look(ddd.storage.Dirs.one(here), file, "web", "", "").ok
+            assert ddd.browse.look(ddd.storage.Dirs.one(here), file, "db", "", "").ok
 
             // Cut off inside the last service, and right behind it
             let .Some(db) = bundle.of("db") else { assert false; continue }
             for end in [db.from + 100u64, db.from + (db.len ?? 0u64)] {
                 std.sys.Fs.write("${here}/${file}", bytes.view_of()[0u64..end].to_vec())?
-                assert !ddd.restore.inspect_archive(here, file).ok
-                assert !ddd.restore.glance(here, file).ok
+                assert !ddd.restore.inspect_archive(ddd.storage.Dirs.one(here), file).ok
+                assert !ddd.restore.glance(ddd.storage.Dirs.one(here), file).ok
             }
             for e in std.sys.Fs.list(here)? { assert !e.name.starts_with(".stack_pf_") }
         }
@@ -1307,7 +1307,7 @@ test "a_service_name_leads_out_of_no_folder" {
         std.sys.Fs.write("${here}/stack_bad_1.tar", b.view_of().to_vec())?
         // What the path would need to lead somewhere
         std.sys.Fs.make_dir_all("${here}/.ddd/browse/stack_bad_1.tar+")?
-        assert ddd.restore.inspect_archive(here, "stack_bad_1.tar").files_verified == 3u64
+        assert ddd.restore.inspect_archive(ddd.storage.Dirs.one(here), "stack_bad_1.tar").files_verified == 3u64
         for at in [root, here, "${here}/.ddd"] { for e in std.sys.Fs.list(at)? { assert !e.name.contains("evil") } }
     }
 }
@@ -1328,9 +1328,9 @@ test "a_made_up_size_in_a_stack_ends_nothing" {
             // More than is read at once, so that the rest is passed over
             for _ in 0u64..20000u64 { b.push_str("12345678") }
             std.sys.Fs.write("${root}/stack_x_1.tar", b.view_of().to_vec())?
-            let r = ddd.restore.inspect_archive(root, "stack_x_1.tar")
+            let r = ddd.restore.inspect_archive(ddd.storage.Dirs.one(root), "stack_x_1.tar")
             assert !r.ok && r.error.contains("truncated")
-            assert !ddd.restore.glance(root, "stack_x_1.tar").ok
+            assert !ddd.restore.glance(ddd.storage.Dirs.one(root), "stack_x_1.tar").ok
         }
     }
 }
@@ -1347,7 +1347,7 @@ test "a_stack_without_services_is_not_a_good_one" {
             while b.len() % 512u64 != 0u64 { b.push_bytes([0u8]) }
             for _ in 0u64..1024u64 { b.push_bytes([0u8]) }
             std.sys.Fs.write("${root}/stack_x_1.tar", b.view_of().to_vec())?
-            let seen = ddd.restore.inspect_archive(root, "stack_x_1.tar")
+            let seen = ddd.restore.inspect_archive(ddd.storage.Dirs.one(root), "stack_x_1.tar")
             assert !seen.ok && seen.error.contains("lists no services")
             let pf = ddd.restore.preflight_stack_archive("${root}/none.sock", ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, "stack_x_1.tar")
             assert !pf.ok && !pf.all_verified && !pf.checked_now
@@ -1367,13 +1367,13 @@ test "a_backup_that_was_checked_is_not_read_again_to_preview_it" {
         assert run_test_backup(root, test_job(root, "app_1", [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }])).ok
         let file = "app_1.tar.gz"
         // Nobody checked it so far
-        let (first, _, now) = ddd.restore.preview_backup(root, file)
+        let (first, _, now) = ddd.restore.preview_backup(ddd.storage.Dirs.one(root), file)
         assert first.ok && now && first.files_verified == 2u64
         let checks = Map.new<str, str>()
         checks.insert(file.clone(), ddd.state.check_note(true, ddd.state.check_stamp(root, file)))
-        assert ddd.state.save_checks(root, checks)
-        ddd.state.note_read_at(root, file, 1700000000u64)
-        let (again, at, read) = ddd.restore.preview_backup(root, file)
+        assert ddd.state.save_checks(ddd.storage.Dirs.one(root), checks)
+        ddd.state.note_read_at(ddd.storage.Dirs.one(root), file, 1700000000u64)
+        let (again, at, read) = ddd.restore.preview_backup(ddd.storage.Dirs.one(root), file)
         assert again.ok && !read && at == 1700000000u64
         assert again.files_verified == first.files_verified && again.archive_sha256 == first.archive_sha256
         assert again.golden_record_json == first.golden_record_json && again.manifest_json == first.manifest_json
@@ -1382,12 +1382,12 @@ test "a_backup_that_was_checked_is_not_read_again_to_preview_it" {
         assert !std.sys.Fs.read_text(ddd.browse.list_path("${root}/.ddd/browse", file, ""))?.contains("identity")
         // Another file under that name is checked again, and so is one whose check failed.
         checks.insert(file.clone(), ddd.state.check_note(false, ddd.state.check_stamp(root, file)))
-        assert ddd.state.save_checks(root, checks)
-        assert ddd.restore.preview_backup(root, file).2
+        assert ddd.state.save_checks(ddd.storage.Dirs.one(root), checks)
+        assert ddd.restore.preview_backup(ddd.storage.Dirs.one(root), file).2
         checks.insert(file.clone(), ddd.state.check_note(true, ddd.state.check_stamp(root, file)))
-        assert ddd.state.save_checks(root, checks)
+        assert ddd.state.save_checks(ddd.storage.Dirs.one(root), checks)
         std.sys.Fs.write("${root}/${file}", std.sys.Fs.read("${root}/${file}")?.view_of()[0u64..200u64].to_vec())?
-        let (cut, _, looked) = ddd.restore.preview_backup(root, file)
+        let (cut, _, looked) = ddd.restore.preview_backup(ddd.storage.Dirs.one(root), file)
         assert !cut.ok && looked
     }
 }
@@ -1406,12 +1406,12 @@ test "the_list_of_a_new_archive_is_taken_over" {
             let side = ddd.tar_gzip.Side.new()
             let (scan, listed) = ddd.tar_gzip.check_archive_at(at, "${wait}/${name}.body", false, mut side)
             assert scan.ok && !side.list_lost
-            ddd.browse.keep_for_later(here, wait, name, scan, listed, "${wait}/${name}.body")
+            ddd.browse.keep_for_later(ddd.storage.Dirs.one(here), wait, name, scan, listed, "${wait}/${name}.body")
         }
-        ddd.browse.adopt_lists(here, wait, file, ["web", "db"].to_vec())
+        ddd.browse.adopt_lists(ddd.storage.Dirs.one(here), wait, file, ["web", "db"].to_vec())
         for name in ["web", "db"] {
-            assert ddd.browse.has_list(here, file, name)
-            let v = ddd.browse.look(here, file, name, "data/volumes/data", "")
+            assert ddd.browse.has_list(ddd.storage.Dirs.one(here), file, name)
+            let v = ddd.browse.look(ddd.storage.Dirs.one(here), file, name, "data/volumes/data", "")
             assert v.ok && v.items.len() == 2u64 && v.roots.len() == 1u64
         }
     }
@@ -1700,10 +1700,10 @@ test "a_file_that_cannot_be_read_is_not_taken_for_an_empty_one" {
         for file in [ddd.state.SCHEDULES, ddd.state.SETTINGS, ddd.state.CONTAINER_SETTINGS, ddd.state.BROUGHT_BACK, ddd.state.MADE_BY, ddd.state.CHECKS] { std.sys.Fs.make_dir_all("${root}/.ddd/${file}")? }
         assert ddd.state.unread_problems(root).len() == 6u64
         assert !ddd.state.save_schedules(root, []) && !ddd.state.save_settings(root, ddd.state.AppSettings {}) && !ddd.state.save_all_container_settings(root, [])
-        assert !ddd.state.save_made_by(root, Map.new<str, str>()) && !ddd.state.save_checks(root, Map.new<str, str>()) && !ddd.state.save_brought_back(root, Map.new<str, str>())
+        assert !ddd.state.save_made_by(ddd.storage.Dirs.one(root), Map.new<str, str>()) && !ddd.state.save_checks(ddd.storage.Dirs.one(root), Map.new<str, str>()) && !ddd.state.save_brought_back(ddd.storage.Dirs.one(root), Map.new<str, str>())
         assert ddd.state.save_container_settings(root, web).contains("cannot be read")
         assert ddd.state.change_container_settings(root, ddd.state.SettingsChange { target: "container:web", quiesce_mode: .Some("stop") }).contains("cannot be read")
-        assert ddd.state.change_jobs_on_disk(root, ddd.state.JobChange { delete: "x" }) == (true, false)
+        assert ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "x" }) == (true, false)
         assert std.sys.Fs.stat("${root}/.ddd/${ddd.state.CONTAINER_SETTINGS}")?.kind is std.sys.FileKind.Dir
 
         // No backup is made that leaves out the commands and exceptions of the user.
@@ -1731,7 +1731,7 @@ test "a_damaged_file_is_kept_aside_until_somebody_decides" {
         for file in files { assert std.sys.Fs.read_text("${root}/.ddd/${file}.damaged")? == "[{\"half" }
         let web = ddd.state.ContainerSettings { target: "container:web", pre_exec: "flush" }
         assert ddd.state.save_container_settings(root, web).contains("container_settings.json.damaged") && !ddd.state.save_all_container_settings(root, [web.clone()].to_vec())
-        assert !ddd.state.save_brought_back(root, Map.new<str, str>())
+        assert !ddd.state.save_brought_back(ddd.storage.Dirs.one(root), Map.new<str, str>())
         // What was in the general settings is safe, so they can be entered anew.
         assert ddd.state.save_settings(root, ddd.state.AppSettings { default_keep_last: 3u64 }) && ddd.state.load_settings(root).default_keep_last == 3u64
         assert std.sys.Fs.exists("${root}/.ddd/settings.json.damaged")?
@@ -1749,17 +1749,17 @@ test "what_could_not_be_read_at_the_start_is_read_later_and_never_overwritten" {
         let files = [ddd.state.SCHEDULES, ddd.state.SETTINGS, ddd.state.MADE_BY]
         for file in files { std.sys.Fs.make_dir_all("${root}/.ddd/${file}")? }
         let st = ddd.state.AppState.empty()
-        ddd.state.load_saved(mut st, root)
+        ddd.state.load_saved(mut st, ddd.storage.Dirs.one(root))
         assert st.unread.len() == 3u64 && st.can_save(root)
         for file in files { std.sys.Fs.remove_tree("${root}/.ddd/${file}")? }
         std.sys.write_text("${root}/web_100.tar.gz", "x")?
         let made = Map.new<str, str>()
         made.insert("web_100.tar.gz", "a")
-        assert ddd.state.save_made_by(root, made) && ddd.state.save_settings(root, ddd.state.AppSettings { offsite_delete: "follow" })
+        assert ddd.state.save_made_by(ddd.storage.Dirs.one(root), made) && ddd.state.save_settings(root, ddd.state.AppSettings { offsite_delete: "follow" })
         assert ddd.state.save_schedules(root, [ddd.state.ScheduleItem { id: "a", target_kind: "container", target_name: "web", schedule: "6h" }].to_vec())
         // The files are back, but memory still knows nothing of them.
         for file in files { assert !st.may_save(root, file) }
-        ddd.state.load_unread(mut st, root)
+        ddd.state.load_unread(mut st, ddd.storage.Dirs.one(root))
         assert st.unread.is_empty() && st.schedules.len() == 1u64 && st.settings.offsite_delete == "follow" && st.made_by.contains_str("web_100.tar.gz")
         for file in files { assert st.may_save(root, file) }
     }
@@ -1822,19 +1822,19 @@ test "a_damaged_backup_never_takes_the_place_of_a_good_one" {
         retention_folder(root, all)?
         let checks = Map.new<str, str>()
         for n in all { checks.insert(n.clone(), ddd.state.check_note(n != "app_200.tar.gz", ddd.state.check_stamp(root, n))) }
-        assert ddd.state.save_checks(root, checks)
+        assert ddd.state.save_checks(ddd.storage.Dirs.one(root), checks)
         let two = ddd.state.Keep.newest(2u64)
-        assert ddd.state.apply_retention(root, "container", "app", two, ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.is_empty()
+        assert ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", two, ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.is_empty()
         assert std.sys.Fs.exists("${root}/app_100.tar.gz")?
         // Good ones do take the place of all of them.
         for n in ["app_500.tar.gz", "app_600.tar.gz"] { all.push(n.clone()) }
         retention_folder(root, all)?
-        assert ddd.state.apply_retention(root, "container", "app", two, ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.len() == 4u64
+        assert ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", two, ddd.zones.Zone.utc(), "sch", 1900000000u64).deleted.len() == 4u64
         assert std.sys.Fs.exists("${root}/app_500.tar.gz")? && std.sys.Fs.exists("${root}/app_600.tar.gz")?
         // A full one that is damaged itself does not count either, and one that was replaced since is not damaged.
         checks = Map.new<str, str>()
         checks.insert("app_600.tar.gz", ddd.state.check_note(false, ddd.state.check_stamp(root, "app_600.tar.gz")))
-        assert ddd.state.save_checks(root, checks) && keep_one(root).deleted.is_empty()
+        assert ddd.state.save_checks(ddd.storage.Dirs.one(root), checks) && keep_one(root).deleted.is_empty()
         std.sys.write_text("${root}/app_600.tar.gz", "a good one")?
         assert keep_one(root).deleted == ["app_500.tar.gz"].to_vec()
     }
@@ -1876,7 +1876,7 @@ test "no_backup_is_deleted_while_a_restore_may_read_it" {
         // The one another job made builds on 200, which has to stay with it.
         let made = ddd.state.load_made_by(root)
         made.insert("app_300~200.tar.gz", "other")
-        assert ddd.state.save_made_by(root, made)
+        assert ddd.state.save_made_by(ddd.storage.Dirs.one(root), made)
         let r = keep_one(root)
         assert r.deleted == ["app_100.tar.gz"].to_vec() && r.kept_all.is_empty()
         // And the turn is given back.
@@ -1897,26 +1897,26 @@ test "backups_that_stay_here_do_so_without_their_job" {
         made.insert("app_200.tar.gz", "away")
         let home = ddd.state.ScheduleItem { id: "home", target_kind: "container", target_name: "app", schedule: "6h", offsite: false }
         let away = ddd.state.ScheduleItem { id: "away", target_kind: "container", target_name: "app", schedule: "6h" }
-        assert ddd.state.save_made_by(root, made) && ddd.state.save_schedules(root, [home.clone(), away.clone()].to_vec())
+        assert ddd.state.save_made_by(ddd.storage.Dirs.one(root), made) && ddd.state.save_schedules(root, [home.clone(), away.clone()].to_vec())
 
         // Archives from before there were notes get theirs at the start.
         let st = ddd.state.AppState.empty()
-        ddd.state.load_saved(mut st, root)
+        ddd.state.load_saved(mut st, ddd.storage.Dirs.one(root))
         assert ddd.state.left_at_home(st) == ["app_100.tar.gz"].to_vec()
         st.schedules = []
         assert ddd.state.left_at_home(st) == ["app_100.tar.gz"].to_vec()
 
         // The same for a job that a command deletes, and after a restart.
         std.sys.Fs.remove("${root}/.ddd/stays_here.json")?
-        assert ddd.state.change_jobs_on_disk(root, ddd.state.JobChange { delete: "home" }) == (true, true)
+        assert ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "home" }) == (true, true)
         let again = ddd.state.AppState.empty()
-        ddd.state.load_saved(mut again, root)
+        ddd.state.load_saved(mut again, ddd.storage.Dirs.one(root))
         assert again.schedules.len() == 1u64 && ddd.state.left_at_home(again) == ["app_100.tar.gz"].to_vec()
 
         // As long as the job is there, it decides.
         home.offsite = true
         again.schedules.push(home.clone())
-        assert ddd.state.left_at_home(again).is_empty() && again.note_home(root)
+        assert ddd.state.left_at_home(again).is_empty() && again.note_home(ddd.storage.Dirs.one(root))
         again.schedules = []
         assert ddd.state.left_at_home(again).is_empty()
 
@@ -1925,12 +1925,12 @@ test "backups_that_stay_here_do_so_without_their_job" {
         assert ddd.state.save_schedules(root, [home.clone()].to_vec())
         std.sys.write_text("${root}/.ddd/stays_here.json", "[")?
         let lost = ddd.state.AppState.empty()
-        ddd.state.load_saved(mut lost, root)
-        assert lost.unread.contains(ddd.state.STAYS_HERE) && !lost.note_home(root) && !ddd.state.unread_problems(root).is_empty()
-        assert ddd.state.change_jobs_on_disk(root, ddd.state.JobChange { delete: "home" }) == (true, false)
+        ddd.state.load_saved(mut lost, ddd.storage.Dirs.one(root))
+        assert lost.unread.contains(ddd.state.STAYS_HERE) && !lost.note_home(ddd.storage.Dirs.one(root)) && !ddd.state.unread_problems(root).is_empty()
+        assert ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "home" }) == (true, false)
         std.sys.Fs.remove("${root}/.ddd/stays_here.json.damaged")?
-        ddd.state.load_unread(mut lost, root)
-        assert lost.unread.is_empty() && lost.note_home(root)
+        ddd.state.load_unread(mut lost, ddd.storage.Dirs.one(root))
+        assert lost.unread.is_empty() && lost.note_home(ddd.storage.Dirs.one(root))
         assert std.sys.Fs.read_text("${root}/.ddd/stays_here.json")?.contains("app_100.tar.gz")
     }
 }
@@ -1943,7 +1943,7 @@ test "damaged_notes_about_archives_are_not_replaced_by_newer_ones" {
         retention_folder(root, ["app_100.tar.gz", "app_200.tar.gz"].to_vec())?
         let checks = Map.new<str, str>()
         checks.insert("app_200.tar.gz", ddd.state.check_note(false, ddd.state.check_stamp(root, "app_200.tar.gz")))
-        assert ddd.state.save_checks(root, checks)
+        assert ddd.state.save_checks(ddd.storage.Dirs.one(root), checks)
         let files = [ddd.state.MADE_BY, ddd.state.CHECKS]
         let whole = Vec.new<str>()
         for file in files {
@@ -1951,14 +1951,14 @@ test "damaged_notes_about_archives_are_not_replaced_by_newer_ones" {
             std.sys.write_text("${root}/.ddd/${file}", "[{")?
         }
         let st = ddd.state.AppState.empty()
-        ddd.state.load_saved(mut st, root)
+        ddd.state.load_saved(mut st, ddd.storage.Dirs.one(root))
         std.sys.write_text("${root}/app_300.tar.gz", "x")?
         st.made_by.insert("app_300.tar.gz", "sch")
         st.verified.insert("app_300.tar.gz", ddd.state.check_note(true, ddd.state.check_stamp(root, "app_300.tar.gz")))
         for file in files { assert st.unread.contains(file) && !st.may_save(root, file) }
-        assert !ddd.state.save_made_by(root, st.made_by) && !ddd.state.save_checks(root, st.verified)
+        assert !ddd.state.save_made_by(ddd.storage.Dirs.one(root), st.made_by) && !ddd.state.save_checks(ddd.storage.Dirs.one(root), st.verified)
         // Also after another look, and for the rules.
-        ddd.state.load_unread(mut st, root)
+        ddd.state.load_unread(mut st, ddd.storage.Dirs.one(root))
         assert st.unread.len() == 2u64 && keep_one(root).deleted.is_empty() && ddd.state.unread_problems(root).len() == 2u64
 
         // Repaired: the old notes and the new ones are there, in memory and on disk.
@@ -1966,7 +1966,7 @@ test "damaged_notes_about_archives_are_not_replaced_by_newer_ones" {
             std.sys.write_text("${root}/.ddd/${files[i]}", whole[i])?
             std.sys.Fs.remove("${root}/.ddd/${files[i]}.damaged")?
         }
-        ddd.state.load_unread(mut st, root)
+        ddd.state.load_unread(mut st, ddd.storage.Dirs.one(root))
         assert st.unread.is_empty() && st.made_by.len() == 3u64 && st.verified.len() == 2u64
         assert ddd.state.load_made_by(root).len() == 3u64 && ddd.state.load_checks(root).len() == 2u64
         assert ddd.state.failed_check(root, "app_200.tar.gz", ddd.state.load_checks(root))
@@ -1994,17 +1994,17 @@ test "a_backup_that_stays_here_is_never_on_its_way_before_that_is_noted" {
         // The job was deleted while it ran. Its archive stays here all the same, also after a restart.
         st.schedules = []
         st.made_by.insert("my-app_1700000200.tar.gz", "home")
-        st.note_local(root, "my-app_1700000200.tar.gz", "home")
+        st.note_local(ddd.storage.Dirs.one(root), "my-app_1700000200.tar.gz", "home")
         st.scope_cache.insert("my-app_1700000200.tar.gz", "full")
         st.made_it("container:my app")
         assert st.making.is_empty() && ddd.state.held_back(st, items) == ["my-app_1700000200.tar.gz"].to_vec()
         let again = ddd.state.AppState.empty()
-        ddd.state.load_saved(mut again, root)
+        ddd.state.load_saved(mut again, ddd.storage.Dirs.one(root))
         assert ddd.state.left_at_home(again) == ["my-app_1700000200.tar.gz"].to_vec()
 
         // A job that is there and says otherwise decides.
         again.schedules = [ddd.state.ScheduleItem { id: "away", target_kind: "container", target_name: "web", schedule: "6h" }].to_vec()
-        again.note_local(root, "web_1700000200.tar.gz", "away")
+        again.note_local(ddd.storage.Dirs.one(root), "web_1700000200.tar.gz", "away")
         assert !again.stays_here.contains_str("web_1700000200.tar.gz")
 
         // Nothing goes out while any of the files is unknown that tell.
@@ -2041,14 +2041,14 @@ test "a_note_that_was_not_saved_is_not_taken_for_saved" {
         let root = dir.path()
         retention_folder(root, ["app_100.tar.gz"].to_vec())?
         let st = ddd.state.AppState.empty()
-        ddd.state.load_saved(mut st, root)
+        ddd.state.load_saved(mut st, ddd.storage.Dirs.one(root))
         st.schedules = [ddd.state.ScheduleItem { id: "sch", target_kind: "container", target_name: "app", schedule: "6h", offsite: false }].to_vec()
         // A folder in the place of the file: writing it fails, each time.
         let notes = "${root}/.ddd/${ddd.state.STAYS_HERE}"
         std.sys.Fs.make_dir_all(notes)?
-        for _ in 0u64..3u64 { assert !st.note_home(root) && st.stays_here.is_empty() }
+        for _ in 0u64..3u64 { assert !st.note_home(ddd.storage.Dirs.one(root)) && st.stays_here.is_empty() }
         std.sys.Fs.remove_tree(notes)?
-        assert st.note_home(root) && st.stays_here.contains_str("app_100.tar.gz")
+        assert st.note_home(ddd.storage.Dirs.one(root)) && st.stays_here.contains_str("app_100.tar.gz")
         assert std.sys.Fs.read_text(notes)?.contains("app_100.tar.gz")
 
         // The same while it is not known what the file held. What could be read later is saved together with that.
@@ -2056,10 +2056,10 @@ test "a_note_that_was_not_saved_is_not_taken_for_saved" {
         let lost = ddd.state.AppState.empty()
         lost.schedules = st.schedules.clone()
         assert ddd.state.save_schedules(root, st.schedules)
-        ddd.state.load_saved(mut lost, root)
-        for _ in 0u64..2u64 { assert !lost.note_home(root) && lost.stays_here.is_empty() }
+        ddd.state.load_saved(mut lost, ddd.storage.Dirs.one(root))
+        for _ in 0u64..2u64 { assert !lost.note_home(ddd.storage.Dirs.one(root)) && lost.stays_here.is_empty() }
         std.sys.Fs.remove("${notes}.damaged")?
-        ddd.state.load_unread(mut lost, root)
+        ddd.state.load_unread(mut lost, ddd.storage.Dirs.one(root))
         assert lost.stays_here.contains_str("app_100.tar.gz") && std.sys.Fs.read_text(notes)?.contains("app_100.tar.gz")
     }
 }
@@ -2074,12 +2074,12 @@ fn retention_folder(root: str, names: Vec<str>) needs { std.sys.Fs, std.os.Libc,
         scopes.insert(n.clone(), "full")
         made.insert(n.clone(), "sch")
     }
-    assert ddd.state.save_scopes(root, scopes) && ddd.state.save_made_by(root, made)
+    assert ddd.state.save_scopes(ddd.storage.Dirs.one(root), scopes) && ddd.state.save_made_by(ddd.storage.Dirs.one(root), made)
 }
 
-fn round_after(root: str, rule: ddd.state.Keep, now: u64, made: str) -> Vec<str> needs { std.sys.Fs } { ddd.state.apply_retention(root, "container", "app", rule, ddd.zones.Zone.utc(), "sch", now, made).deleted }
+fn round_after(root: str, rule: ddd.state.Keep, now: u64, made: str) -> Vec<str> needs { std.sys.Fs } { ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", rule, ddd.zones.Zone.utc(), "sch", now, made).deleted }
 
-fn keep_one(root: str) -> ddd.state.Pruned needs { std.sys.Fs } { ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch", 1900000000u64) }
+fn keep_one(root: str) -> ddd.state.Pruned needs { std.sys.Fs } { ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch", 1900000000u64) }
 
 /// A golden record for the restore tests: one service on two networks with settings that need care.
 fn careful_record() -> str {
@@ -2266,7 +2266,7 @@ test "a_check_is_remembered_until_the_file_changes" {
         let checks = Map.new<str, str>()
         checks.insert(small.clone(), ddd.state.check_note(true, ddd.state.check_stamp(root, small)))
         checks.insert("bad_100.tar.gz", ddd.state.check_note(false, ddd.state.check_stamp(root, "bad_100.tar.gz")))
-        assert ddd.state.save_checks(root, checks)
+        assert ddd.state.save_checks(ddd.storage.Dirs.one(root), checks)
 
         let again = ddd.state.load_checks(root)
         let noted = again.get_str(small)?.clone()
@@ -3214,28 +3214,28 @@ test "small_backups_hold_only_changes_and_restore_exactly" {
 
         // Browsing shows both archives as one.
         std.sys.Fs.rename("${root}/small.tar.gz", "${root}/app_2~1.tar.gz")?
-        let top = ddd.browse.look(root, "app_2~1.tar.gz", "", "data/volumes/d", "")
+        let top = ddd.browse.look(ddd.storage.Dirs.one(root), "app_2~1.tar.gz", "", "data/volumes/d", "")
         assert top.ok && top.error == ""
         assert top.items[0u64].kind == "dir" && top.items[0u64].name == "kept" && top.items[0u64].files == 1u64
         let seen = Map.new<str, u64>()
         for it in top.items { seen.insert(it.name.clone(), it.size) }
         assert seen.get("large")? == 640000u64 && seen.get("new")? == 3u64 && !seen.contains("deleted")
-        assert ddd.browse.look(root, "app_2~1.tar.gz", "", "data/volumes/d/kept/deep", "").items[0u64].name == "b"
-        assert ddd.browse.look(root, "app_2~1.tar.gz", "", "", "LINE").items[0u64].name == "line\nbreak"
-        assert !ddd.browse.look(root, "app_2~1.tar.gz", "", "data/volumes/d/nope", "").ok
+        assert ddd.browse.look(ddd.storage.Dirs.one(root), "app_2~1.tar.gz", "", "data/volumes/d/kept/deep", "").items[0u64].name == "b"
+        assert ddd.browse.look(ddd.storage.Dirs.one(root), "app_2~1.tar.gz", "", "", "LINE").items[0u64].name == "line\nbreak"
+        assert !ddd.browse.look(ddd.storage.Dirs.one(root), "app_2~1.tar.gz", "", "data/volumes/d/nope", "").ok
 
         // One file from each of the two, and a folder with files of both
         for (path, want) in [("large", "0123456789abcdef".repeat(40000u64)), ("grown", "first grown and more"), ("line\nbreak", "first line\nbreak")] {
-            let t = ddd.browse.take(root, "app_2~1.tar.gz", "", "data/volumes/d/${path}")
+            let t = ddd.browse.take(ddd.storage.Dirs.one(root), "app_2~1.tar.gz", "", "data/volumes/d/${path}")
             assert t.error == "" && t.name == path
             assert std.sys.Fs.read_text(t.file)? == want
             std.sys.Fs.remove_tree(t.stage)?
         }
-        let t = ddd.browse.take(root, "app_2~1.tar.gz", "", "data/volumes/d")
+        let t = ddd.browse.take(ddd.storage.Dirs.one(root), "app_2~1.tar.gz", "", "data/volumes/d")
         assert t.error == "" && t.name == "d.tar.gz"
         std.sys.Fs.remove_tree(t.stage)?
         for bad in ["", "data/volumes/d/link", "data/volumes/d/none", "../x", "data/volumes/d/ed"] {
-            let b = ddd.browse.take(root, "app_2~1.tar.gz", "", bad)
+            let b = ddd.browse.take(ddd.storage.Dirs.one(root), "app_2~1.tar.gz", "", bad)
             assert b.error != ""
             let _ = try { std.sys.Fs.remove_tree(b.stage)? } catch { _ => () }
         }
@@ -3429,24 +3429,24 @@ test "a_full_backup_stays_while_small_ones_build_on_it" {
             made.insert(name.clone(), who.clone())
         }
         std.sys.Fs.make_dir_all("${root}/.ddd")?
-        assert ddd.state.save_scopes(root, scopes) && ddd.state.save_made_by(root, made)
+        assert ddd.state.save_scopes(ddd.storage.Dirs.one(root), scopes) && ddd.state.save_made_by(ddd.storage.Dirs.one(root), made)
         let items = ddd.orchestrator.list_backup_archives(root)
         assert items.len() == 4u64
         for i in items { assert i.target_name == "app" }
         assert items[0u64].base == "app_200.tar.gz" && items[1u64].needed_by[0u64] == "app_250~200.tar.gz"
 
         // Only the newest weekly one is to be kept, but the older one is still needed.
-        assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly", 1900000000u64).deleted.is_empty()
-        let gone = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "daily", 1900000000u64).deleted
+        assert ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly", 1900000000u64).deleted.is_empty()
+        let gone = ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "daily", 1900000000u64).deleted
         assert gone.len() == 1u64 && gone[0u64] == "app_150~100.tar.gz"
-        let gone2 = ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly", 1900000000u64).deleted
+        let gone2 = ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "weekly", 1900000000u64).deleted
         assert gone2.len() == 1u64 && gone2[0u64] == "app_100.tar.gz"
 
-        let no = ddd.state.delete_backup(root, "app_200.tar.gz", false)
+        let no = ddd.state.delete_backup(ddd.storage.Dirs.one(root), "app_200.tar.gz", false)
         assert !no.ok && no.needed_by.len() == 1u64
-        assert ddd.state.delete_backup(root, "app_200.tar.gz", true).deleted.len() == 2u64
+        assert ddd.state.delete_backup(ddd.storage.Dirs.one(root), "app_200.tar.gz", true).deleted.len() == 2u64
         assert ddd.orchestrator.list_backup_archives(root).is_empty()
-        assert ddd.state.delete_backup(root, "app_200.tar.gz", false).error == "Not found"
+        assert ddd.state.delete_backup(ddd.storage.Dirs.one(root), "app_200.tar.gz", false).error == "Not found"
     }
 }
 
@@ -3456,34 +3456,34 @@ test "the_newest_untouched_full_backup_is_built_upon" {
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
         let me = ddd.posix.stat_meta_ids(root)
-        assert ddd.changes.find_base(root, "container", "app").why.contains("no full backup")
+        assert ddd.changes.find_base(ddd.storage.Dirs.one(root), "container", "app").why.contains("no full backup")
         // `adopt` as after a backup: the index was made next to the archive.
         for (name, time) in [("app_100.tar.gz", 100u64), ("app_200.tar.gz", 200u64), ("other_300.tar.gz", 300u64)] {
             std.sys.write_text("${root}/${name}", "full")?
             assert ddd.posix.apply_metadata("${root}/${name}", me.uid, me.gid, 0o600u32, time, false)
             std.sys.Fs.make_dir_all("${root}/new")?
             std.sys.write_text("${root}/new/app.json", std.json.encode(ddd.changes.BaseNote { sha256: "s${time}", started_ns: 5i64, image: "print" }))?
-            ddd.changes.adopt_index(root, "${root}/new", name)
+            ddd.changes.adopt_index(ddd.storage.Dirs.one(root), "${root}/new", name)
         }
         assert std.sys.Fs.list("${root}/.ddd/index")?.len() == 2u64 // the older one of "app" is of no use any more
-        let b = ddd.changes.find_base(root, "container", "app")
+        let b = ddd.changes.find_base(ddd.storage.Dirs.one(root), "container", "app")
         assert b.archive == "app_200.tar.gz"
         assert ddd.changes.read_note(b.dir, "app") is .Some(n) && n.sha256 == "s200"
         assert ddd.changes.who_has_image(b.dir, "print") == "app" && ddd.changes.who_has_image(b.dir, "x") == ""
-        assert ddd.changes.find_base(root, "stack", "app").archive.is_empty()
+        assert ddd.changes.find_base(ddd.storage.Dirs.one(root), "stack", "app").archive.is_empty()
         // Nothing is built on one that failed its check, nor while nobody knows how the check went.
         let checks = Map.new<str, str>()
         checks.insert("app_200.tar.gz", ddd.state.check_note(false, ddd.state.check_stamp(root, "app_200.tar.gz")))
-        assert ddd.state.save_checks(root, checks)
-        let bad = ddd.changes.find_base(root, "container", "app")
+        assert ddd.state.save_checks(ddd.storage.Dirs.one(root), checks)
+        let bad = ddd.changes.find_base(ddd.storage.Dirs.one(root), "container", "app")
         assert bad.archive.is_empty() && bad.why == "The last full backup failed its check, so this is a new full one"
         std.sys.write_text("${root}/.ddd/checks.json", "{")?
-        assert ddd.changes.find_base(root, "container", "app").why.contains("not known")
+        assert ddd.changes.find_base(ddd.storage.Dirs.one(root), "container", "app").why.contains("not known")
         std.sys.Fs.remove("${root}/.ddd/checks.json.damaged")?
-        assert ddd.changes.find_base(root, "container", "app").archive == "app_200.tar.gz"
+        assert ddd.changes.find_base(ddd.storage.Dirs.one(root), "container", "app").archive == "app_200.tar.gz"
         // Someone put another file in its place
         std.sys.write_text("${root}/app_200.tar.gz", "something else")?
-        assert ddd.changes.find_base(root, "container", "app").archive.is_empty()
+        assert ddd.changes.find_base(ddd.storage.Dirs.one(root), "container", "app").archive.is_empty()
     }
 }
 
@@ -3862,8 +3862,8 @@ test "the_newest_backup_stays_when_two_are_of_one_second" {
                 scopes.insert(f.clone(), "full")
                 std.sys.Clock.sleep(std.time.millis(20i64))
             }
-            assert ddd.state.save_scopes(root, scopes)
-            assert ddd.state.apply_retention(root, "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "", 1900000000u64).deleted == [order[0u64].clone()].to_vec()
+            assert ddd.state.save_scopes(ddd.storage.Dirs.one(root), scopes)
+            assert ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "", 1900000000u64).deleted == [order[0u64].clone()].to_vec()
         }
     }
 }
@@ -5170,7 +5170,7 @@ test "a_process_beside_the_server_asks_it_to_change_jobs" {
         let item = ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h" }
 
         // Nobody answers, so it writes the file
-        assert ddd.state.ask_for_change(root, ddd.state.JobChange { add: [item.clone()].to_vec() }, 2u64) == (true, true)
+        assert ddd.state.ask_for_change(ddd.storage.Dirs.one(root), ddd.state.JobChange { add: [item.clone()].to_vec() }, 2u64) == (true, true)
         assert ddd.state.load_schedules(root).len() == 1u64
 
         // A server answers, and the file stays its own
@@ -5186,8 +5186,8 @@ test "a_process_beside_the_server_asks_it_to_change_jobs" {
                 }
                 mine.len()
             }
-            said.push(ddd.state.ask_for_change(root, ddd.state.JobChange { delete: "a" }, 300u64))
-            said.push(ddd.state.ask_for_change(root, ddd.state.JobChange { delete: "a" }, 300u64))
+            said.push(ddd.state.ask_for_change(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "a" }, 300u64))
+            said.push(ddd.state.ask_for_change(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "a" }, 300u64))
             assert std.tasks.Task.join_ok(move server) == 0u64
         }
         assert said[0u64] == (true, true) && said[1u64] == (false, true)
@@ -5499,7 +5499,7 @@ test "ddd_finds_its_own_container" {
         assert "${kind} ${source} ${target}" == want
     }
     let cfg = ddd.docker_api.SelfMountConfig { backup_dir: "/data/ddd", backup_mount_type: "bind", backup_mount_source: "/mnt/nas", backup_mount_target: "/data" }
-    assert ddd.orchestrator.build_backup_mount_entry(cfg) == "/mnt/nas:/data:rw"
+    assert ddd.orchestrator.build_worker_mounts(cfg, "", "", "rw") == ["/mnt/nas:/data:rw"]
 }
 
 test "a_restored_container_keeps_its_connections" {
@@ -5636,7 +5636,7 @@ test "a_start_leaves_the_work_of_others_alone" {
         std.sys.Fs.write("${dir}/web_1.tar.gz.tmp", [1u8].to_vec())?
         std.sys.Fs.write("${dir}/web_1.tar.gz", [1u8].to_vec())?
         std.sys.Fs.make_dir_all("${dir}/.staging_web/db")?
-        let old = ddd.docker_api.unfinished_in(dir)
+        let old = ddd.docker_api.unfinished_in(ddd.storage.Dirs.one(dir))
         // What begins later is not in the list.
         std.sys.Fs.write("${dir}/web_2.tar.gz.tmp", [1u8].to_vec())?
         ddd.docker_api.delete_unfinished(old)
@@ -6592,8 +6592,8 @@ fn parts_in(r: Result<Vec<ddd.sets.Part>, str>) -> Vec<ddd.sets.Part> {
 }
 
 /// Take a file apart that arrives in pieces of `step` bytes.
-fn split_into(dir: str, data: [u8], step: u64) -> Result<Vec<ddd.sets.Part>, str> needs { std.sys.Fs } {
-    let s = ddd.sets.Split.into(dir)
+fn split_into(dir: str, data: [u8], step: u64) -> Result<Vec<ddd.sets.Part>, str> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let s = ddd.sets.Split.into(ddd.storage.Dirs.one(dir))
     let at: u64 = 0u64
     while at < data.len() {
         let end = if at + step > data.len() { data.len() } else { at + step }
@@ -6679,7 +6679,7 @@ test "backups_that_belong_together_travel_in_one_file" {
             while b.len() < 8192u64 { b.push_byte(0u8) }
             std.sys.Fs.write("${bad}/odd.tar", b.view_of().to_vec())?
             assert ddd.sets.find(bad, []).is_empty()
-            assert ddd.sets.unpack(bad, "odd.tar", { (_: u64, _: u64) -> bool => true }) is .Err(_)
+            assert ddd.sets.unpack(ddd.storage.Dirs.one(bad), "odd.tar", { (_: u64, _: u64) -> bool => true }) is .Err(_)
             assert split_into(bad, b.view_of(), 512u64) is .Err(_)
             assert std.sys.Fs.list(bad)?.len() == 1u64
             std.sys.Fs.remove("${bad}/odd.tar")?
@@ -6705,7 +6705,7 @@ test "backups_that_belong_together_travel_in_one_file" {
         big.push_str(note)
         while big.len() % 512u64 != 0u64 { big.push_byte(0u8) }
         big.push_bytes(ddd.tar_gzip.build_entry_header("web_1.tar.gz", 420u32, 0u32, 0u32, 9663676416u64, 0u64, 48u8, "").view_of())
-        let s = ddd.sets.Split.into(bad)
+        let s = ddd.sets.Split.into(ddd.storage.Dirs.one(bad))
         assert s.feed(big.view_of()) && s.left == 9663676416u64 && s.parts.len() == 1u64
         s.give_up()
         assert std.sys.Fs.list(bad)?.is_empty()
@@ -6719,11 +6719,11 @@ test "backups_that_belong_together_travel_in_one_file" {
         std.sys.Fs.write(set, out.view_of().to_vec())?
         let found = ddd.sets.find(bad, ddd.orchestrator.list_backup_archives(bad))
         assert found.len() == 1u64 && found[0u64].missing == 3u64 && found[0u64].archives.len() == 3u64
-        assert ddd.sets.unpack(bad, p.name, { (_: u64, _: u64) -> bool => false }) is .Err("stopped")
+        assert ddd.sets.unpack(ddd.storage.Dirs.one(bad), p.name, { (_: u64, _: u64) -> bool => false }) is .Err("stopped")
         assert std.sys.Fs.list(bad)?.len() == 1u64
-        assert parts_in(ddd.sets.unpack(bad, p.name, { (_: u64, _: u64) -> bool => true })).len() == 3u64
+        assert parts_in(ddd.sets.unpack(ddd.storage.Dirs.one(bad), p.name, { (_: u64, _: u64) -> bool => true })).len() == 3u64
         assert names_of(ddd.orchestrator.list_backup_archives(bad)) == [tue.clone(), mon.clone(), full.clone()].to_vec() && std.sys.Fs.list(bad)?.len() == 3u64
-        assert ddd.sets.unpack(bad, full, { (_: u64, _: u64) -> bool => true }) is .Err(_)
+        assert ddd.sets.unpack(ddd.storage.Dirs.one(bad), full, { (_: u64, _: u64) -> bool => true }) is .Err(_)
     }
 }
 
@@ -8063,5 +8063,387 @@ test "a_folder_is_not_ended_while_excluded_files_wait_beside_it" {
         assert !res.ok && res.kept_in.len() == 1u64 && res.kept_in[0u64].dir == "${root}/stuck"
         assert note_at("${root}/note.json").ended == ["${root}/fine"].to_vec()
         assert std.sys.Fs.read_text("${root}/fine/cache/x")? == "x" && std.sys.Fs.read_text("${root}/fine/cache/y")? == "y"
+    }
+}
+
+// ------------------------------------------------------------ data, staging, backups and offsite
+
+fn dirs_text(w: ddd.storage.Wanted, mounted: Vec<str>) -> str {
+    let d = ddd.storage.layout(w, mounted)
+    "${d.data} ${d.staging} ${d.backup}"
+}
+
+test "what_is_mounted_decides_where_things_are_kept" {
+    for (mounted, want) in [
+        (["/data"].to_vec(), "/data /data/staging /data/backups"),
+        (["/data", "/backups"].to_vec(), "/data /data/staging /backups"),
+        (["/data", "/staging", "/backups"].to_vec(), "/data /staging /backups"),
+        // As it was up to v0.1.3
+        (["/backups"].to_vec(), "/backups /backups /backups"),
+        (["/staging", "/backups"].to_vec(), "/backups /staging /backups"),
+        // Nothing is mounted: the guard then says so about the usual folder.
+        ([], "/backups /backups /backups"),
+    ] {
+        assert dirs_text(ddd.storage.Wanted {}, mounted) == want
+    }
+    // Whoever names one other folder means all of it, whatever is mounted.
+    assert dirs_text(ddd.storage.Wanted { backup_dir: "/srv/b" }, ["/data"].to_vec()) == "/srv/b /srv/b /srv/b"
+    // The image or an old compose file may say what is the default anyway.
+    assert dirs_text(ddd.storage.Wanted { backup_dir: "/backups" }, ["/backups"].to_vec()) == "/backups /backups /backups"
+    assert dirs_text(ddd.storage.Wanted { backup_dir: "/backups/" }, ["/data", "/backups"].to_vec()) == "/data /data/staging /backups"
+    // What is set comes first.
+    assert dirs_text(ddd.storage.Wanted { data_dir: "/x", staging_dir: "/y", backup_dir: "/z" }, ["/data", "/backups"].to_vec()) == "/x /y /z"
+    assert dirs_text(ddd.storage.Wanted { data_dir: "/x" }, []) == "/x /x/staging /x/backups"
+    assert dirs_text(ddd.storage.Wanted { staging_dir: "/fast" }, ["/backups"].to_vec()) == "/backups /fast /backups"
+    assert ddd.storage.offsite_dir(ddd.storage.Wanted {}, ["/offsite"].to_vec()) == "/offsite"
+    assert ddd.storage.offsite_dir(ddd.storage.Wanted { offsite_dir: "/mnt/usb/" }, []) == "/mnt/usb"
+    assert ddd.storage.offsite_dir(ddd.storage.Wanted {}, []) == ""
+
+    let info = "20 1 0:30 / / rw - overlay o rw\n21 20 8:1 /a /data rw - ext4 a rw\n22 20 8:2 / /backups rw - ext4 b rw\n23 20 8:2 / /srv/staging rw - ext4 b rw\n"
+    assert ddd.storage.mounted_in(info, true) == ["/data", "/backups"].to_vec()
+    // On a computer without a container, /data is somebody's own folder.
+    assert ddd.storage.mounted_in(info, false).is_empty()
+    assert ddd.storage.mount_point(info, "/data/staging") == "/data" && ddd.storage.mount_point(info, "/database") == "/"
+}
+
+test "each_folder_has_its_own_guard" {
+    provide { std.sys.Host } {
+        let id = std.text.repeat("ab", 32u64)
+        let own = "9 1 8:1 /var/lib/docker/containers/${id}/hosts /etc/hosts rw - ext4 a rw\n1 0 0:30 / / rw - overlay o rw\n"
+        let all = "${own}21 1 8:1 /a /data rw - ext4 a rw\n22 1 8:2 / /backups rw - ext4 b rw\n24 1 8:3 / /offsite rw - ext4 c rw\n"
+        let d = ddd.storage.Dirs { data: "/data", staging: "/data/staging", backup: "/backups" }
+        let c = ddd.storage.guarded(d, "/offsite", all, true)
+        assert c.data_apart && !c.staging_apart && c.staging_in_data && !c.backup_in_data
+        assert c.expect_data_marker && c.expect_marker && c.expect_offsite_marker && !c.expect_staging_marker
+        assert !c.no_data_mount && !c.no_mount && !c.no_offsite_mount && !c.no_staging_mount
+        // Named, but not mounted: that is only a folder of the container.
+        let bare = ddd.storage.guarded(ddd.storage.Dirs { data: "/data", staging: "/staging", backup: "/backups" }, "/offsite", "${own}21 1 8:1 /a /data rw - ext4 a rw\n", false)
+        assert !bare.no_data_mount && bare.no_mount && bare.staging_apart && bare.no_staging_mount && bare.no_offsite_mount
+        // One volume for all: one guard
+        let one = ddd.storage.guarded(ddd.storage.Dirs { data: "/data", staging: "/data/staging", backup: "/data/backups" }, "", all, true)
+        assert one.expect_data_marker && one.backup_in_data && one.staging_in_data && !one.expect_marker && !one.expect_offsite_marker
+        let old = ddd.storage.guarded(ddd.storage.Dirs.one("/backups"), "", all, true)
+        assert old.expect_marker && !old.data_apart && !old.staging_apart && !old.expect_data_marker
+    }
+}
+
+test "without_the_backup_drive_the_rest_goes_on" {
+    provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_guards")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for f in ["data/.ddd", "staging", "backups"] { std.sys.Fs.make_dir_all("${root}/${f}")? }
+        for f in ["data", "staging"] { std.sys.write_text("${root}/${f}/${ddd.mount_guard.MARKER}", "")? }
+        let c = ddd.docker_api.SelfMountConfig { data_dir: "${root}/data", staging_dir: "${root}/staging", backup_dir: "${root}/backups", data_apart: true, staging_apart: true, expect_marker: true, expect_data_marker: true, expect_staging_marker: true }
+        // An older version may have left its jobs on the drive that is missing, and new ones must not hide them.
+        assert ddd.mount_guard.data_problem(c).contains("${root}/backups")
+        std.sys.write_text("${root}/data/.ddd/schedules.json", "[]")?
+        assert ddd.mount_guard.data_problem(c).is_empty() && ddd.mount_guard.staging_problem(c).is_empty()
+        assert ddd.mount_guard.backup_problem(c).contains("${root}/backups") && ddd.mount_guard.problem(c) == ddd.mount_guard.backup_problem(c)
+        std.sys.write_text("${root}/backups/${ddd.mount_guard.MARKER}", "")?
+        assert ddd.mount_guard.problem(c).is_empty()
+        std.sys.Fs.remove("${root}/staging/${ddd.mount_guard.MARKER}")?
+        assert ddd.mount_guard.problem(c).contains("${root}/staging") && ddd.mount_guard.data_problem(c).is_empty() && ddd.mount_guard.backup_problem(c).is_empty()
+        std.sys.Fs.remove("${root}/data/${ddd.mount_guard.MARKER}")?
+        assert ddd.mount_guard.data_problem(c).contains("${root}/data")
+    }
+    for p in ["/api/schedules", "/api/schedules/x", "/api/settings", "/api/container-settings", "/api/config/import"] { assert ddd.server.changes_only_data(p) }
+    for p in ["/api/schedules/x/run", "/api/backup/container", "/api/backups/a.tar.gz", "/api/restore", "/api/storage/move-leftovers", "/api/offsite/fetch"] { assert !ddd.server.changes_only_data(p) }
+}
+
+test "none_of_ddds_own_folders_is_backed_up_or_restored_into" {
+    let c = ddd.docker_api.SelfMountConfig {
+        backup_dir: "/backups", backup_mount_type: "bind", backup_mount_source: "/mnt/nas/ddd", backup_mount_target: "/backups",
+        data_dir: "/data", data_mount_type: "bind", data_mount_source: "/srv/ddd-data", data_mount_target: "/data",
+        staging_dir: "/staging", staging_mount_type: "bind", staging_mount_source: "/ssd/staging", staging_mount_target: "/staging",
+        offsite_dir: "/offsite", offsite_mount_type: "bind", offsite_mount_source: "/media/usb/ddd", offsite_mount_target: "/offsite",
+    }
+    for own in ["/mnt/nas/ddd", "/srv/ddd-data", "/ssd/staging", "/media/usb/ddd"] {
+        assert ddd.folders.meets_own(c, own, true) && ddd.folders.meets_own(c, "${own}/x", true) && ddd.folders.no_go(c, "${own}/x", false)
+        let above = ddd.golden_record.split_posix_parent_and_name(own).0
+        assert ddd.folders.meets_own(c, above, true) && !ddd.folders.meets_own(c, "${own}-2", true)
+        // A link on the host that leads there
+        let states = [path_at("/srv/link", "${own}/sub"), path_at(own, own)].to_vec()
+        assert ddd.folders.leads_astray(c, states, ddd.folders.Goal { folder: "/srv/link", below: "", whole: true }).starts_with("Security error")
+    }
+    // Only the drive for the copies is DDD's own when the folder above it is mounted.
+    c.offsite_dir = "/mnt/usb/ddd"
+    c.offsite_mount_source = "/mnt"
+    c.offsite_mount_target = "/mnt"
+    assert ddd.folders.meets_own(c, "/mnt/usb/ddd/x", true) && ddd.folders.meets_own(c, "/mnt", true) && !ddd.folders.meets_own(c, "/mnt/media", true)
+    provide { std.sys.Host } { assert ddd.folder_offsite.place_of(c).error.is_empty() }
+    c.offsite_dir = "/mnt/nas"
+    provide { std.sys.Host } { assert ddd.folder_offsite.place_of(c).error.contains("the same folder of this computer") }
+    c.offsite_dir = "/offsite"
+    c.offsite_mount_source = "/media/usb/ddd"
+    c.offsite_mount_target = "/offsite"
+    // The own folder can be a link itself.
+    let moved = [path_at("/srv/x", "/disk2/usb/a"), path_at("/media/usb/ddd", "/disk2/usb")].to_vec()
+    assert ddd.folders.leads_astray(c, moved, ddd.folders.Goal { folder: "/srv/x", below: "", whole: true }).starts_with("Security error")
+    for d in ["/data", "/staging", "/backups", "/offsite"] { assert ddd.orchestrator.is_own_place(c, d) }
+    assert !ddd.orchestrator.is_own_place(c, "/database")
+    c.data_mount_type = "volume"
+    c.data_mount_source = "ddd-data"
+    assert c.is_own_volume("ddd-data") && !c.is_own_volume("other") && !ddd.folders.meets_own(c, "/srv/ddd-data", true)
+}
+
+test "a_worker_gets_only_the_folders_that_it_needs" {
+    let c = ddd.docker_api.SelfMountConfig {
+        backup_dir: "/backups", backup_mount_type: "bind", backup_mount_source: "/mnt/nas", backup_mount_target: "/backups",
+        data_dir: "/data", data_mount_type: "volume", data_mount_source: "ddd-data", data_mount_target: "/data",
+        staging_dir: "/data/staging", staging_mount_type: "volume", staging_mount_source: "ddd-data", staging_mount_target: "/data",
+    }
+    assert ddd.orchestrator.build_worker_mounts(c, "", "rw", "") == ["ddd-data:/data:rw"].to_vec()
+    // One mount is there once, with the wider right.
+    assert ddd.orchestrator.build_worker_mounts(c, "ro", "rw", "") == ["ddd-data:/data:rw"].to_vec()
+    let both = ddd.orchestrator.build_worker_mounts(c, "ro", "rw", "ro")
+    assert both.len() == 2u64 && both.contains("ddd-data:/data:rw") && both.contains("/mnt/nas:/backups:ro")
+    // Up to v0.1.3 there was one, and everything is in it.
+    let old = ddd.docker_api.SelfMountConfig { backup_mount_type: "volume", backup_mount_source: "b", backup_mount_target: "/backups" }
+    assert ddd.orchestrator.build_worker_mounts(old, "ro", "rw", "ro") == ["b:/backups:rw"].to_vec()
+}
+
+fn yes(_: u64, _: u64) -> bool { true }
+
+test "an_archive_gets_to_another_disk_whole_or_not_at_all" {
+    provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm } {
+        let here = std.r#test.TempDir.with_prefix("ddd_deliver")?
+        defer std.r#test.TempDir.close(move here)?
+        // A disk of its own on every Linux
+        let there = "/dev/shm/ddd_deliver_${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(there)?
+        defer { let _ = try { std.sys.Fs.remove_tree(there)? } catch { std.sys.IoError { .. } => () } }
+        let from = "${here.path()}/a.tar.gz"
+        let body = std.text.repeat("0123456789abcdef", 200000u64) // more than three pieces
+        for to_dir in ["${here.path()}/same", there.clone()] {
+            std.sys.Fs.make_dir_all(to_dir)?
+            assert to_dir != there || std.sys.Fs.stat(to_dir)?.dev != std.sys.Fs.stat(here.path())?.dev
+            let to = "${to_dir}/a.tar.gz"
+            std.sys.write_text(from, body)?
+            ddd.posix.set_mtime(from, 1700000000u64)
+            assert ddd.orchestrator.deliver_archive(from, to, yes) == ""
+            assert std.sys.Fs.read_text(to)? == body && !std.sys.Fs.exists(from)?
+            assert std.sys.Fs.stat(to)?.modified.ns == 1700000000000000000i64
+            // One that is there stays, and so does the new one.
+            std.sys.write_text(from, "other")?
+            assert ddd.orchestrator.deliver_archive(from, to, yes).contains("already")
+            assert std.sys.Fs.read_text(to)? == body && std.sys.Fs.read_text(from)? == "other"
+            assert std.sys.Fs.list(to_dir)?.len() == 1u64
+            std.sys.Fs.remove(to)?
+        }
+        // Stopped halfway: nothing of it is left there, and all of it here.
+        std.sys.write_text(from, body)?
+        let calls: u64 = 0u64
+        assert ddd.orchestrator.deliver_archive(from, "${there}/a.tar.gz", { (_: u64, _: u64) -> bool => { calls = calls + 1u64; calls < 2u64 } }) == "stopped"
+        assert calls == 2u64 && std.sys.Fs.list(there)?.is_empty() && std.sys.Fs.read_text(from)? == body
+        // Somebody else is writing one of this name.
+        std.sys.write_text("${there}/a.tar.gz.tmp", "theirs")?
+        assert !ddd.orchestrator.deliver_archive(from, "${there}/a.tar.gz", yes).is_empty()
+        assert std.sys.Fs.read_text("${there}/a.tar.gz.tmp")? == "theirs" && std.sys.Fs.exists(from)?
+        assert !ddd.orchestrator.deliver_archive(from, "${there}/missing/a.tar.gz", yes).is_empty() && std.sys.Fs.exists(from)?
+    }
+}
+
+test "an_update_takes_over_what_was_in_the_backup_folder" {
+    provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let d = ddd.storage.Dirs { data: "${dir.path()}/data", staging: "${dir.path()}/data/staging", backup: "${dir.path()}/backups" }
+        std.sys.Fs.make_dir_all("${d.backup}/.ddd/index/a")?
+        // A folder that says nothing is no state.
+        std.sys.Fs.make_dir_all("${d.data}/.ddd/locks")?
+        std.sys.write_text("${d.backup}/.ddd/schedules.json", "[1]")?
+        std.sys.write_text("${d.backup}/.ddd/index/a/x", "deep")?
+        ddd.posix.set_mtime("${d.backup}/.ddd/schedules.json", 1700000000u64)
+        assert ddd.storage.is_new(d) && !ddd.storage.is_new(ddd.storage.Dirs.one(d.backup))
+        let (said, ok) = ddd.storage.adopt_state(d)
+        assert ok && said.contains(ddd.storage.MIGRATED)
+        assert std.sys.Fs.read_text("${d.data}/.ddd/schedules.json")? == "[1]" && std.sys.Fs.read_text("${d.data}/.ddd/index/a/x")? == "deep"
+        assert std.sys.Fs.stat("${d.data}/.ddd/schedules.json")?.modified.ns == 1700000000000000000i64
+        assert !std.sys.Fs.exists("${d.backup}/.ddd")? && std.sys.Fs.read_text("${d.backup}/${ddd.storage.MIGRATED}/schedules.json")? == "[1]"
+        assert std.sys.Fs.list(d.data)?.len() == 1u64
+        // Never a second time, and never over what is there.
+        std.sys.Fs.make_dir_all("${d.backup}/.ddd")?
+        std.sys.write_text("${d.backup}/.ddd/schedules.json", "[2]")?
+        assert ddd.storage.adopt_state(d).0.is_empty() && std.sys.Fs.read_text("${d.data}/.ddd/schedules.json")? == "[1]" && std.sys.Fs.exists("${d.backup}/.ddd/schedules.json")?
+    }
+}
+
+test "archives_from_before_are_found_and_only_renamed_by_themselves" {
+    provide { std.sys.Host, std.os.Libc, ddd.posix.PosixPerm } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_leftovers")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = dir.path()
+        for (name, text) in [("web_1700000000.tar.gz", "1234"), ("stack_shop_1700000000.tar", "123"), ("db_1700000000.tar.gz.age", "12"), ("README.txt", "r"), ("notes.txt", "mine")] { std.sys.write_text("${data}/${name}", text)? }
+        std.sys.Fs.make_dir_all("${data}/backups")?
+        let away = ddd.storage.Dirs { data: data.clone(), staging: "${data}/staging", backup: "/elsewhere" }
+        let left = ddd.storage.leftovers(away)
+        assert left.count == 3u64 && left.bytes == 9u64
+        // To another drive nothing goes by itself.
+        assert ddd.storage.tidy_layout(away) == 0u64 && ddd.storage.leftovers(away).count == 3u64
+        assert ddd.storage.leftovers(ddd.storage.Dirs.one(data)).count == 0u64
+        let inside = ddd.storage.Dirs { data: data.clone(), staging: "${data}/staging", backup: "${data}/backups" }
+        // The archives were in `/data/backups` until there was another folder. What others build on goes first.
+        std.sys.write_text("${data}/backups/api_1700000009~1700000000.tar.gz", "12")?
+        std.sys.write_text("${data}/backups/api_1700000000.tar.gz", "123")?
+        let both = ddd.storage.leftovers(away)
+        assert both.count == 5u64 && both.bytes == 14u64 && both.names[4u64] == "api_1700000009~1700000000.tar.gz" && both.folders[4u64] == "${data}/backups"
+        assert ddd.storage.leftovers(inside).count == 3u64
+        // The same folder under another path is not another one.
+        std.sys.Fs.symlink("${data}/backups", "${data}/same")?
+        assert ddd.storage.leftovers(ddd.storage.Dirs { data: data.clone(), staging: "${data}/staging", backup: "${data}/same" }).count == 3u64
+        // One that is there already is not replaced.
+        std.sys.write_text("${data}/backups/web_1700000000.tar.gz", "newer")?
+        assert ddd.storage.tidy_layout(inside) == 2u64
+        assert std.sys.Fs.read_text("${data}/backups/web_1700000000.tar.gz")? == "newer" && std.sys.Fs.read_text("${data}/web_1700000000.tar.gz")? == "1234"
+        assert std.sys.Fs.exists("${data}/backups/README.txt")? && std.sys.Fs.exists("${data}/notes.txt")? && ddd.storage.leftovers(inside).count == 1u64
+    }
+}
+
+test "a_list_of_archives_is_kept_until_something_changes" {
+    let l = ddd.storage.Listed {}
+    let items = [test_archive("web_1700000000.tar.gz", 5u64)].to_vec()
+    let (sec, clock) = (1000000000u64, 100000000000i64)
+    assert !l.is_fresh(sec, 7i64)
+    l.keep(items, 0u64, 7i64, 7i64, sec, clock)
+    assert l.is_fresh(sec * 30u64, 7i64) && l.items.len() == 1u64
+    // A file came or went, or a minute is over.
+    assert !l.is_fresh(sec * 30u64, 8i64) && !l.is_fresh(sec * 62u64, 7i64)
+    l.forget()
+    assert !l.is_fresh(sec * 2u64, 7i64) && l.items.is_empty()
+    // DDD changed something while the folder was read, or somebody else did.
+    l.keep(items, 0u64, 7i64, 7i64, sec, clock)
+    assert !l.is_fresh(sec, 7i64)
+    l.keep(items, 1u64, 7i64, 8i64, sec, clock)
+    assert !l.is_fresh(sec, 8i64)
+    // A folder that has just changed can change again without a new time.
+    l.keep(items, 1u64, clock - 1i64, clock - 1i64, sec, clock)
+    assert !l.is_fresh(sec, clock - 1i64)
+}
+
+test "the_jobs_lie_beside_the_archives_too" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_mirror")?
+        defer std.r#test.TempDir.close(move dir)?
+        let job = a_job("nightly", "Nightly")
+        job.ping_url = "https://example.com/secret-ping"
+        provide { ddd.crypt.Keys.Off } {
+            assert ddd.config.mirror(dir.path(), ddd.config.make([job.clone()].to_vec(), [], ddd.state.AppSettings {}, ddd.crypt.Keys.is_on(), "now"))
+            let text = std.sys.Fs.read_text("${dir.path()}/${ddd.config.MIRROR}")?
+            assert text.contains("Nightly") && !text.contains("secret-ping")
+        }
+        provide { ddd.crypt.Keys.Held(ddd.crypt.KeySet.parse(ddd.crypt.keygen(), "")) } {
+            assert ddd.config.mirror(dir.path(), ddd.config.make([job.clone()].to_vec(), [], ddd.state.AppSettings {}, ddd.crypt.Keys.is_on(), "now"))
+            assert !std.sys.Fs.exists("${dir.path()}/${ddd.config.MIRROR}")?
+            let sealed = std.sys.Fs.read_text("${dir.path()}/${ddd.config.MIRROR}.age")?
+            assert !sealed.contains("Nightly")
+            assert (match ddd.config.unpack("${ddd.config.MIRROR}.age", sealed) { .Ok(t) => t.contains("secret-ping"), .Err(_) => false })
+        }
+        assert !provide { ddd.crypt.Keys.Off } { ddd.config.mirror("${dir.path()}/gone", ddd.config.make([], [], ddd.state.AppSettings {}, false, "now")) }
+    }
+}
+
+fn split_at(root: str) -> ddd.docker_api.SelfMountConfig {
+    ddd.docker_api.SelfMountConfig { data_dir: "${root}/data", staging_dir: "${root}/staging", backup_dir: "${root}/backups", offsite_dir: "${root}/offsite", expect_offsite_marker: true }
+}
+
+test "a_folder_takes_offsite_copies_like_a_server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_offsite_folder")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for f in ["data", "staging", "backups", "offsite"] { std.sys.Fs.make_dir_all("${root}/${f}")? }
+        std.sys.write_text("${root}/offsite/${ddd.mount_guard.MARKER}", "")?
+        let c = split_at(root)
+        let p = ddd.folder_offsite.place_of(c)
+        assert p.usable() && p.folder && p.kind() == "folder" && p.label() == "${root}/offsite/"
+        let base = "web_1700000000.tar.gz"
+        let small = "web_1700000100~1700000000.tar.gz"
+        let small_ok = ddd.changes.base_in_name(small) == base
+        std.sys.write_text("${root}/backups/${base}", "the whole of it")?
+        ddd.posix.set_mtime("${root}/backups/${base}", 1700000000u64)
+
+        // Up, under its name only when all of it is there
+        let roots = tls.TrustStore.new()
+        let m = ddd.offsite.Memory {}
+        let now = ddd.posix.now_epoch_secs()
+        ddd.offsite.look(p, roots, mut m, now)
+        assert m.error.is_empty() && m.copies.is_empty()
+        let items = ddd.orchestrator.list_backup_archives("${root}/backups")
+        assert ddd.offsite.waiting(items, m, []).len() == 1u64
+        for _ in 0u64..3u64 { if !m.has(base, 15u64) { ddd.offsite.advance(p, roots, mut m, items[0u64], now) { (_: u64) -> bool => true } } }
+        assert m.has(base, 15u64) && m.error.is_empty()
+        assert std.sys.Fs.read_text("${root}/offsite/${base}")? == "the whole of it"
+        assert std.sys.Fs.stat("${root}/offsite/${base}")?.modified.ns == 1700000000000000000i64
+        assert !std.sys.Fs.exists("${root}/offsite/${base}.uploading")?
+
+        // What is there is never replaced.
+        std.sys.write_text("${root}/other", "something else")?
+        assert ddd.folder_offsite.upload(p, "${root}/other", base, { (_: u64) -> bool => true }).why.is_empty()
+        assert std.sys.Fs.read_text("${root}/offsite/${base}")? == "the whole of it" && !std.sys.Fs.exists("${root}/offsite/${base}.uploading")?
+        // Stopped: nothing is left of it.
+        assert ddd.folder_offsite.upload(p, "${root}/other", "x_1700000000.tar.gz", { (_: u64) -> bool => false }).why == "stopped"
+        assert std.sys.Fs.list("${root}/offsite")?.len() == 2u64
+
+        // Settings beside them, and files that are none of DDD's
+        assert ddd.folder_offsite.send_text(p, "ddd-config_1700000000.json", "{}").is_empty()
+        std.sys.write_text("${root}/offsite/holiday.jpg", "x")?
+        std.sys.Fs.symlink("${root}/other", "${root}/offsite/link_1700000000.tar.gz")?
+        let l = ddd.folder_offsite.list(p)
+        assert l.error.is_empty() && l.copies.len() == 1u64 && l.configs.len() == 1u64
+        let (configs, _) = ddd.offsite.list_configs(p)
+        assert configs.len() == 1u64 && ddd.offsite.read_config(p, configs[0u64].name) is .Ok(_)
+
+        // Back, with the one it builds on
+        std.sys.Fs.remove("${root}/backups/${base}")?
+        std.sys.write_text("${root}/offsite/${small}", "less")?
+        let (got, err) = ddd.offsite.bring_back(p, c.dirs(), small, yes)
+        assert err.is_empty() && small_ok && got == [base.clone(), small.clone()].to_vec()
+        assert std.sys.Fs.read_text("${root}/backups/${base}")? == "the whole of it" && std.sys.Fs.read_text("${root}/backups/${small}")? == "less"
+        assert std.sys.Fs.list("${root}/staging")?.is_empty()
+        assert std.sys.Fs.read_text("${root}/data/.ddd/${ddd.state.BROUGHT_BACK}")?.contains(base)
+        assert !ddd.offsite.bring_back(p, c.dirs(), base, yes).1.is_empty()
+
+        // Gone, also when somebody else was faster
+        ddd.offsite.look(p, roots, mut m, now)
+        assert ddd.offsite.delete_copy(p, roots, mut m, base, now).is_empty() && !std.sys.Fs.exists("${root}/offsite/${base}")?
+        assert ddd.folder_offsite.remove(p, base).status == 404u64
+
+        // The drive is not mounted: nothing goes to the computer's own disk, and once it is back all goes on.
+        std.sys.Fs.remove("${root}/offsite/${ddd.mount_guard.MARKER}")?
+        let before = std.sys.Fs.list("${root}/offsite")?.len()
+        assert ddd.folder_offsite.list(p).error.contains(ddd.mount_guard.MARKER)
+        assert !ddd.folder_offsite.upload(p, "${root}/other", "y_1700000000.tar.gz", { (_: u64) -> bool => true }).why.is_empty()
+        assert !ddd.folder_offsite.send_text(p, "ddd-config_1700000001.json", "{}").is_empty() && !ddd.folder_offsite.remove(p, small).error.is_empty()
+        assert std.sys.Fs.list("${root}/offsite")?.len() == before
+        std.sys.write_text("${root}/offsite/${ddd.mount_guard.MARKER}", "")?
+        assert ddd.folder_offsite.upload(p, "${root}/other", "y_1700000000.tar.gz", { (_: u64) -> bool => true }).why.is_empty()
+    }
+}
+
+test "a_copy_belongs_on_another_drive" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_offsite_overlap")?
+        defer std.r#test.TempDir.close(move dir)?
+        let c = split_at(dir.path())
+        assert ddd.folder_offsite.place_of(c).error.is_empty()
+        for own in ["data", "staging", "backups", "data/x", ""] {
+            let bad = c.clone()
+            bad.offsite_dir = if own.is_empty() { dir.path() } else { "${dir.path()}/${own}" }
+            let p = ddd.folder_offsite.place_of(bad)
+            assert p.is_set && !p.usable() && p.error.contains("overlap")
+        }
+        // Another path to the same folder of the computer
+        c.backup_mount_type = "bind"
+        c.backup_mount_source = "/mnt/disk/ddd"
+        c.offsite_mount_type = "bind"
+        for (source, ok) in [("/mnt/disk/ddd", false), ("/mnt/disk/ddd/copies", false), ("/mnt/disk", false), ("/mnt/usb", true)] {
+            c.offsite_mount_source = source.clone()
+            assert ddd.folder_offsite.place_of(c).usable() == ok
+        }
+        c.offsite_dir = "copies"
+        assert !ddd.folder_offsite.place_of(c).usable()
+        c.offsite_dir = ""
+        assert !ddd.folder_offsite.place_of(c).is_set
     }
 }

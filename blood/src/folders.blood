@@ -150,10 +150,10 @@ pub fn probe_volumes(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n
 fn probe_in(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, binds: Vec<str>, paths: Vec<str>) -> Vec<ddd.worker.PathState> needs { std.sys.Net, std.sys.Fs } {
     let out = Vec.new<ddd.worker.PathState>()
     if paths.is_empty() { return out }
-    let job = "${ddd.state.ensure_meta_dir(self_cfg.backup_dir)}/probe_${std.perf.now_ns()}.json"
+    let job = "${self_cfg.staging()}/.staging_probe_${std.perf.now_ns()}.json"
     if !ddd.orchestrator.write_file(job, std.json.encode(paths)) { return out }
     let body = std.bytes.Bytes.with_capacity(1024u64)
-    let all = [ddd.orchestrator.build_backup_mount_entry(self_cfg)].to_vec()
+    let all = ddd.orchestrator.build_worker_mounts(self_cfg, "", "rw", "")
     for b in binds { all.push(b.clone()) }
     ddd.orchestrator.push_worker_container(mut body, self_cfg, "probe", job, "host folders", all, [], "", "fast", "")
     let (id, _) = ddd.docker_api.create_container_checked(sock_path, "ddd-worker-probe-${std.perf.now_ns()}", try { body.to_str()? } catch { _ => "{}" })
@@ -203,7 +203,7 @@ pub struct Goal {
 /// The folders that `leads_astray` has to know about, besides those of the goals.
 fn own_places(self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<str> {
     let out = [docker_folder(self_cfg)].to_vec()
-    if !own_folder(self_cfg).is_empty() { out.push(own_folder(self_cfg)) }
+    for own in own_folders(self_cfg) { if !out.contains(own) { out.push(own.clone()) } }
     out
 }
 
@@ -213,7 +213,10 @@ pub fn leads_astray(self_cfg: ddd.docker_api.SelfMountConfig, states: Vec<ddd.wo
     let real = real_of(states, g.folder)
     let cfg = self_cfg.clone()
     cfg.docker_root = real_of(states, docker_folder(self_cfg))
-    if !own_folder(self_cfg).is_empty() { cfg.backup_mount_source = real_of(states, own_folder(self_cfg)) }
+    if cfg.backup_mount_type == "bind" { cfg.backup_mount_source = real_of(states, on_host(cfg.backup_mount_source)) }
+    if cfg.data_mount_type == "bind" { cfg.data_mount_source = real_of(states, on_host(cfg.data_mount_source)) }
+    if cfg.staging_mount_type == "bind" { cfg.staging_mount_source = real_of(states, on_host(cfg.staging_mount_source)) }
+    if cfg.offsite_mount_type == "bind" { cfg.offsite_mount_source = real_of(states, on_host(cfg.offsite_mount_source)) }
     if !no_go(cfg, if g.below.is_empty() { real.clone() } else { "${real}/${g.below}" }, g.whole) { return "" }
     "Security error: refusing to write into ${shown(g.folder)}, which leads to ${shown(real)} on this host"
 }
@@ -269,17 +272,29 @@ pub fn still_free(busy: Vec<InUse>, hosts: Vec<str>, vacant: Vec<str>, own: Vec<
     ""
 }
 
-/// Where the backup folder is on the host, empty when it is a volume.
-fn own_folder(self_cfg: ddd.docker_api.SelfMountConfig) -> str {
-    if self_cfg.backup_mount_type == "bind" { ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(self_cfg.backup_mount_source)) } else { "" }
+fn on_host(source: str) -> str { ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(source)) }
+
+/// Where DDD's own folders are on the host: with what it knows, what it is making, the backups and their copies. Volumes
+/// are not among them.
+pub fn own_folders(self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<str> {
+    let out = Vec.new<str>()
+    for m in self_cfg.own_mounts() {
+        if m.kind != "bind" { continue }
+        // A drive for copies can be one of many below the folder that is mounted. The others belong to somebody else.
+        let at = if m.what == "offsite" { m.on_host() } else { on_host(m.source) }
+        if !at.is_empty() && !out.contains(at) { out.push(at) }
+    }
+    out
 }
 
-/// Would writing to this host path reach DDD's own backup folder? It holds commands that DDD runs, so nothing from an
-/// archive may get there. `whole`: also when the backup folder is somewhere below the path.
-pub fn meets_own(self_cfg: ddd.docker_api.SelfMountConfig, host: str, whole: bool) -> bool {
-    let own = own_folder(self_cfg)
-    !own.is_empty() && (ddd.posix.is_within(host, own) || (whole && ddd.posix.is_within(own, host)))
+/// Which of DDD's own folders writing to this host path would reach, empty when none. One of them holds commands that DDD
+/// runs, so nothing from an archive may get there. `whole`: also when the folder is somewhere below the path.
+pub fn own_folder_met(self_cfg: ddd.docker_api.SelfMountConfig, host: str, whole: bool) -> str {
+    for own in own_folders(self_cfg) { if ddd.posix.is_within(host, own) || (whole && ddd.posix.is_within(own, host)) { return own.clone() } }
+    ""
 }
+
+pub fn meets_own(self_cfg: ddd.docker_api.SelfMountConfig, host: str, whole: bool) -> bool { !own_folder_met(self_cfg, host, whole).is_empty() }
 
 fn docker_folder(self_cfg: ddd.docker_api.SelfMountConfig) -> str {
     if self_cfg.docker_root.is_empty() { "/var/lib/docker" } else { ddd.posix.plain_path(self_cfg.docker_root) }
@@ -354,7 +369,7 @@ pub fn check(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, planned: 
             if ddd.posix.is_within(host, DRIVES) { used_as_is.push(p.clone()) }
             continue
         }
-        if meets_own(self_cfg, host, !p.is_file) { return "${shown(host)} and DDD's backup folder ${shown(own_folder(self_cfg))} overlap. Choose another folder for ${p.destination}" }
+        if meets_own(self_cfg, host, !p.is_file) { return "${shown(host)} and DDD's own folder ${shown(own_folder_met(self_cfg, host, !p.is_file))} overlap. Choose another folder for ${p.destination}" }
         if no_go(self_cfg, host, !p.is_file) { return "Security error: refusing to write into ${shown(host)}" }
         for f in filled {
             if f.place.host == host && f.source != p.source {
