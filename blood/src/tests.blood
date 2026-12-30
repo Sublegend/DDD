@@ -8351,6 +8351,32 @@ test "archives_from_before_are_found_and_only_renamed_by_themselves" {
     }
 }
 
+test "notes_of_archives_that_wait_to_be_moved_are_kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_leftover_notes")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let d = ddd.storage.Dirs { data: "${root}/data", staging: "${root}/data/staging", backup: "${root}/nas" }
+        for f in ["data", "nas"] { std.sys.Fs.make_dir_all("${root}/${f}")? }
+        let (new, first, second, gone) = ("web_1700000009.tar.gz", "web_1700000000.tar.gz", "db_1700000001.tar.gz", "old_1600000000.tar.gz")
+        std.sys.write_text("${root}/nas/${new}", "n")?
+        std.sys.write_text("${root}/data/${first}", "a")?
+        let notes = Map.new<str, str>()
+        for n in [new.clone(), first.clone(), second.clone(), gone.clone()] { notes.insert(n.clone(), "job1") }
+        // There need not be a `/data/backups`.
+        assert ddd.state.save_made_by(d, notes)
+        let text = std.sys.Fs.read_text("${root}/data/.ddd/made_by.json")?
+        assert text.contains(new) && text.contains(first) && !text.contains(second) && !text.contains(gone)
+        std.sys.Fs.make_dir_all("${root}/data/backups")?
+        std.sys.write_text("${root}/data/backups/${second}", "b")?
+        assert ddd.state.save_made_by(d, notes) && ddd.state.save_checks(d, notes) && ddd.state.save_scopes(d, notes) && ddd.state.save_brought_back(d, notes)
+        for f in ["made_by.json", "checks.json", "scopes.json", "brought_back.json"] {
+            let kept = std.sys.Fs.read_text("${root}/data/.ddd/${f}")?
+            assert kept.contains(new) && kept.contains(first) && kept.contains(second) && !kept.contains(gone)
+        }
+    }
+}
+
 test "a_list_of_archives_is_kept_until_something_changes" {
     let l = ddd.storage.Listed {}
     let items = [test_archive("web_1700000000.tar.gz", 5u64)].to_vec()

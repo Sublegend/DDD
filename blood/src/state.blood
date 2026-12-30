@@ -899,8 +899,16 @@ fn save_archive_notes(dirs: ddd.storage.Dirs, file: str, scopes: Map<str, str>) 
             any = any || ddd.posix.is_archive_name(e.name)
             present.insert(e.name.clone())
         }
-        // Archives from before there was a folder for them.
-        if dirs.is_split() { for e in std.sys.Fs.list(dirs.data)? { present.insert(e.name.clone()) } }
+        // Archives that wait to be moved, see `storage.leftovers`
+        if dirs.is_split() {
+            for e in std.sys.Fs.list(dirs.data)? { present.insert(e.name.clone()) }
+            let older = "${dirs.data}/backups"
+            if dirs.backup != older {
+                // Only one that is not there has none. After any other error nobody knows, and all notes stay.
+                let there = try { std.sys.Fs.lstat(older)?; true } catch { std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { false } else { any = false; false } }
+                if there { for e in std.sys.Fs.list(older)? { present.insert(e.name.clone()) } }
+            }
+        }
         // A folder of its own without any archive may be one whose drive is not mounted.
         any
     } catch {
