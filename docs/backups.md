@@ -130,7 +130,7 @@ For apps that need to enter maintenance mode or flush state before copying (such
 
 - Both run inside the container via `sh` (like `docker exec`), so the container must have a shell.
 - If the **before** command fails, no backup is taken and the error is reported.
-- The **after** command always runs — as soon as copying finishes, when a backup fails, when you cancel a job, and even on DDD's next startup if DDD crashed in between (tracked under `/backups/.ddd/hooks/`).
+- The **after** command always runs — as soon as copying finishes, when a backup fails, when you cancel a job, and even on DDD's next startup if DDD crashed in between (tracked under `.ddd/hooks/` in `/data`).
 - If the **after** command could not even be started (Docker is restarting, or the container is not running yet), it stays owed and DDD keeps trying for as long as the container exists.
 - If the **after** command fails, the archive is still kept, but the job is marked incomplete so you know the app may still be in maintenance mode.
 - Default timeout is 5 minutes (adjustable per container).
@@ -148,6 +148,7 @@ For apps that need to enter maintenance mode or flush state before copying (such
 - **Containers always come back:** If Docker cannot resume a container after its backup (its port was taken, for example), the job is marked incomplete, you are notified, and DDD keeps trying until the container runs again.
 - **Containers started with `--rm`** are paused even if you chose **Stop**, because Docker would delete them.
 - **Cancel anytime:** Stopping a running backup unpauses/restarts any affected container and removes partial `.tmp` files.
+- **Only finished archives reach the backup folder:** DDD writes and checks each archive in the work folder (`/staging` or `/data/staging`), then delivers it: a plain rename on the same disk, otherwise a copy that is flushed to disk before it gets its name. Existing files are never replaced. See [Storage Layout](getting-started.md#storage-layout).
 - **Processor load:** Under **Settings**, choose **Gentle**, **Auto** (default: uses idle CPU and yields to other containers), or **Fast**.
 - **Secrets scrubbing (`--no-secrets`):** Config-only or shareable backups can omit passwords from env vars, commands, health checks, labels, and URLs. For disaster recovery, keep secrets in and enable [`age` encryption](encryption-and-offsite.md) instead.
 

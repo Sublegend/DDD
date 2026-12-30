@@ -50,7 +50,7 @@ docker run -d \
   --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -v ddd-backups:/backups \
+  -v ddd-data:/data \
   ghcr.io/sublegend/ddd:v0.1
 ```
 
@@ -92,10 +92,13 @@ services:
       # DDD_ENCRYPTION_KEY: "AGE-SECRET-KEY-1..."
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ddd-backups:/backups
+      - ddd-data:/data                 # everything DDD keeps: settings, work files and archives
+      # - /mnt/nas/ddd:/backups        # optional: archives on a NAS or another drive
+      # - /mnt/ssd/ddd:/staging        # optional: work files on a fast local disk
+      # - /mnt/usb/ddd:/offsite        # optional: a second copy of every archive on another drive
 
 volumes:
-  ddd-backups:
+  ddd-data:
 ```
 
 ```bash
@@ -114,7 +117,7 @@ docker compose up -d
 flowchart LR
     A["Docker Containers & Stacks<br/>(DBs, Volumes, Bind Mounts, Compose)"] --> B["Ephemeral Sister Worker<br/>(same /ddd image)"]
     B --> C["Streaming .tar.gz + SHA-256<br/>(+ optional age encryption)"]
-    C --> D["/backups + Offsite<br/>(S3 / WebDAV)"]
+    C --> D["/data or /backups + Offsite<br/>(S3 / WebDAV / another drive)"]
     D --> E["Monthly Verify,<br/>Restore Drills & Guided Restore"]
 ```
 
@@ -182,7 +185,7 @@ Live dumps for Postgres, MySQL & MariaDB; brief pause for SQLite & Redis; clean 
 Pre-flight conflict checks, Compose + Data export or direct/sandbox restore with `UID:GID` preserved, all-or-nothing stack rollback, and `--app-folder` relocation. [Details →](docs/restore.md)
 
 **`age` Encryption & Offsite Copies**
-Encrypt before hitting disk using standard `age` (decryptable without DDD). Mirror to S3 (with Object Lock) or WebDAV. [Details →](docs/encryption-and-offsite.md)
+Encrypt before hitting disk using standard `age` (decryptable without DDD). Mirror to S3 (with Object Lock), WebDAV, or another drive mounted at `/offsite`. [Details →](docs/encryption-and-offsite.md)
 
 **Single-File Browse & Restore**
 Search any archive (including encrypted, incremental, and stack bundles) and restore individual files without stopping the app. [Details →](docs/restore.md#browsing--restoring-single-files)
@@ -252,7 +255,7 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 | [Getting Started & Configuration](docs/getting-started.md) | Deployment, updating, Web UI views, mount-marker guard, Windows + NAS, environment variables |
 | [Backups, Databases & Hooks](docs/backups.md) | Settings vs jobs vs one-off backups, DB strategies, incremental backups, saved images, exclusions, hooks, jobs & retention |
 | [Guided Restore & Moving Hosts](docs/restore.md) | Restore Wizard, Mode A/B, stack rollback, single-file restore, CIFS/NFS, `--app-folder` |
-| [Encryption & Offsite Copies](docs/encryption-and-offsite.md) | `age` keys & rotation, standalone decryption, S3 Object Lock, WebDAV |
+| [Encryption & Offsite Copies](docs/encryption-and-offsite.md) | `age` keys & rotation, standalone decryption, S3 Object Lock, WebDAV, another drive |
 | [CLI, REST API & MCP Integration](docs/cli-and-mcp.md) | `/ddd` commands, setup from the command line, Bearer tokens, `?wait=true`, `/llms.txt` & `ddd llms`, MCP tools |
 | [Monitoring, Checks & Metrics](docs/monitoring.md) | Notifications, heartbeats, monthly checks, restore drills, Prometheus `/metrics` |
 | [Known Limits & Caveats](docs/known-limits.md) | Tested providers/DBs, platform & filesystem limits, security boundaries |

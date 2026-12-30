@@ -27,6 +27,7 @@ services:
       # DDD_WEBDAV_URL: "https://cloud.example.com/remote.php/dav/files/user/backups/nas"
       # DDD_WEBDAV_USER: "user"
       # DDD_WEBDAV_PASSWORD: "..."
+      # Or to another drive, such as a USB disk: mount it at /offsite below. Only one of the three can be used.
       # Backups on a NAS (see the volume at the end): write nothing unless the drive holds a file .ddd-mount-ok, which you create once:
       # DDD_REQUIRE_MOUNT_MARKER: "1"
       # Uncomment to enable signed-cookie Web UI authentication:
@@ -37,10 +38,17 @@ services:
       # DDD_WORKER_MEM_LIMIT: "1g" # per-worker memory cap (default: 512m)
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ddd-backups:/backups
+      # Everything DDD keeps: its settings, work files, and the archives in /data/backups.
+      - ddd-data:/data
+      # Each of these is optional, and DDD finds it by itself:
+      # - /mnt/nas/ddd:/backups      # archives on a NAS or another drive
+      # - /mnt/ssd/ddd:/staging      # work files on a fast local disk (default: /data/staging)
+      # - /mnt/usb/ddd:/offsite      # a second copy of every archive on another drive
+      # Updating from v0.1.3 or older? "ddd-backups:/backups" alone works as before. Or keep that line and add
+      # "ddd-data:/data" next to it: DDD then takes its settings over. See docs/getting-started.md.
 
 volumes:
-  ddd-backups:
+  ddd-data:
   # Backups on a NAS (SMB/CIFS), also with Docker Desktop on Windows, where a mapped network drive such as D:\ does not work.
   # Uncomment this and use ddd-nas:/backups above:
   # ddd-nas:

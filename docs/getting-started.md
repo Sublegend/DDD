@@ -14,7 +14,7 @@ docker run -d \
   --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -v ddd-backups:/backups \
+  -v ddd-data:/data \
   ghcr.io/sublegend/ddd:v0.1
 ```
 
@@ -41,17 +41,47 @@ services:
       # DDD_ENCRYPTION_KEY: "AGE-SECRET-KEY-1..."
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ddd-backups:/backups
+      - ddd-data:/data                 # everything DDD keeps: settings, work files and archives
+      # - /mnt/nas/ddd:/backups        # optional: archives on a NAS or another drive
+      # - /mnt/ssd/ddd:/staging        # optional: work files on a fast local disk
+      # - /mnt/usb/ddd:/offsite        # optional: a second copy of every archive on another drive
 
 volumes:
-  ddd-backups:
+  ddd-data:
 ```
 
 ```bash
 docker compose up -d
 ```
 
-On boot, `/ddd serve` inspects its own container (found via `/proc/self/mountinfo`, falling back to its hostname) to auto-discover its own image and the host path or Docker volume mounted at `/backups`. It passes that exact mount to ephemeral sister workers automatically and cleans up any orphaned `ddd-worker-*` containers or stale `.tmp` files.
+On boot, `/ddd serve` inspects its own container (found via `/proc/self/mountinfo`, falling back to its hostname) to auto-discover its own image and the host paths or Docker volumes mounted at `/data`, `/staging`, `/backups`, and `/offsite`. It passes exactly the mounts a job needs to its ephemeral sister workers and cleans up any orphaned `ddd-worker-*` containers, stale work files, or `.tmp` files.
+
+---
+
+## Storage Layout
+
+One volume at `/data` is all DDD needs. Mount more folders to spread the work over your disks; DDD finds them by itself:
+
+| Folder | Holds | Good place |
+|---|---|---|
+| `/data` | Jobs, settings, history, and indexes (`.ddd/`) | Local disk or SSD |
+| `/staging` *(optional)* | Archives while they are written and checked, and database dumps | Fast local disk with room for your largest backup |
+| `/backups` *(optional)* | Finished archives | NAS or large disk |
+| `/offsite` *(optional)* | A second copy of every archive ([details](encryption-and-offsite.md#option-3-another-drive-offsite)) | USB disk or second NAS |
+
+| You mount | Settings (`.ddd/`) | Work files | Archives |
+|---|---|---|---|
+| `/data` | `/data` | `/data/staging` | `/data/backups` |
+| `/data` + `/backups` | `/data` | `/data/staging` | `/backups` |
+| `/data` + `/staging` + `/backups` | `/data` | `/staging` | `/backups` |
+| `/backups` only (as before v0.1.4) | `/backups` | `/backups` | `/backups` |
+| `/staging` + `/backups` | `/backups` | `/staging` | `/backups` |
+
+- **A NAS only ever gets finished archives.** DDD writes and checks each one in the work folder, then copies it over under a `.tmp` name, flushes it to disk, and gives it its real name last. It never replaces a file.
+- **Each folder is watched on its own.** If `/backups` goes missing while `/data` is fine, the Web UI, jobs, and settings keep working; backups and restores are refused until the drive is back.
+- **Copy of your settings:** With archives in a folder of their own, DDD keeps `ddd-config.json` (or `.json.age` with encryption) next to them, so that the drive alone is enough to rebuild. Without encryption, secrets are left out.
+- DDD never backs up any of its own folders and never restores into them.
+- `DDD_DATA_DIR`, `DDD_STAGING_DIR`, `DDD_BACKUP_DIR`, and `DDD_OFFSITE_DIR` override the detected folders. With only `DDD_BACKUP_DIR` set, everything stays in that one folder.
 
 ---
 
@@ -68,9 +98,19 @@ docker compose up -d
 
 With `docker run`: `docker pull ghcr.io/sublegend/ddd:v0.1`, then `docker rm -f ddd`, and start it again with the same command as before.
 
-- Backups, jobs, and settings live in the `/backups` volume or folder and stay. Do not remove it (`docker compose down -v` would).
+- Backups, jobs, and settings live in the volumes or folders you mounted and stay. Do not remove them (`docker compose down -v` would).
 - `v0.1` follows every `0.1.x` release. To stay on one version, use its full tag, such as `v0.1.1`.
 - **Standalone binaries & verification:** Each GitHub Release also attaches static `ddd-linux-amd64` / `ddd-linux-arm64` binaries, `SHA256SUMS.txt`, and GitHub build provenance attestations. Verify checksums with `sha256sum -c --ignore-missing SHA256SUMS.txt`, or verify provenance with `gh attestation verify ddd-linux-amd64 -R Sublegend/DDD` (or `gh attestation verify oci://ghcr.io/sublegend/ddd:v0.1 -R Sublegend/DDD`).
+
+### From v0.1.3 or Older: `/backups` or `/data`
+
+**You don't have to change anything.** With only `/backups` mounted, DDD keeps everything there, exactly as before. To use the new layout, pick one:
+
+- **Settings apart from the archives** (for backups on a NAS): keep `/backups` and add `- ddd-data:/data`. At the first start DDD copies its settings to `/data` and renames the old folder to `/backups/.ddd.migrated`. Archives stay where they are.
+- **Everything in one place:** mount the same volume at `/data` instead (`- ddd-backups:/data`). DDD moves the archives into `/data/backups`, which takes no time or space, as they stay on the same disk.
+- **From `/data` to a separate `/backups` later:** archives still in `/data/backups` are never moved without asking, because that can take hours. The Web UI shows how many there are and offers to move them (or `POST /api/storage/move-leftovers`).
+
+To go back to an older version after the settings moved, stop DDD, rename `.ddd.migrated` to `.ddd`, and remove the `/data` mount. Jobs and settings you changed since are not in it.
 
 ---
 
@@ -85,10 +125,10 @@ With `docker run`: `docker pull ghcr.io/sublegend/ddd:v0.1`, then `docker rm -f 
 
 ## Network Drive Mount Guard
 
-If `/backups` is a bind mount to a NAS or external drive, a missing mount can otherwise silently fill the host's root disk:
+If `/backups` (or `/data`, `/staging`, `/offsite`) is a bind mount to a NAS or external drive, a missing mount can otherwise silently fill the host's root disk:
 
-- DDD creates a marker file `.ddd-mount-ok` in `/backups` and refuses to write backups or state if that marker disappears. The dashboard and `/api/health` (`backups_ok: false`) report the missing mount immediately.
-- **Fresh container protection:** A brand-new container does not remember the previous container's backup folder. Set `DDD_REQUIRE_MOUNT_MARKER=1` and create the marker once on the mounted drive (`touch /mnt/nas/backups/.ddd-mount-ok`) so even a newly created DDD container refuses to write if the drive is unmounted at startup.
+- DDD creates a marker file `.ddd-mount-ok` in each mounted folder and refuses to write to a folder whose marker disappears. The dashboard and `/api/health` (`backups_ok: false`) report the missing mount immediately.
+- **Fresh container protection:** A brand-new container does not remember the previous container's folders. Set `DDD_REQUIRE_MOUNT_MARKER=1` and create the marker once on each mounted drive (`touch /mnt/nas/backups/.ddd-mount-ok`) so even a newly created DDD container refuses to write if the drive is unmounted at startup.
 - If a drive is unmounted *while* DDD is running, DDD itself still sees the old mount namespace while worker backups fail with an explanation — remount the drive and restart DDD.
 
 ### Windows Docker Desktop + NAS (SMB/CIFS)
@@ -102,9 +142,11 @@ services:
       DDD_REQUIRE_MOUNT_MARKER: "1" # refuse to write unless the NAS is really there
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - ddd-data:/data
       - ddd-nas:/backups
 
 volumes:
+  ddd-data:
   ddd-nas:
     driver: local
     driver_opts:
@@ -113,6 +155,7 @@ volumes:
       o: "username=ddd,password=change-me,vers=3.0,uid=0,gid=0"
 ```
 
+- `DDD_REQUIRE_MOUNT_MARKER` asks for the marker in every mounted folder. Create it once in `ddd-data`: `docker run --rm --volumes-from ddd alpine touch /data/.ddd-mount-ok`.
 - Create the marker once in that NAS folder, e.g. in PowerShell: `New-Item \\192.168.1.10\backups\ddd\.ddd-mount-ok`. Until it exists, DDD writes no backups and reports the missing mount.
 - DDD auto-discovers the volume mounted at `/backups` and passes it to its sister workers, so `DDD_BACKUP_SOURCE` isn't needed.
 - Docker keeps a volume's options once it is created. To change the address or password, remove the DDD container and the volume (`docker volume rm`), then start again; files on the NAS are not touched.
@@ -126,7 +169,7 @@ Zero Node/npm build pipeline and zero external CDN assets — embedded directly 
 1. **Stacks & Containers** — Live list sorted by name, collapsible Compose stacks, search and state filters, database/volume/last-backup badges, quiesce mode selector, per-container settings, and one-click **Backup Now** / **Backup Full Stack**.
 2. **Backups** — Archive catalog grouped by the job that created each archive and sortable by size and age, with SHA-256 verification badges, Golden Record & file-tree inspector (search, single-file download, targeted restore), streaming download, delete, and **Restore** launcher.
 3. **Restore Wizard** — Step-by-step **Inspect → Pre-Flight → Mode A / Mode B → Live Output** with downloadable `docker-compose.yml` and `.env`.
-4. **Jobs** — Backup schedules using intervals (`30m`, `6h`, `24h`, `7d`) or 5-field cron (`0 3 * * *`), retention rules (keep newest N or GFS daily/weekly/monthly/yearly), folder exclusions, next run, last good backup, pause, and edit (stored atomically in `/backups/.ddd/`).
+4. **Jobs** — Backup schedules using intervals (`30m`, `6h`, `24h`, `7d`) or 5-field cron (`0 3 * * *`), retention rules (keep newest N or GFS daily/weekly/monthly/yearly), folder exclusions, next run, last good backup, pause, and edit (stored atomically in `/data/.ddd/`).
 5. **Settings** — Notifications, load profile (Gentle / Auto / Fast), regular checks & restore drills, offsite storage status, move/rebuild config export/import, disk usage, live memory metrics, and job history.
 
 ---
@@ -136,13 +179,16 @@ Zero Node/npm build pipeline and zero external CDN assets — embedded directly 
 | Variable | Default | Description |
 |---|---|---|
 | `DDD_PORT` | `8080` | HTTP, Web UI, metrics, and MCP listen port |
-| `DDD_BACKUP_DIR` | `/backups` | Directory where archives and `.ddd/` state are stored |
+| `DDD_DATA_DIR` | *(auto)* | Folder for `.ddd/` state: `/data` if mounted, else the backup folder |
+| `DDD_STAGING_DIR` | *(auto)* | Folder for work files: `/staging` if mounted, else `/data/staging`, else the backup folder |
+| `DDD_BACKUP_DIR` | *(auto)* | Folder for archives: `/backups` if mounted, else `/data/backups`. Set alone, it holds everything |
+| `DDD_OFFSITE_DIR` | *(auto)* | Folder on another drive for a second copy of every archive: `/offsite` if mounted |
 | `DOCKER_SOCK` | `/var/run/docker.sock` | Docker Engine Unix socket path |
 | `DDD_PASSWORD` | *(unset)* | Optional browser login password (`HttpOnly; SameSite=Strict` cookie + CSRF + rate limit) |
 | `DDD_API_TOKEN` | *(unset)* | Optional full-access Bearer token for REST API and `/mcp` |
 | `DDD_READONLY_TOKEN` | *(unset)* | Optional read-only Bearer token (`403` on mutating REST/MCP calls; also ideal for `/metrics`) |
 | `DDD_ALLOWED_HOSTS` | *(unset)* | Comma-separated hostnames allowed when running without `DDD_PASSWORD` |
-| `DDD_REQUIRE_MOUNT_MARKER` | *(unset)* | Set to `1` on network drives so DDD only writes while `.ddd-mount-ok` exists in `/backups` |
+| `DDD_REQUIRE_MOUNT_MARKER` | *(unset)* | Set to `1` on network drives so DDD only writes while `.ddd-mount-ok` exists in each mounted folder |
 | `DDD_ENCRYPTION_KEY` | *(unset)* | `age` secret key (`AGE-SECRET-KEY-1…`) from `docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen` or `age-keygen`. Multi-line: first key encrypts, all keys decrypt |
 | `DDD_ENCRYPTION_PASSPHRASE` | *(unset)* | Encrypt/decrypt with a passphrase when no key is set; alongside a key it only decrypts |
 | `DDD_ENCRYPTION_KEY_FILE`, `DDD_ENCRYPTION_PASSPHRASE_FILE` | *(unset)* | Read the key or passphrase from a file (e.g., a Docker secret) |
@@ -160,7 +206,7 @@ Zero Node/npm build pipeline and zero external CDN assets — embedded directly 
 | `DDD_THREADS` | *(4 compress, 8 I/O)* | Optional thread cap (`1`–`32`) per worker for parallel gzip compression, read-ahead, and size scans |
 | `DDD_STACK_WORKERS` | *(1 / 2 / 3 by load)* | Optional override (`1`–`8`) for how many services in a stack back up concurrently (defaults: `1` Gentle, `2` Auto, `3` Fast) |
 | `DDD_WORKER_IMAGE` | *(auto-discovered)* | Override the image used for sister worker containers |
-| `DDD_BACKUP_SOURCE` | *(auto-discovered)* | Override the host path or Docker volume name mounted at `/backups` in sister workers |
+| `DDD_DATA_SOURCE`, `DDD_STAGING_SOURCE`, `DDD_BACKUP_SOURCE` | *(auto-discovered)* | Override the host path or Docker volume name of each folder that sister workers mount |
 
 ---
 

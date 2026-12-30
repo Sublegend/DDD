@@ -73,13 +73,14 @@ docker exec ddd /ddd schedule run <id>
 
 - Run `/ddd <command> --help` to list all options for a command.
 - Pass `--json` for machine-readable output.
+- `--data-dir`, `--staging-dir`, and `--backup-dir` override the [detected folders](getting-started.md#storage-layout) for one command. `--backup-dir` alone uses that folder for everything.
 - **Exit codes:** `0` = success, `1` = runtime failure, `2` = invalid command line. Unknown or misspelled flags always fail with exit code `2` instead of being silently ignored.
 - Backups, verifications, and restores triggered from the CLI appear in the Web UI job history.
 - **Surviving DDD restarts:** Commands started via `docker exec ddd` stop if the `ddd` container restarts. To run a standalone command independently, launch a one-off container with the same mounts:
   ```bash
   docker run --rm \
     -v /var/run/docker.sock:/var/run/docker.sock \
-    -v ddd-backups:/backups \
+    -v ddd-data:/data \
     ghcr.io/sublegend/ddd:v0.1 backup web
   ```
 
@@ -142,6 +143,12 @@ curl -X POST "http://localhost:8080/api/schedules/<id>/run?wait=true" \
 
 A scheduled job answers `200` with `{ok, job_id, job}` when it is done, `500` with `error` when it failed, was cancelled, or is incomplete, `409` when it is already waiting or running, and `503` when DDD stops first. Without `?wait=true` it answers `202` with the `job_id` at once.
 
+### Storage
+
+- `GET /api/health` (also `GET /api/status`) shows, to those who are logged in, `data_dir`, `staging_dir`, `backup_dir`, and `offsite_dir` with their `…_mount_source`, `…_ok`, and `…_problem`, the free space per disk (`disks`), and `leftovers` (`count`, `bytes`): archives still under `/data` although `/backups` has a mount of its own.
+- `POST /api/storage/move-leftovers` moves those as a background job and answers with its `job_id`. Each archive is copied, flushed, and only then removed from its old place.
+- `GET /api/backups` answers from a list kept for up to a minute; `?refresh=1` reads the folder again.
+
 ---
 
 ## Built-In MCP Server (JSON-RPC 2.0)
@@ -167,7 +174,7 @@ Point any HTTP-capable MCP client at `http://localhost:8080/mcp` with header `Au
 
 ### Tool Safety Tiers
 
-Every MCP invocation is logged to `/backups/.ddd/audit.jsonl`.
+Every MCP invocation is logged to `/data/.ddd/audit.jsonl` (in the backup folder when `/data` is not mounted).
 
 | Tier | Tools | Guardrails |
 |---|---|---|

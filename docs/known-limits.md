@@ -16,7 +16,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 - **Excluded files on restore:** Restoring in place replaces files inside a volume/folder while preserving files that the backup intentionally excluded. `.gitignore` negation patterns (`!`) are not supported.
 - **File names that are not valid UTF-8:** Cannot be stored; the backup counts them as missed. Inside an excluded folder they survive an in-place restore, unless the backup also has files for that same folder, or they lie directly in the top level of the volume or folder. Such a restore is refused and the old contents stay.
 - **Folders that ignore upper and lower case (Windows, macOS, FAT):** Cannot hold both `Makefile` and `makefile`, nor both a folder `App` and a folder `app`. A restore that meets such a pair, or an old file spelled another way that it does not replace as a whole, stops with an error; restore into a Docker volume instead.
-- **System folders:** Host paths belonging to the OS or Docker (`/`, `/proc`, `/sys`, `/dev`, `/run`, `/lib/modules`, Docker's own data directory, and DDD's `/backups`) are never copied. Restores never write into system folders (such as `/etc`), Docker data, `/backups`, or hidden directories / `bin` under `/root` — even through host symlinks.
+- **System folders:** Host paths belonging to the OS or Docker (`/`, `/proc`, `/sys`, `/dev`, `/run`, `/lib/modules`, Docker's own data directory, and DDD's own `/data`, `/staging`, `/backups`, and `/offsite`) are never copied. Restores never write into system folders (such as `/etc`), Docker data, DDD's own folders, or hidden directories / `bin` under `/root` — even through host symlinks.
 - **Docker Desktop on Windows:** Only Windows drives and Docker volumes persist across restarts; DDD refuses to restore into ephemeral Linux-VM paths. Database data directories from Linux hosts are placed into Docker volumes on Windows so database servers start cleanly.
 - **64-bit ARM (`linux/arm64`):** Backup, encryption, and PostgreSQL restore were verified under emulation, not yet on physical ARM hardware (such as a Raspberry Pi 4/5). 32-bit ARM is not supported.
 - **Memory on large file trees:** Full backups use constant RAM, whereas restores and incremental backups keep ~0.5 KiB per file in memory. Above ~800,000 files in a single container, increase `DDD_WORKER_MEM_LIMIT`.
@@ -48,19 +48,28 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 - **Interrupted restores:** If DDD stops mid-restore, it rolls back or completes the restore on next startup, or within minutes while it is running; if a running container still uses the files, DDD logs which container to stop. If a container has used the volumes or folders since then, or their drive is not mounted, DDD changes nothing: it keeps both the older and the newer files, and the log says how to choose.
 - **Custom volume drivers:** Restored as ordinary Docker volumes unless you pre-create the custom volume beforehand (DDD prints the scrubbed `docker volume create` command).
 - **Sandbox clones:** Host bind mounts and CIFS/NFS network drives become ordinary Docker volumes (unless you specify a folder), and MAC addresses are freshly assigned. (For stopped containers, Docker does not expose MAC addresses during backup.)
-- **Browsing large archives:** Opening an archive's file tree for the first time scans the whole archive (then caches the listing under `/backups/.ddd/browse/`), and downloading a single file briefly requires temp space in `/backups`.
+- **Browsing large archives:** Opening an archive's file tree for the first time scans the whole archive (then caches the listing under `.ddd/browse/`), and downloading a single file briefly requires temp space in the work folder.
+
+## Storage Folders
+
+- **Room for work files:** The work folder needs space for the largest archive, and for a stack its whole bundle. If it is on another disk than the archives, both need that space.
+- **Changed drives while running:** A drive mounted again after DDD started may need a restart of DDD before its container sees it.
+- **One-way settings move:** When `/data` is added next to an older `/backups`, the old settings stay as `/backups/.ddd.migrated` and are not kept up to date. An older DDD version ignores `/data`.
+- **Settings copy:** `ddd-config.json[.age]` next to the archives is written by the running server a few seconds after a change, and only when archives have a folder of their own.
+- **Restored files:** Single files you put back are unpacked next to their destination, not in the work folder, so that they can take their place at once.
 
 ## Offsite Storage
 
 - **S3 testing status:** End-to-end backup + bring-back is tested with **MinIO**. AWS S3, Backblaze B2, and Wasabi completed TLS handshakes without full storage tests; Cloudflare R2 is untested. Test a full upload and bring-back before relying on any provider.
 - **WebDAV testing status:** Tested with **Apache 2.4** (`https://`) and **Nextcloud 35** (`http://`). Hetzner Storage Box, Synology, and others are untested. Only HTTP Basic auth is supported (not Digest). Interrupted WebDAV uploads restart from zero, and reverse proxies may reject large uploads.
+- **Another drive (`/offsite`):** Copies restart from zero when interrupted. DDD checks that the folder is not one of its own, but cannot tell whether it is on another physical disk. A drive that is always connected does not protect against theft, fire, or ransomware.
 - **Uploads:** Run one at a time with no bandwidth cap. Offsite config snapshots accumulate until pruned (keeping the newest 50 made by this DDD when **Mirror local retention** is enabled; snapshots uploaded by v0.1.2 and older are never pruned). Archives deleted by external bucket rules will be re-uploaded while they still exist locally. If DDD is killed in the moment between finishing a backup of a local-only job and recording it, that one archive is treated like a manual backup and is copied offsite.
 - **No SFTP:** Not supported (Blood has no SSH library yet).
 
 ## Security & Concurrency
 
 - **Docker socket:** Grants root-equivalent host control. Protect DDD with `DDD_PASSWORD` / tokens and avoid exposing it to untrusted networks.
-- **Unencrypted archives & temp files:** Without encryption, archives contain container environment variables unless `--no-secrets` is used (which scrubs recognizable secrets best-effort). During a backup, temp dumps/images/settings briefly exist unencrypted in `/backups`, browse indexes in `.ddd/` are unencrypted, and archive/container filenames remain visible. Use disk encryption if the host disk is untrusted.
+- **Unencrypted archives & temp files:** Without encryption, archives contain container environment variables unless `--no-secrets` is used (which scrubs recognizable secrets best-effort). During a backup, temp dumps/images/settings briefly exist unencrypted in the work folder (`/staging`, `/data/staging`, or `/backups`), browse indexes in `.ddd/` are unencrypted, and archive/container filenames remain visible. Use disk encryption if the host disk is untrusted.
 - **Integrity vs authenticity:** Checksums detect corruption, not forgery by someone who can write to `/backups`. Encryption detects tampering, though anyone with the public key can craft new archives.
 - **Concurrency limits:** Restores run one at a time (restore drills do not block them). Up to 6 simultaneous uploads/downloads are allowed; stalled uploads delivering under 64 KiB/min are dropped.
 - **Rate limiting:** Applied per source IP (20 invalid tokens/min triggers a 1-minute cooldown). Behind a reverse proxy, all clients share the proxy's IP.

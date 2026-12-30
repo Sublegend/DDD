@@ -8,7 +8,7 @@ Most Docker backup tools hand you a tarball and leave reconstruction to you. DDD
 
 Every restore follows the same safe sequence (available in both the Web UI and `/ddd restore`):
 
-1. **Select Archive** from `/backups` (or fetch one from offsite storage first).
+1. **Select Archive** from the list (or fetch one from offsite storage first).
 2. **Inspect** — Shows the Golden Record, files, and when every checksum was last compared. An archive that was never checked, has changed, or failed its last check is verified now.
 3. **Pre-Flight Conflict Checks** — Compares the archive against the live Docker host: name collisions, running-container protection, host port collisions, missing networks, OS/architecture mismatch, non-root `UID:GID` notices, missing private images, and whether this is the same Docker host or a new one.
 4. **Execute Restore** in Mode A or Mode B. Every checksum of what is restored is compared first, before any live data changes.
@@ -39,7 +39,7 @@ Every restore follows the same safe sequence (available in both the Web UI and `
 ## Atomic Rollback & Stack All-or-Nothing Restore
 
 - **Existing volumes:** When replacing an existing volume's contents, DDD holds the old data aside until extraction, database dump loading, and container creation succeed. If anything fails before startup, the old contents are restored automatically.
-- **Full stacks:** When a stack restore replaces existing data, DDD stages all services together (`get_ready` → `fill` → `make_container` → commit → `start`). If any service fails before the commit point, the entire stack is rolled back — even after a crash or power cut (DDD finishes or rolls back interrupted restores on its next startup via `/backups/.ddd/restoring/`).
+- **Full stacks:** When a stack restore replaces existing data, DDD stages all services together (`get_ready` → `fill` → `make_container` → commit → `start`). If any service fails before the commit point, the entire stack is rolled back — even after a crash or power cut (DDD finishes or rolls back interrupted restores on its next startup via `.ddd/restoring/`).
 - On a clean host with nothing to replace, services that succeeded stay. Pass `--if-one-fails keep` (or `undo`) to override the default, or to restore a large stack one service at a time when disk space is tight.
 
 ---

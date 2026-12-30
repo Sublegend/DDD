@@ -11,7 +11,7 @@ DDD compiles to a single static musl binary (`/ddd`) packaged directly `FROM scr
 
 - **`/ddd serve`** — HTTP/1.1 + SSE server, embedded dark-mode Web UI (`web_ui.blood`), REST API, Prometheus `/metrics`, MCP JSON-RPC 2.0 server, cron/interval scheduler, retention pruner, regular check/drill runner, and offsite replicator.
 - **`/ddd worker backup|restore|files|verify`** — Ephemeral sister container spawned from DDD's own image so workers never require a second image pull or drift in version.
-- **`/ddd mcp`** — Stdio MCP server (communicating schedule edits to the running server via `/backups/.ddd/asks/`).
+- **`/ddd mcp`** — Stdio MCP server (communicating schedule edits to the running server via `.ddd/asks/` in the data folder).
 - **`/ddd backup|stack|list|verify|restore|containers|settings|schedule|config|health|llms|version|keygen`** — Standalone CLI commands.
 
 ### Source Modules (`blood/src/`)
@@ -20,12 +20,12 @@ DDD compiles to a single static musl binary (`/ddd`) packaged directly `FROM scr
 |---|---|
 | Entry & CLI | `main.blood`, `cli.blood`, `version.blood` |
 | HTTP, UI & MCP | `server.blood`, `auth.blood`, `web_ui.blood`, `mcp.blood`, `metrics.blood` |
-| Docker & POSIX | `docker_api.blood`, `posix.blood`, `mount_guard.blood` |
+| Docker & POSIX | `docker_api.blood`, `posix.blood`, `storage.blood`, `mount_guard.blood` |
 | Archive & Worker | `tar_gzip.blood`, `worker.blood`, `browse.blood`, `patterns.blood`, `changes.blood`, `crypt.blood` |
 | Backup & Orchestration | `orchestrator.blood`, `golden_record.blood`, `databases.blood`, `images.blood`, `hooks.blood` |
 | Restore & Relocation | `restore.blood`, `folders.blood`, `moving.blood`, `netdrives.blood` |
 | State, Config & Care | `state.blood`, `config.blood`, `zones.blood`, `care.blood`, `notify.blood` |
-| Offsite & Outbound TLS | `outbound.blood`, `offsite.blood`, `webdav.blood` |
+| Offsite & Outbound TLS | `outbound.blood`, `offsite.blood`, `webdav.blood`, `folder_offsite.blood` |
 | Tests | `tests.blood` |
 
 ---
