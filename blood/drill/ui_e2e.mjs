@@ -663,6 +663,18 @@ async function main() {
       }
     }
 
+    // Where DDD keeps its things, and a list of backups that can be read again
+    await browser.setViewport(1280, 800, false);
+    await browser.evalJs(`switchView('settings')`);
+    const storage = await browser.evalJs(`document.getElementById('storage').innerText`);
+    check('Settings show each storage folder with its free space', ['Data', 'Staging', 'Backups', '/backups', 'free'].every(t => storage.includes(t)), storage);
+    check('No banner about older backups without any', await browser.evalJs(`document.getElementById('leftovers').hidden`));
+    await browser.evalJs(`switchView('backups')`);
+    await browser.evalJs(`(() => { const was = window.fetch; window.asked = []; window.fetch = (u, ...r) => { asked.push(String(u)); return was(u, ...r); }; })()`);
+    await browser.click('#bRefresh');
+    await waitFor('the list is read again', () => browser.evalJs(`asked.some(u => u.includes('/api/backups?refresh=1'))`), 10000);
+    check('Refresh reads the backup folder again', true);
+
     // 8. Blood mode toggle: artifact strip, 4x8 synth pads, 2D gravity tray, Chaos Levels 1-4, responsive layout, clean return to Calm
     await browser.setViewport(1280, 800, false);
     await browser.evalJs(`switchView('docker')`);
