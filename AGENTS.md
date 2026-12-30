@@ -35,14 +35,17 @@ Verify any JavaScript edit inside `blood/src/web_ui.blood` with `node --check`.
 
 ## Pull Requests & Repo Hygiene
 
-- Only open a PR on explicit request (one request, one PR unless asked to split).
-- PRs are squash-merged using the PR title: use a Conventional Commit title and fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) with the exact checks run.
+- Only open a PR on explicit request.
+- **Scope tightly:** one root cause per `fix` PR; one cohesive subsystem per `feat` PR. If a task uncovers unrelated fixes or separable architectures (e.g., storage layout + a new offsite backend), propose splitting into separate or stacked PRs before opening one.
+- **Branches & history:** use clean conventional branch names (`feat/...`, `fix/...`, `chore/...`), rebase on `main` rather than back-merging `origin/main`, and squash-merge using a plain-language Conventional Commit PR title.
+- Fill out [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) with exact checks run, anything *not* tested, behavior changes/limits, and surface parity across CLI, HTTP API, MCP, `/llms.txt`, and Web UI. Omit raw tool-generated footers.
+- Keep `release/vX.Y.Z` PRs strictly mechanical (version, sizes, changelog) — land any code, CI, or test fixes in separate PRs first.
 - When addressing PR review feedback, verify findings against the source first — fix real issues and briefly explain dismissals.
 - Correct outdated docs in place; most changes need no new doc files. Keep plans, scratch scripts, and PR-only assets (like screenshots) out of the repo.
 
 ## Releasing (Agent Runbook)
 
-1. From `main`, create branch `release/vX.Y.Z` and build both targets (`bash blood/build.sh all`).
+1. Ensure any code, CI, or drill fixes are already merged to `main`. From `main`, create branch `release/vX.Y.Z` and build both targets (`bash blood/build.sh all`).
 2. Run `python3 scripts/prepare-release.py X.Y.Z` — this atomically updates `blood/src/version.blood`, all 6 image/binary size slots in `README.md` and `docs/assets/badge-image.svg`, and scaffolds `## vX.Y.Z` in `CHANGELOG.md`.
 3. Replace the draft `TODO` section in `CHANGELOG.md` with curated user-facing release notes, then verify with `python3 scripts/prepare-release.py --check`.
 4. Open the `release/vX.Y.Z` PR and (optionally) run a `workflow_dispatch` dry run of `.github/workflows/release.yml` on the branch.
