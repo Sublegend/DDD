@@ -18,7 +18,7 @@ docker run -d \
   ghcr.io/sublegend/ddd:v0.1
 ```
 
-Open **`http://localhost:8080`** — all running containers and Compose stacks appear immediately.
+Open **`http://localhost:8080`** and choose a password — all running containers and Compose stacks appear immediately.
 
 ### Option 2: `docker compose`
 
@@ -33,10 +33,10 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "127.0.0.1:8080:8080" # localhost only; set DDD_PASSWORD before exposing to your network
+      - "127.0.0.1:8080:8080" # localhost only; choose a password before exposing to your network
     environment:
       DDD_PORT: "8080"
-      # DDD_PASSWORD: "change-me-to-a-strong-password"
+      # DDD_PASSWORD: "..."            # instead of choosing one at the first visit
       # TZ: "Europe/Berlin"
       # DDD_ENCRYPTION_KEY: "AGE-SECRET-KEY-1..."
     volumes:
@@ -117,8 +117,12 @@ To go back to an older version after the settings moved, stop DDD, rename `.ddd.
 ## Security Defaults
 
 - **Docker socket = root on the host.** By default, bind port `8080` to `127.0.0.1`.
-- **Network exposure:** Before changing `127.0.0.1:8080:8080` to `8080:8080` (or placing DDD behind a reverse proxy), set `DDD_PASSWORD` (for browser login with `HttpOnly; SameSite=Strict` HMAC-SHA256 cookies + Origin/Host CSRF protection) and/or `DDD_API_TOKEN` for automation.
-- **Host allowlist without a password:** When `DDD_PASSWORD` is unset, DDD only answers to IP addresses and local names (`localhost`, `nas`, `nas.local`, …). Add other hostnames via `DDD_ALLOWED_HOSTS`.
+- **Password at the first visit:** The web page asks for a new password (at least 8 characters) when it is first opened. Until then, DDD does nothing for anybody over the network; only `docker exec` works. DDD keeps a salted scrypt hash of it in `.ddd/login.json`. Change it under **Settings → Password**.
+- **Forgot it?** `docker exec ddd /ddd password reset` forgets the password and logs everybody out. The next visit chooses a new one.
+- **Password in the config:** `DDD_PASSWORD` or `DDD_PASSWORD_FILE` wins over the chosen one, and the page does not ask then.
+- **Network exposure:** Choose a password before changing `127.0.0.1:8080:8080` to `8080:8080`. Whoever opens the page first chooses it, so set `DDD_PASSWORD` before the first start on a server that the internet can reach. Logins use `HttpOnly; SameSite=Strict` HMAC-SHA256 cookies with Origin/Host CSRF protection. For automation, set `DDD_API_TOKEN`.
+- **Updating from v0.1.4 or older:** A DDD that ran without a password keeps working without one, and reminds you to choose one.
+- **Host allowlist without a password:** While there is no password, DDD only answers to IP addresses and local names (`localhost`, `nas`, `nas.local`, …). Add other hostnames via `DDD_ALLOWED_HOSTS`.
 - **Rate limiting:** Login attempts and invalid Bearer tokens are rate-limited per client IP (`429` after 20 invalid tokens within a minute). Behind a reverse proxy, all users share the proxy's address. Generate long random tokens (`openssl rand -hex 32`).
 
 ---
@@ -184,10 +188,12 @@ Zero Node/npm build pipeline and zero external CDN assets — embedded directly 
 | `DDD_BACKUP_DIR` | *(auto)* | Folder for archives: `/backups` if mounted, else `/data/backups`. Set alone, it holds everything |
 | `DDD_OFFSITE_DIR` | *(auto)* | Folder on another drive for a second copy of every archive: `/offsite` if mounted |
 | `DOCKER_SOCK` | `/var/run/docker.sock` | Docker Engine Unix socket path |
-| `DDD_PASSWORD` | *(unset)* | Optional browser login password (`HttpOnly; SameSite=Strict` cookie + CSRF + rate limit) |
+| `DDD_PASSWORD` | *(unset)* | Password of the web page. Unset, somebody chooses it at the first visit |
+| `DDD_PASSWORD_FILE` | *(unset)* | Read that password from a file (e.g., a Docker secret) |
+| `DDD_AUTH` | *(unset)* | `off` turns the login off: everybody who can reach the port controls Docker on this computer. Only for a DDD behind a login of its own, such as a proxy. Ignored while a password or token is set |
 | `DDD_API_TOKEN` | *(unset)* | Optional full-access Bearer token for REST API and `/mcp` |
 | `DDD_READONLY_TOKEN` | *(unset)* | Optional read-only Bearer token (`403` on mutating REST/MCP calls; also ideal for `/metrics`) |
-| `DDD_ALLOWED_HOSTS` | *(unset)* | Comma-separated hostnames allowed when running without `DDD_PASSWORD` |
+| `DDD_ALLOWED_HOSTS` | *(unset)* | Comma-separated hostnames allowed while there is no password |
 | `DDD_REQUIRE_MOUNT_MARKER` | *(unset)* | Set to `1` on network drives so DDD only writes while `.ddd-mount-ok` exists in each mounted folder |
 | `DDD_ENCRYPTION_KEY` | *(unset)* | `age` secret key (`AGE-SECRET-KEY-1…`) from `docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen` or `age-keygen`. Multi-line: first key encrypts, all keys decrypt |
 | `DDD_ENCRYPTION_PASSPHRASE` | *(unset)* | Encrypt/decrypt with a passphrase when no key is set; alongside a key it only decrypts |

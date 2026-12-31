@@ -80,6 +80,7 @@ fn knows(cmd: str, flag: str) -> bool {
         else if cmd == "download" { "--all --to" }
         else if cmd == "restore" { "--json --mode --name --service --db --image --folders --replace-folders --replace-volumes --allow-incomplete --if-one-fails --app-folder --app-from --bind --no-start --file --to --overwrite" }
         else if cmd == "config" { "--json --secrets --dry-run --from-offsite" }
+        else if cmd == "password" { "--json" }
         else if cmd == "containers" { "--json --sizes" }
         else if cmd == "settings" { "--json ${SETTINGS_SET}" }
         else if cmd == "schedule" { "--json --no-wait ${SCHEDULE_SET}" }
@@ -229,6 +230,7 @@ pub fn parse(args: Vec<str>) -> Args {
     if a.help { return a }
     let n = a.pos.len()
     if (a.cmd == "serve" || a.cmd == "mcp" || a.cmd == "health" || a.cmd == "llms") && n > 0u64 { a.error = "ddd ${a.cmd} does not know what to do with '${a.pos[0u64]}'" }
+    if a.cmd == "password" && !(n == 0u64 || n == 1u64 && a.pos[0u64] == "reset") { a.error = "Use 'ddd password' or 'ddd password reset'" }
     if a.cmd == "backup" && n != 1u64 { a.error = "Name one container" }
     if a.cmd == "stack" && n == 0u64 { a.error = "Name a stack" }
     if a.cmd == "list" && n > 2u64 { a.error = "Name one archive, and one folder in it" }
@@ -408,6 +410,9 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "llms" {
         return "ddd llms\n\nPrint the guide for AI agents and scripts: how to set DDD up, the REST API and the MCP tools. The same text as GET /llms.txt.\nIt needs no Docker, no backup folder and no login.${shared}"
     }
+    if cmd == "password" {
+        return "ddd password [--json]\nddd password reset [--json]\n\nWhere the password of the web page comes from, or whether somebody still has to choose one.\n\n  reset  forget the password. The web page then asks whoever opens it first for a new one, so open it right away\n\nA password in DDD_PASSWORD or DDD_PASSWORD_FILE comes first and can only be changed there.${shared}"
+    }
     if cmd == "containers" {
         return "ddd containers [<target>] [--sizes] [--json]\n\nThe stacks and containers that Docker has now, with their state, database, mounts and saved backup settings.\n<target> is stack:<name> or container:<name>, to see only that one.\n\n  --sizes  measure how much each volume and folder holds. Takes a few seconds for each stack or container; a\n           helper container only reads. >= means there is more: counting stopped at a limit\n\n[media] marks a mount that looks like media or downloads, [left out] one that the settings leave out.\nCommands around a backup are shown as ********.${shared}"
     }
@@ -429,7 +434,8 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "restore" {
         return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen. Under the original\n                              names, the old container has to be gone and its volumes empty\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --replace-volumes  with --mode compose: volumes that hold files may be replaced\n  --allow-incomplete  restore in place although files are known to be missing from the backup. What this\n                     computer still has of them is deleted\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
     }
-    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd download <archive>           copy a backup out, with the full backup it needs\n  ddd unpack <file>                bring the backups of such a file back\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
+    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd download <archive>           copy a backup out, with the full backup it needs\n  ddd unpack <file>                bring the backups of such a file back\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd password [reset]             where the password of the web page comes from; forget it
+  ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
 }
 
 /// Does the server on this computer answer? That is all it says: a backup that failed is no reason for Docker or its
@@ -1027,6 +1033,32 @@ fn schedule(a: Args, ctx: ddd.mcp.McpContext, wanted: ddd.storage.Wanted) -> u8 
     0u8
 }
 
+/// Where the password of the web page comes from, or have the page ask for a new one. The password itself never goes
+/// through a command line, where others could read it.
+fn password(a: Args, ctx: ddd.mcp.McpContext, auth: ddd.auth.AuthConfig) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = auth.now(ctx.data())
+    if a.pos.is_empty() {
+        let from = now.password_from()
+        if a.json {
+            say("{\"ok\":true,\"password_from\":${std.json.encode(from)},\"setup_needed\":${if now.unclaimed { "true" } else { "false" }},\"problem\":${std.json.encode(now.error)}}")
+            return 0u8
+        }
+        say(if !now.error.is_empty() { now.error.clone() } else if from == "config" { "The password is set by DDD_PASSWORD" } else if from == "page" { "Somebody chose a password on the web page. To choose another one: ddd password reset" }
+            else if from == "off" { "There is no login: DDD_AUTH=off" } else if now.unclaimed { "Nobody has chosen a password yet. Open the web page to do that" }
+            else if now.enabled { "Only access tokens are set, for programs" } else { "There is no password: everybody who reaches the web page can use DDD. To choose one there: ddd password reset" })
+        return 0u8
+    }
+    if !auth.from_page { complain(if auth.off { "DDD_AUTH=off turns the login off. Remove it and restart DDD first" } else { "The password is set by DDD_PASSWORD. Change it there and restart DDD" }); return 1u8 }
+    // Its page never asks for one then.
+    if auth.enabled { complain("Access tokens are set, so the web page does not let just anybody choose a password. Set DDD_PASSWORD"); return 1u8 }
+    let _ = try { std.sys.Fs.remove("${ctx.data()}/.ddd/${ddd.auth.LOGIN}.damaged")? } catch { std.sys.IoError { .. } => () }
+    if !ddd.auth.save_login(ctx.data(), ddd.auth.SavedLogin { mode: "new" }) { complain("${ctx.data()} is not writable"); return 1u8 }
+    let now_s = ddd.posix.now_epoch_secs()
+    let _ = ddd.state.append_audit(ctx.data(), ddd.state.AuditEntry { timestamp_epoch: now_s, timestamp_iso: ddd.posix.format_epoch_iso(now_s), action: "password", actor_ip: "cli", target: "auth", ok: true, detail: "Password reset" })
+    if a.json { say("{\"ok\":true,\"setup_needed\":true}") } else { say("Done. Everybody is signed out. Open the web page now and choose a new password") }
+    0u8
+}
+
 /// The first command after an update can be faster than the server. Returns why nothing may be written now.
 pub fn take_over(self_cfg: ddd.docker_api.SelfMountConfig) -> str needs { std.os.Libc, std.sys.Fs } {
     let dirs = self_cfg.dirs()
@@ -1038,15 +1070,19 @@ pub fn take_over(self_cfg: ddd.docker_api.SelfMountConfig) -> str needs { std.os
 /// Everything but `worker`, `serve`, `mcp`, `keygen` and `version`.
 pub fn run(a: Args, sock_path: str, wanted: ddd.storage.Wanted) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // None of these needs to know which container this is.
-    let quick = ["list", "verify", "download", "unpack", "config", "settings", "schedule"].to_vec().contains(a.cmd)
+    let quick = ["list", "verify", "download", "unpack", "config", "settings", "schedule", "password"].to_vec().contains(a.cmd)
     let self_cfg = if quick { ddd.storage.here(wanted) } else { ddd.docker_api.discover_self_config(sock_path, wanted) }
     self_cfg.ca_file = (std.sys.Env.var("DDD_CA_FILE") ?? "").trim()
     let backup_dir = self_cfg.backup_dir.clone()
     let ctx = ddd.mcp.McpContext { sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), role: ddd.auth.AuthRole.Full, place: ddd.offsite.Place.from_env(self_cfg), actor: "cli" }
     // The jobs and settings are there also while the drive with the backups is not.
-    let unmounted = if ["containers", "settings", "schedule", "config"].to_vec().contains(a.cmd) { ddd.mount_guard.data_problem(self_cfg) } else { ddd.mount_guard.problem(self_cfg) }
+    let unmounted = if ["containers", "settings", "schedule", "config", "password"].to_vec().contains(a.cmd) { ddd.mount_guard.data_problem(self_cfg) } else { ddd.mount_guard.problem(self_cfg) }
     if unmounted.is_empty() { unmounted = take_over(self_cfg) }
     if !unmounted.is_empty() { complain(unmounted); return 1u8 }
+    // A command can come before the first start.
+    let auth = ddd.auth.AuthConfig.from_env()
+    auth.settle(ctx.data())
+    if a.cmd == "password" { return password(a, ctx, auth) }
     if a.cmd == "containers" { return containers(a, ctx) }
     if a.cmd == "settings" { return settings(a, ctx) }
     if a.cmd == "schedule" { return schedule(a, ctx, wanted) }

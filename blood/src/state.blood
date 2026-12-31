@@ -210,6 +210,8 @@ pub struct AppState {
     stopping: bool, // DDD was told to stop, so nothing new begins
     notes_due: u64, // when to look again at restores that were cut off and could not be ended yet
     notes_said: Vec<str>, // what the log says about these already
+    hashing: bool, // a password is compared right now, which takes 32 MiB
+    login: str, // the hash of the password that counts now, so that event streams from before it end
     looking: u64, // requests that have a container look at something right now, see `take_turn` in `server.blood`
     mount_sizes: Map<str, str>, // short-lived cache: target -> "<epoch>\n<json>"
     making: Vec<str>, // "container:<name>" | "stack:<name>" that jobs back up right now, see `held_back`
@@ -250,6 +252,8 @@ pub fn AppState.empty() -> AppState {
         stopping: false,
         notes_due: 0u64,
         notes_said: [],
+        hashing: false,
+        login: "",
         looking: 0u64,
         mount_sizes: Map.new<str, str>(),
         making: [],
@@ -516,7 +520,7 @@ fn set_aside(data_dir: str, file: str) -> Unread needs { std.sys.Fs } {
 
 /// The text of a file in `.ddd`, or nothing when there is none. A damaged one that was put aside still counts as not
 /// known: otherwise the second look would take it for one that was never there.
-fn read_kept(data_dir: str, file: str) -> Result<Option<str>, Unread> needs { std.sys.Fs } {
+pub fn read_kept(data_dir: str, file: str) -> Result<Option<str>, Unread> needs { std.sys.Fs } {
     let path = "${data_dir}/.ddd/${file}"
     let raw = try { std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } => {
         if !(kind is std.sys.IoKind.NotFound) { return .Err(Unread.closed(file)) }

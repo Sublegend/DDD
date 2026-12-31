@@ -734,6 +734,92 @@ test "bearer_full_and_readonly_token_auth" {
     assert r_u == ddd.auth.AuthRole.Unlocked
 }
 
+fn save_password(dir: str, password: str) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    ddd.auth.save_login(dir, ddd.auth.SavedLogin { mode: "password", hash: ddd.auth.hash_password(password, 4u64) })
+}
+
+test "somebody_chooses_the_password_at_the_first_visit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_first_visit")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let key = [7u8; 32]
+        let dir = "${tmp.path()}/new"
+        std.sys.Fs.make_dir_all(dir)?
+        let set = ddd.auth.AuthConfig.of("", "", "", "", false, key.to_vec())
+
+        // A new folder: nobody gets in until somebody has chosen one, also after a restart.
+        for _ in 0u64..2u64 {
+            set.settle(dir)
+            let auth = set.now(dir)
+            let (role, _) = ddd.auth.authorize_request(auth, "", "", 1000u64)
+            assert auth.unclaimed && role == ddd.auth.AuthRole.Denied
+            assert !ddd.auth.verify_password(auth, "")
+            assert auth.password_from() == ""
+        }
+
+        // Chosen. A session of the password before it ends.
+        assert save_password(dir, "the first one")
+        let one = set.now(dir)
+        assert !one.unclaimed && one.password_from() == "page"
+        assert ddd.auth.verify_password(one, "the first one") && !ddd.auth.verify_password(one, "the first On") && !ddd.auth.verify_password(one, "")
+        let session = ddd.auth.mint_session_token(one, 1000u64)
+        assert ddd.auth.verify_session_token(one, session, 1001u64)
+        assert save_password(dir, "the first one") // the same, with another salt
+        let two = set.now(dir)
+        assert two.hash != one.hash && ddd.auth.verify_password(two, "the first one")
+        assert !ddd.auth.verify_session_token(two, session, 1001u64)
+
+        // What is set in the config wins, and nothing in the folder counts then.
+        let config = ddd.auth.AuthConfig.of("from the config", "", "", "", true, key.to_vec()).now(dir)
+        assert config.password_from() == "config" && !config.off
+        assert ddd.auth.verify_password(config, "from the config") && !ddd.auth.verify_password(config, "the first one")
+        // A file with the password that cannot be read lets nobody in.
+        let lost = ddd.auth.AuthConfig.of("", "The file is gone", "", "", true, key.to_vec()).now(dir)
+        let (role, _) = ddd.auth.authorize_request(lost, "", "", 1000u64)
+        assert role == ddd.auth.AuthRole.Denied && !ddd.auth.verify_password(lost, "") && !ddd.auth.verify_password(lost, "the first one")
+        // Off, on purpose
+        let off = ddd.auth.AuthConfig.of("", "", "", "", true, key.to_vec()).now(dir)
+        let (role, _) = ddd.auth.authorize_request(off, "", "", 1000u64)
+        assert role == ddd.auth.AuthRole.Unlocked && off.password_from() == "off"
+
+        // A damaged file is no open door, and no invitation to choose a password.
+        assert ddd.state.atomic_write_text("${dir}/.ddd/${ddd.auth.LOGIN}", "{\"mode\":")
+        set.settle(dir)
+        let bad = set.now(dir)
+        let (role, _) = ddd.auth.authorize_request(bad, "", "", 1000u64)
+        assert role == ddd.auth.AuthRole.Denied && !bad.unclaimed && bad.error.contains("password reset")
+    }
+}
+
+test "an_update_locks_nobody_out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_open")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        assert ddd.state.save_settings(dir, ddd.state.AppSettings {})
+        let set = ddd.auth.AuthConfig.of("", "", "", "", false, [7u8; 32].to_vec())
+        set.settle(dir)
+        let auth = set.now(dir)
+        let (role, _) = ddd.auth.authorize_request(auth, "", "", 1000u64)
+        assert role == ddd.auth.AuthRole.Unlocked && !auth.unclaimed && auth.password_from() == ""
+
+        // With only tokens for programs, no stranger may choose a password.
+        for mode in ["new", "open"] {
+            assert ddd.auth.save_login(dir, ddd.auth.SavedLogin { mode: mode.clone() })
+            let programs = ddd.auth.AuthConfig.of("", "", "full", "", false, [7u8; 32].to_vec()).now(dir)
+            let (role, _) = ddd.auth.authorize_request(programs, "", "", 1000u64)
+            assert role == ddd.auth.AuthRole.Denied && !programs.unclaimed
+        }
+    }
+}
+
+test "a_password_that_somebody_chooses_has_a_length" {
+    for bad in ["", "1234567", "ééééééé"] { assert !ddd.auth.password_error(bad).is_empty() }
+    for good in ["12345678", "éééééééé", "four random words here"] { assert ddd.auth.password_error(good).is_empty() }
+    for v in ["off", " OFF ", "none", "false", "0"] { assert ddd.auth.is_off(v) }
+    for v in ["", "on", "true", "password", "offf"] { assert !ddd.auth.is_off(v) }
+}
+
 test "mcp_jsonrpc_protocol_and_safety_guards" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_mcp_test")?
@@ -7587,7 +7673,7 @@ test "nothing_is_made_up_for_without_the_drive" {
         let b = "${dir}/b"
         let ctx = ddd.server.ServerContext {
             sock_path: "${dir}/sock", backup_dir: b.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: b.clone(), expect_marker: true },
-            auth: ddd.auth.AuthConfig { enabled: false, password_enabled: false, password: "", api_token: "", readonly_token: "", signing_key: [], session_ttl_secs: 0u64 },
+            auth: ddd.auth.AuthConfig.none(),
             zone: ddd.zones.Zone.utc(), zone_error: "", place: ddd.offsite.place_of("", "", "", "", "", "", ""),
         }
         let owed = ddd.hooks.Owed { container_id: "c1", name: "web", command: "app on" }

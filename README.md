@@ -58,9 +58,9 @@ docker run -d \
   ghcr.io/sublegend/ddd:v0.1
 ```
 
-Open **`http://localhost:8080`** — running containers and Compose stacks appear immediately.
+Open **`http://localhost:8080`** and choose a password — running containers and Compose stacks appear immediately.
 
-Or set it up from the command line, without a password — the quickest path for scripts and AI agents ([details](docs/cli-and-mcp.md#set-up-from-the-command-line)):
+Or set it up from the command line, which needs no password — the quickest path for scripts and AI agents ([details](docs/cli-and-mcp.md#set-up-from-the-command-line)):
 
 ```bash
 docker exec ddd /ddd containers --sizes                           # what is there and how large; [media] marks bulk folders
@@ -71,7 +71,7 @@ docker exec ddd /ddd schedule add --name Nightly --cron "0 3 * * *" --all --keep
 New versions: [release notes](https://github.com/Sublegend/DDD/releases) and [how to update](docs/getting-started.md#updating-ddd).
 
 > [!IMPORTANT]
-> Port `8080` binds to `127.0.0.1` by default because DDD mounts `/var/run/docker.sock`. Set `DDD_PASSWORD` (and/or `DDD_API_TOKEN`) **before** exposing DDD to your network.
+> Port `8080` binds to `127.0.0.1` by default because DDD mounts `/var/run/docker.sock`. To reach it from your network, choose a password first, then publish `8080:8080`. On a server that the internet can reach, set `DDD_PASSWORD` **before** the first start: whoever opens the page first chooses the password.
 
 <details>
 <summary><strong>Docker Compose</strong> (with optional auth, timezone, encryption & offsite)</summary>
@@ -90,7 +90,7 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       DDD_PORT: "8080"
-      # DDD_PASSWORD: "change-me-to-a-strong-password"
+      # DDD_PASSWORD: "..."            # instead of choosing one at the first visit
       # TZ: "Europe/Berlin"
       # Generate an age key with: docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen
       # DDD_ENCRYPTION_KEY: "AGE-SECRET-KEY-1..."
