@@ -2,6 +2,66 @@
 
 Release notes for DDD. [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes each `## vX.Y.Z` section directly to GitHub Releases when its tag is pushed.
 
+## v0.1.4
+
+### DDD's home is now `/data`
+
+> [!NOTE]
+> **The storage layout has changed. New setups mount one volume at `/data` instead of `/backups`.** The README, `docker-compose.yml` and docs all use the new layout.
+>
+> **An existing setup keeps working without any change.** With only `/backups` mounted, DDD keeps everything there, as before. To move to the new layout, pick one:
+>
+> - **Keep `/backups` and add `/data`** (`- ddd-data:/data`), best when your backups are on a NAS. At the first start DDD copies its settings to `/data` and renames the old folder to `/backups/.ddd.migrated`. Your archives stay where they are.
+> - **Mount your old volume at `/data` instead** (`- ddd-backups:/data`). DDD moves the archives into `/data/backups` on the same disk.
+>
+> **Do not simply swap in the new `docker-compose.yml`:** its `ddd-data` volume is new and empty, so DDD would start without your jobs and backups. They are still in the old volume; mount it in one of the two ways above.
+>
+> [Full upgrade steps, and how to go back](https://github.com/Sublegend/DDD/blob/v0.1.4/docs/getting-started.md#from-v013-or-older-backups-or-data)
+
+### New
+
+#### Spread DDD over your disks (#19)
+
+DDD finds these folders by itself when you mount them. Only `/data` is needed.
+
+| Folder | Holds | Good place |
+|---|---|---|
+| `/data` | Jobs, settings, history and indexes | Local disk or SSD |
+| `/staging` *(optional)* | Archives while they are written and checked | Fast local disk |
+| `/backups` *(optional)* | Finished archives | NAS or large disk |
+| `/offsite` *(optional)* | A second copy of every archive | USB disk or second NAS |
+
+- **Shorter pauses with a NAS:** archives are written and checked on the local disk first, so containers no longer stay paused or stopped for slow network writes. The NAS only gets finished archives, and existing files are never replaced.
+- **A missing drive no longer stops everything:** each folder is watched on its own. If `/backups` is away, the web page, jobs and settings keep working, and backups and restores are refused until it is back.
+- **Settings next to your archives:** when archives have a folder of their own, DDD keeps a copy of its configuration beside them, so that drive alone is enough to rebuild. Without encryption, secrets are left out of the copy.
+
+#### Offsite copies to another drive (#19)
+
+Mount a USB disk or a second NAS at `/offsite` and DDD copies every archive to it. This is a third choice beside S3 and WebDAV; one of the three can be used at a time. Copying resumes when an unplugged drive is available again. If the drive is mounted after DDD started, [restart DDD or use an `rslave` mount](https://github.com/Sublegend/DDD/blob/v0.1.4/docs/encryption-and-offsite.md#option-3-another-drive-offsite).
+
+#### Web page, API and monitoring (#19)
+
+- **Settings → Storage** shows each folder, where it is mounted and its free space.
+- When older archives are left on another disk, the web page offers to move them. DDD never does that without asking.
+- The backup list is kept for a minute, which makes it faster on a NAS. **Refresh** reads it again.
+- New metrics `ddd_folder_mounted` and `ddd_disk_free_bytes`, and `/api/status` as another name for `/api/health`.
+- New settings `DDD_DATA_DIR`, `DDD_STAGING_DIR` and `DDD_OFFSITE_DIR` beside `DDD_BACKUP_DIR`, for folders with other names.
+
+### Changed
+
+- DDD never backs up its own folders (`/data`, `/staging`, `/backups`, `/offsite`) and never restores into them, also not through links. (#19)
+- Leftover texts that named only `/backups` or S3 now fit every storage layout and offsite choice. (#20)
+
+### Toolchain
+
+- Upgraded the Blood compiler and TLS packages from `0.0.26` to **Blood `0.0.28`**. DDD still uses Blood's own TLS 1.3, which is unaudited. (#21)
+
+### How to update
+
+With Compose: `docker compose pull && docker compose up -d`. With `docker run`, see [Updating DDD](https://github.com/Sublegend/DDD/blob/v0.1.4/docs/getting-started.md#updating-ddd). Backups, jobs and settings stay as long as you keep your existing volumes mounted.
+
+DDD is written in Blood, an early pre-alpha language. See the [known limits](https://github.com/Sublegend/DDD/blob/v0.1.4/docs/known-limits.md).
+
 ## v0.1.3
 
 ### Data-safety and reliability hardening

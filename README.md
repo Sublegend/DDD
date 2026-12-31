@@ -21,7 +21,7 @@
 ![Platforms](docs/assets/badge-platform.svg)
 ![License](docs/assets/badge-license.svg)
 
-Single `6.96 MiB` `FROM scratch` container (`~3.3 MiB` compressed) written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.28`) — full **Backup → Verify → Guided Restore** with an embedded Web UI, CLI, Prometheus metrics, and MCP server.
+Single `7.16 MiB` `FROM scratch` container (`~3.4 MiB` compressed) written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.28`) — full **Backup → Verify → Guided Restore** with an embedded Web UI, CLI, Prometheus metrics, and MCP server.
 
 </div>
 
@@ -121,7 +121,7 @@ flowchart LR
     D --> E["Monthly Verify,<br/>Restore Drills & Guided Restore"]
 ```
 
-One static musl binary (`/ddd`, `6.78 MiB` `amd64` / `5.82 MiB` `arm64`) serves the Web UI, scheduler, CLI, MCP server, and ephemeral sister workers spawned from DDD's own image — zero second image pulls and zero version drift.
+One static musl binary (`/ddd`, `6.98 MiB` `amd64` / `5.96 MiB` `arm64`) serves the Web UI, scheduler, CLI, MCP server, and ephemeral sister workers spawned from DDD's own image — zero second image pulls and zero version drift.
 
 ---
 
@@ -215,8 +215,8 @@ Full `/ddd` CLI with `--json` — discover, configure and schedule with `ddd con
 
 | Footprint (`ddd:v0.1`, Blood `0.0.25`) | Measured |
 |---|---:|
-| `FROM scratch` Docker image rootfs (`amd64` / `arm64`, with Mozilla CA bundle) | **6.96 MiB** / **6.00 MiB** *(~3.3 MiB compressed)* |
-| Static musl binary (`/ddd`, `amd64` / `arm64`) | **6.78 MiB** / **5.82 MiB** |
+| `FROM scratch` Docker image rootfs (`amd64` / `arm64`, with Mozilla CA bundle) | **7.16 MiB** / **6.14 MiB** *(~3.4 MiB compressed)* |
+| Static musl binary (`/ddd`, `amd64` / `arm64`) | **6.98 MiB** / **5.96 MiB** |
 | Idle server RSS (Web UI + SSE + MCP + scheduler) | **5.36 MiB** |
 | 100,000 small files — full / incremental (no changes) | **2.5 s** (13 MiB RAM) / **1.8 s** (29 MiB RAM) |
 | Multi-container stack backup / full in-place DR restore | **~1.0 s** / **~7.1 s** |
@@ -231,7 +231,7 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 
 | Metric | DDD `v0.1` (`.age` + verify) | `offen` v2 (plain `.tar.gz`) | `restic` (enc) | `kopia` (enc + zstd) |
 |---|---:|---:|---:|---:|
-| Uncompressed Docker image | **6.96 MiB** | 56.6 MiB | 51.2 MiB | 209.1 MiB |
+| Uncompressed Docker image | **7.16 MiB** | 56.6 MiB | 51.2 MiB | 209.1 MiB |
 | Idle daemon RSS | **4.80 MiB** *(Web UI)* | 25.3 MiB *(cron only)* | *(CLI)* | 39.4 MiB *(Web UI)* |
 | **512 MiB mixed blobs**¹ — Backup | 7.51 s (68.2 MiB/s) | **5.16 s** (99.2 MiB/s) | 7.95 s (64.4 MiB/s) | 6.99 s (73.2 MiB/s) |
 | **512 MiB mixed blobs** — Backup peak RAM | **17.0 MiB** | 41.8 MiB | 174.4 MiB | 185.7 MiB |
