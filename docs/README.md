@@ -16,6 +16,7 @@
 7. **[Monitoring, Checks & Metrics](monitoring.md)** — Notifications, heartbeats, `/api/health`, monthly archive verification, isolated automated restore drills, and Prometheus `/metrics` with alert examples.
 8. **[Known Limits & Caveats](known-limits.md)** — Tested environments, platform/filesystem/DB limits, and security boundaries.
 9. **[Architecture & Building from Source](building.md)** — Compiling with Blood `0.0.28` (`amd64` and `arm64`), multi-arch Docker images, module overview, unit tests, and Docker-in-Docker drill suites.
+10. **[Setup Guide for AI Agents](ai-setup.md)** — What an AI should look at, ask, set up, and report when it is told "help me set this up".
 
 ---
 

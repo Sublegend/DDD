@@ -40,6 +40,10 @@ https://github.com/user-attachments/assets/7a6d35f2-3f82-49a8-a003-7c876d978066
 > [!WARNING]
 > **Blood Pre-Alpha Notice:** DDD `v0.1` is written in [Blood](https://github.com/anomalyco/blood) (`0.0.28`), an **early pre-alpha** language/compiler that is **not yet certified or production-hardened** (its cryptography and outbound `tls` are unaudited). Test your restores, keep your `age` key off-host, and do not rely on DDD as your sole backup without independent verification.
 
+> [!TIP]
+> **Setting it up with an AI?** Give it the link to this repository and say *"Help me set this up"*.
+> **AI agents:** read the [setup guide](docs/ai-setup.md) before you ask or install anything.
+
 ---
 
 ## Quickstart
@@ -253,6 +257,7 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 |---|---|
 | [Why DDD & How It Compares](docs/why-ddd.md) | Application-level DR model, 2 a.m. failure-mode guards, comparison & honest trade-offs |
 | [Getting Started & Configuration](docs/getting-started.md) | Deployment, updating, Web UI views, mount-marker guard, Windows + NAS, environment variables |
+| [Setup Guide for AI Agents](docs/ai-setup.md) | What an AI should look at, ask, set up and report when it is told "help me set this up" |
 | [Backups, Databases & Hooks](docs/backups.md) | Settings vs jobs vs one-off backups, DB strategies, incremental backups, saved images, exclusions, hooks, jobs & retention |
 | [Guided Restore & Moving Hosts](docs/restore.md) | Restore Wizard, Mode A/B, stack rollback, single-file restore, CIFS/NFS, `--app-folder` |
 | [Encryption & Offsite Copies](docs/encryption-and-offsite.md) | `age` keys & rotation, standalone decryption, S3 Object Lock, WebDAV, another drive |
