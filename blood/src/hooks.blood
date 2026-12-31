@@ -137,7 +137,7 @@ pub fn left_over(data_dir: str) -> Vec<Owed> needs { std.sys.Fs } {
 
 /// The commands that could not be started when their backup ended, and those of backups whose process has died, whichever
 /// process that was. The others belong to a backup that is still running.
-pub fn waiting(data_dir: str) -> Vec<Owed> needs { std.sys.Fs } {
+pub fn waiting(data_dir: str) -> Vec<Owed> needs { std.os.Libc, std.sys.Fs } {
     let out = Vec.new<Owed>()
     for e in try { std.sys.Fs.list("${data_dir}/.ddd/hooks")? } catch { _ => return out } {
         let o = try { std.json.decode<Owed>(std.sys.Fs.read_text(marker(data_dir, e.name))?)? } catch { _ => continue }

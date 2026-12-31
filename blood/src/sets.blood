@@ -117,7 +117,7 @@ pub fn readme(items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zo
 
 /// Keep the README in the backup folder up to date, as long as there is something to say. `last`: what this returned the
 /// time before. One that somebody else wrote stays as it is, and one that was deleted only comes back with news.
-pub fn keep_readme(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zone, last: Option<str>) -> Option<str> needs { std.sys.Fs } {
+pub fn keep_readme(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zone, last: Option<str>) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
     let text = readme(items, zone)
     if last is .Some(l) { if l == text { return last.clone() } }
     let path = "${dir}/${README}"
@@ -149,7 +149,7 @@ pub struct Pack {
     heads: Vec<std.bytes.Bytes>,
 }
 
-pub fn Pack.open(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zone) -> Result<Pack, str> needs { std.sys.Fs } {
+pub fn Pack.open(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, zone: ddd.zones.Zone) -> Result<Pack, str> needs { std.os.Libc, std.sys.Fs } {
     let p = Pack { name: if items.len() == 1u64 { items[0u64].filename.clone() } else { file_name(items, zone) }, size: 1024u64, head: std.bytes.Bytes.new(), files: [], heads: [] }
     let note = Note { ddd_set: 1u64, archives: [] }
     for it in items {
@@ -173,7 +173,7 @@ pub fn Pack.open(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, zone:
 }
 
 /// Give all of it to `emit`, piece by piece. False when that stopped, or when an archive could not be read to its end.
-pub fn Pack.send(p: Pack, emit: |[u8]| -> bool) -> bool needs { std.sys.Fs } {
+pub fn Pack.send(p: Pack, emit: |[u8]| -> bool) -> bool needs { std.os.Libc, std.sys.Fs } {
     if p.files.len() == 1u64 { return p.send_file(0u64, emit) }
     let zeros: [u8; 1024] = [0u8; 1024]
     if !emit(p.head.view_of()) { return false }
@@ -185,7 +185,7 @@ pub fn Pack.send(p: Pack, emit: |[u8]| -> bool) -> bool needs { std.sys.Fs } {
     emit(zeros[0u64..1024u64])
 }
 
-fn Pack.send_file(p: Pack, i: u64, emit: |[u8]| -> bool) -> bool needs { std.sys.Fs } {
+fn Pack.send_file(p: Pack, i: u64, emit: |[u8]| -> bool) -> bool needs { std.os.Libc, std.sys.Fs } {
     let (raw, left) = p.files[i]
     let fd = std.os.from_raw(raw)
     let buf = std.bytes.Bytes.with_capacity(PIECE_BYTES)
@@ -200,7 +200,7 @@ fn Pack.send_file(p: Pack, i: u64, emit: |[u8]| -> bool) -> bool needs { std.sys
     ok
 }
 
-pub fn Pack.close(p: Pack) needs { std.sys.Fs } {
+pub fn Pack.close(p: Pack) needs { std.os.Libc, std.sys.Fs } {
     for (raw, _) in p.files { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
 }
 
@@ -239,7 +239,7 @@ pub fn Split.into(dirs: ddd.storage.Dirs) -> Split {
 }
 
 /// Take the next piece. False when something is wrong: `error` says what.
-pub fn Split.feed(mut s: Split, data: [u8]) -> bool needs { std.sys.Fs } {
+pub fn Split.feed(mut s: Split, data: [u8]) -> bool needs { std.os.Libc, std.sys.Fs } {
     let at: u64 = 0u64
     while at < data.len() && s.error.is_empty() && !s.ended {
         let rest = data.len() - at
@@ -268,7 +268,7 @@ pub fn Split.feed(mut s: Split, data: [u8]) -> bool needs { std.sys.Fs } {
     s.error.is_empty()
 }
 
-fn Split.write(mut s: Split, data: [u8]) needs { std.sys.Fs } {
+fn Split.write(mut s: Split, data: [u8]) needs { std.os.Libc, std.sys.Fs } {
     if s.out < 0i32 { return }
     let fd = std.os.from_raw(s.out)
     let why = try { std.sys.Fs.write_all(fd, data)?; "" } catch { e => "The backups in the file could not be written${ddd.posix.why_not_written(e.kind)}" }
@@ -276,7 +276,7 @@ fn Split.write(mut s: Split, data: [u8]) needs { std.sys.Fs } {
     if !why.is_empty() { s.error = why }
 }
 
-fn Split.entry_begins(mut s: Split) needs { std.sys.Fs } {
+fn Split.entry_begins(mut s: Split) needs { std.os.Libc, std.sys.Fs } {
     let h = std.mem.replace(mut s.head, std.bytes.Bytes.with_capacity(512u64))
     let v = h.view_of()
     if ddd.tar_gzip.is_all_zero_512(v) { s.ended = true; return }
@@ -322,7 +322,7 @@ fn Split.file_begins(mut s: Split, name: str, size: u64) needs { std.sys.Fs } {
     s.parts.push(Part { filename: name.clone(), here: false })
 }
 
-fn Split.entry_ends(mut s: Split) needs { std.sys.Fs } {
+fn Split.entry_ends(mut s: Split) needs { std.os.Libc, std.sys.Fs } {
     if s.kind == "pax" { ddd.tar_gzip.parse_pax_records(s.text.view_of(), mut s.pax) }
     if s.kind == "note" {
         match note_of(try { s.text.to_str()? } catch { _ => "" }) {
@@ -334,7 +334,7 @@ fn Split.entry_ends(mut s: Split) needs { std.sys.Fs } {
     s.text.clear()
 }
 
-fn Split.close_file(mut s: Split) needs { std.sys.Fs } {
+fn Split.close_file(mut s: Split) needs { std.os.Libc, std.sys.Fs } {
     if s.out < 0i32 { return }
     let closed = try { std.sys.Fs.close(std.os.from_raw(s.out))?; true } catch { _ => false }
     s.out = -1i32
@@ -350,7 +350,7 @@ fn note_of(text: str) -> Option<Note> {
 
 /// Everything has arrived: give the archives their names. All of them, or the reason why not. The full one, which comes
 /// first in the file, gets its name first, so that no small one is ever here without it.
-pub fn Split.finish(mut s: Split) -> Result<Vec<Part>, str> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+pub fn Split.finish(mut s: Split) -> Result<Vec<Part>, str> needs { std.os.Libc, std.sys.Fs, ddd.posix.PosixPerm } {
     let count = match s.note { .Some(n) => n.archives.len(), .None => 0u64 }
     if s.error.is_empty() && (!s.ended || count == 0u64 || s.parts.len() != count) { s.error = BROKEN.clone() }
     if !s.error.is_empty() { s.give_up(); return .Err(s.error.clone()) }
@@ -366,7 +366,7 @@ pub fn Split.finish(mut s: Split) -> Result<Vec<Part>, str> needs { std.sys.Fs, 
 }
 
 /// Leave nothing half done behind.
-pub fn Split.give_up(mut s: Split) needs { std.sys.Fs } {
+pub fn Split.give_up(mut s: Split) needs { std.os.Libc, std.sys.Fs } {
     s.close_file()
     for p in s.parts { if !p.here { let _ = try { std.sys.Fs.remove("${s.staging}/${p.filename}.${s.tag}")? } catch { _ => () } } }
 }
@@ -383,7 +383,7 @@ pub struct Found {
 }
 
 /// What the first entry of a file says, if it is such a file and all of it is there.
-fn read_note(path: str) -> Option<Note> needs { std.sys.Fs } {
+fn read_note(path: str) -> Option<Note> needs { std.os.Libc, std.sys.Fs } {
     let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { _ => return .None }
     let fd = std.os.from_raw(raw)
     defer std.sys.Fs.close_quiet(move fd)
@@ -405,7 +405,7 @@ fn read_note(path: str) -> Option<Note> needs { std.sys.Fs } {
     note_of(try { std.text.from_utf8_slice(b.view_of()[512u64..b.len()])? } catch { _ => "" })
 }
 
-pub fn find(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>) -> Vec<Found> needs { std.sys.Fs } {
+pub fn find(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>) -> Vec<Found> needs { std.os.Libc, std.sys.Fs } {
     let out = Vec.new<Found>()
     let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
     for e in entries {
@@ -432,7 +432,7 @@ pub fn find(dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>) -> Vec<Fou
 
 /// Take a file in the backup folder apart. It is gone afterwards: what was in it is there now. `tell` gets how much is
 /// done, and of how much, and can stop it.
-pub fn unpack(dirs: ddd.storage.Dirs, name: str, tell: |u64, u64| -> bool) -> Result<Vec<Part>, str> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+pub fn unpack(dirs: ddd.storage.Dirs, name: str, tell: |u64, u64| -> bool) -> Result<Vec<Part>, str> needs { std.os.Libc, std.sys.Fs, ddd.posix.PosixPerm } {
     let dir = dirs.backup.clone()
     let path = "${dir}/${name}"
     if !ddd.posix.is_archive_name(name) { return .Err("Invalid filename") }

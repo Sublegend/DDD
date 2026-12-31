@@ -470,7 +470,7 @@ pub fn printable(s: str) -> str {
     try { b.to_str()? } catch { _ => "?" }
 }
 
-fn list(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn list(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let dir = ctx.backup_dir.clone()
     if a.pos.is_empty() {
         let all = ddd.orchestrator.list_backup_archives(dir)
@@ -495,7 +495,7 @@ fn list(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Clock, std.sys.F
     0u8
 }
 
-fn download(a: Args, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+fn download(a: Args, dir: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let include = [if a.all { "all" } else { "needed" }].to_vec()
     let items = match ddd.sets.choose(ddd.orchestrator.list_backup_archives(dir), a.pos[0u64], include) { .Ok(v) => move v, .Err(why) => { complain(why); return 1u8 } }
     let zone = ddd.zones.find((std.sys.Env.var("TZ") ?? "").trim()) ?? ddd.zones.Zone.utc()
@@ -520,7 +520,7 @@ fn download(a: Args, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     1u8
 }
 
-fn unpack(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Fs, std.sys.Stdio, ddd.posix.PosixPerm } {
+fn unpack(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, ddd.posix.PosixPerm } {
     match ddd.sets.unpack(ctx.dirs(), a.pos[0u64], { (_: u64, _: u64) -> bool => true }) {
         .Ok(parts) => { for p in parts { say("${printable(p.filename)}${if p.here { "  (was here already)" } else { "" }}") }; 0u8 }
         .Err(why) => { complain(why); 1u8 }
@@ -536,7 +536,7 @@ struct Checked {
     archive_sha256: str,
 }
 
-fn verify(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn verify(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let names = a.pos.clone()
     if a.all { for b in ddd.orchestrator.list_backup_archives(ctx.backup_dir) { names.push(b.filename.clone()) } }
     let out = Vec.new<Checked>()
@@ -611,7 +611,7 @@ fn restore(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.
 }
 
 /// Hand a file to the server, which keeps the jobs in memory. Without a server, write it down here.
-pub fn load_here(ctx: ddd.mcp.McpContext, name: str, text: str, only_look: bool) -> str needs { std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
+pub fn load_here(ctx: ddd.mcp.McpContext, name: str, text: str, only_look: bool) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
     let dir = ctx.data()
     let plain = match ddd.config.unpack(name, text) { .Ok(t) => t, .Err(why) => return ddd.config.error_json(why) }
     let here = match ddd.state.read_container_settings(dir) { .Ok(v) => v.clone(), .Err(u) => return ddd.config.error_json(u.why) }
@@ -798,7 +798,7 @@ fn show_container(c: ddd.orchestrator.DiscoveredContainer, all: Vec<ddd.state.Co
     }
 }
 
-fn containers(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+fn containers(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
     let .Some(snap) = look_at_docker(ctx) else { return refuse(a, NO_DOCKER) }
     let all = ddd.state.containers_without_secrets(ddd.state.load_container_settings(ctx.data()))
     let target = if a.pos.is_empty() { "" } else { a.pos[0u64].clone() }
@@ -844,7 +844,7 @@ pub fn settings_json(all: Vec<ddd.state.ContainerSettings>, target: str, notes: 
     "{\"ok\":true,\"target\":${std.json.encode(target)},\"saved\":${if saved { "true" } else { "false" }},\"settings\":${std.json.encode(ddd.state.settings_of(all, target))},\"notes\":${std.json.encode(notes)}}"
 }
 
-fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let dir = ctx.data()
     let form = a.pos[0u64].clone()
     let target = if a.pos.len() > 1u64 { a.pos[1u64].clone() } else { "" }
@@ -927,7 +927,7 @@ fn job_with(items: Vec<ddd.state.ScheduleItem>, id: str) -> Option<ddd.state.Sch
     .None
 }
 
-fn save_job(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn save_job(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let old = job_with(ddd.state.load_schedules(ctx.data()), a.id)
     let item = match old { .Some(o) => changed_schedule(o, a), .None => changed_schedule(ddd.state.ScheduleItem { id: a.id.clone(), target_kind: "", schedule: "" }, a) }
     if old is .None {
@@ -975,7 +975,7 @@ fn tell_result(a: Args, job: ddd.state.JobRecord) -> u8 needs { std.sys.Stdio } 
 }
 
 /// Wait for a job of the server and tell how it goes.
-fn follow(a: Args, dir: str, jid: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn follow(a: Args, dir: str, jid: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     match ddd.server.follow_job(dir, jid, { (stage: str) -> () => if !a.json { complain(printable(stage)) } }) { .Ok(j) => tell_result(a, j), .Err(e) => refuse(a, e) }
 }
 
@@ -1028,7 +1028,7 @@ fn schedule(a: Args, ctx: ddd.mcp.McpContext, wanted: ddd.storage.Wanted) -> u8 
 }
 
 /// The first command after an update can be faster than the server. Returns why nothing may be written now.
-pub fn take_over(self_cfg: ddd.docker_api.SelfMountConfig) -> str needs { std.sys.Fs } {
+pub fn take_over(self_cfg: ddd.docker_api.SelfMountConfig) -> str needs { std.os.Libc, std.sys.Fs } {
     let dirs = self_cfg.dirs()
     if !ddd.storage.is_new(dirs) { return "" }
     let (said, ok) = ddd.storage.adopt_state(dirs)

@@ -79,7 +79,7 @@ Being explicit about trade-offs helps you combine DDD with the right complementa
 
 - **Block-level deduplication & giant media vaults:** DDD uses file-level incrementals and keeps each service's archive self-contained inside stack bundles. For 500 GB media libraries or deep retention of large mutating binary blobs, **Restic/Backrest** or **Kopia** are far more storage-efficient.
 - **Cloud backend breadth:** DDD supports local storage, mounted drives, S3-compatible buckets, and WebDAV only (no SFTP or rclone's 40+ providers).
-- **Production maturity & audited TLS:** DDD is `v0.1` written in early pre-alpha Blood (`0.0.28`) with an unaudited TLS 1.3 implementation. Restic, Borg, and Kopia have years of production mileage and audited crypto/TLS stacks. See [Known Limits & Caveats](known-limits.md).
+- **Production maturity & audited TLS:** DDD is `v0.1` written in early pre-alpha Blood (`0.0.29`) with an unaudited TLS 1.3 implementation. Restic, Borg, and Kopia have years of production mileage and audited crypto/TLS stacks. See [Known Limits & Caveats](known-limits.md).
 
 ---
 

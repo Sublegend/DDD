@@ -166,7 +166,7 @@ pub fn unpack(name: str, text: str) -> Result<str, str> needs { ddd.crypt.Keys }
 pub const MIRROR: str = "ddd-config.json"
 
 /// Write that copy, all of it or nothing. Returns whether it is there.
-pub fn mirror(backup_dir: str, d: Document) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.crypt.Keys } {
+pub fn mirror(backup_dir: str, d: Document) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.crypt.Keys } {
     let packed = pack(d, ddd.posix.now_epoch_secs())
     if !packed.error.is_empty() { return false }
     let (own, other) = if packed.encrypted { ("${MIRROR}.age", MIRROR.clone()) } else { (MIRROR.clone(), "${MIRROR}.age") }
@@ -203,7 +203,7 @@ pub fn hand_over_path(data_dir: str) -> str { "${data_dir}/.ddd/config_import.js
 pub fn answer_path(data_dir: str) -> str { "${data_dir}/.ddd/config_import.result" }
 
 /// Save all three, or none of them while one that is here cannot be read. Returns an error text.
-pub fn save(data_dir: str, p: Plan) -> str needs { std.sys.Fs } {
+pub fn save(data_dir: str, p: Plan) -> str needs { std.os.Libc, std.sys.Fs } {
     if ddd.state.read_container_settings(data_dir) is .Err(u) { return u.why.clone() }
     // A damaged one of these is safe under another name, and may be written anew.
     if ddd.state.read_schedules(data_dir) is .Err(u) { if !u.aside { return u.why.clone() } }

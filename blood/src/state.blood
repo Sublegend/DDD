@@ -269,7 +269,7 @@ pub fn AppState.can_save(st: AppState, data_dir: str) -> bool needs { std.sys.Fs
 pub fn AppState.may_save(st: AppState, data_dir: str, file: str) -> bool needs { std.sys.Fs } { !st.unread.contains(file) && st.can_save(data_dir) }
 
 /// Read one of the files that memory stands for. One that cannot be read now is noted in `unread` and tried again later.
-fn load_one(mut st: AppState, data_dir: str, file: str) needs { std.sys.Fs } {
+fn load_one(mut st: AppState, data_dir: str, file: str) needs { std.os.Libc, std.sys.Fs } {
     let failed: Option<Unread> = .None
     if file == SCHEDULES {
         match read_schedules(data_dir) { .Ok(v) => { st.schedules = v.clone() }, .Err(u) => { failed = .Some(u.clone()) } }
@@ -284,7 +284,7 @@ fn load_one(mut st: AppState, data_dir: str, file: str) needs { std.sys.Fs } {
 }
 
 /// Try again what could not be read before.
-pub fn load_unread(mut st: AppState, dirs: ddd.storage.Dirs) needs { std.sys.Fs } {
+pub fn load_unread(mut st: AppState, dirs: ddd.storage.Dirs) needs { std.os.Libc, std.sys.Fs } {
     if st.unread.is_empty() { return }
     let before = std.mem.take(mut st.unread)
     for file in before { load_one(mut st, dirs.data, file) }
@@ -296,7 +296,7 @@ pub fn load_unread(mut st: AppState, dirs: ddd.storage.Dirs) needs { std.sys.Fs 
 }
 
 /// Read everything that is kept in the backup folder.
-pub fn load_saved(mut st: AppState, dirs: ddd.storage.Dirs) needs { std.sys.Fs } {
+pub fn load_saved(mut st: AppState, dirs: ddd.storage.Dirs) needs { std.os.Libc, std.sys.Fs } {
     st.unread = []
     st.made_by = Map.new<str, str>()
     st.stays_here = Map.new<str, str>()
@@ -310,7 +310,7 @@ pub fn load_saved(mut st: AppState, dirs: ddd.storage.Dirs) needs { std.sys.Fs }
     let _ = st.note_home(dirs)
 }
 
-pub fn save_offsite(data_dir: str, m: ddd.offsite.Memory) -> bool needs { std.sys.Fs } {
+pub fn save_offsite(data_dir: str, m: ddd.offsite.Memory) -> bool needs { std.os.Libc, std.sys.Fs } {
     let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/offsite.json", std.json.encode(m))
 }
@@ -357,7 +357,7 @@ pub fn AppState.home_unknown(st: AppState) -> str {
 
 /// Note a new archive of a job that kept its backups here when it began. The job may be gone by now, and only one that
 /// is there and says otherwise may have it copied.
-pub fn AppState.note_local(mut st: AppState, dirs: ddd.storage.Dirs, filename: str, schedule_id: str) needs { std.sys.Fs } {
+pub fn AppState.note_local(mut st: AppState, dirs: ddd.storage.Dirs, filename: str, schedule_id: str) needs { std.os.Libc, std.sys.Fs } {
     for s in st.schedules { if s.id == schedule_id && s.offsite { return } }
     st.stays_here.insert(filename.clone(), "1")
     let _ = st.may_save(dirs.data, STAYS_HERE) && save_archive_notes(dirs, STAYS_HERE, st.stays_here)
@@ -378,7 +378,7 @@ pub fn note_who_stays(jobs: Vec<ScheduleItem>, made_by: Map<str, str>, mut stays
 
 /// Note which archives stay here, before the job that says so can go away. False when that is not safe on disk. Then
 /// memory does not claim it either, so the next call tries again.
-pub fn AppState.note_home(mut st: AppState, dirs: ddd.storage.Dirs) -> bool needs { std.sys.Fs } {
+pub fn AppState.note_home(mut st: AppState, dirs: ddd.storage.Dirs) -> bool needs { std.os.Libc, std.sys.Fs } {
     // Without knowing who made an archive, those of a job cannot be told either.
     if st.unread.contains(STAYS_HERE) || st.unread.contains(MADE_BY) {
         for s in st.schedules { if !s.offsite { return false } }
@@ -452,7 +452,7 @@ pub fn upsert_job(mut st: AppState, move job: JobRecord) {
 /// Every write has a file of its own until it is complete, so two at once never mix. Whoever saves something that
 /// others change too must hold their lock from reading it to the end of this, or an older state can win.
 /// False also when the new text is in place but could be gone again after a power cut.
-pub fn atomic_write_text(path: str, content: str) -> bool needs { std.sys.Fs } {
+pub fn atomic_write_text(path: str, content: str) -> bool needs { std.os.Libc, std.sys.Fs } {
     for attempt in 0u64..16u64 {
         let tmp = "${path}.${std.perf.now_ns()}.${attempt}.tmp"
         let made = false
@@ -556,7 +556,7 @@ pub fn read_schedules(data_dir: str) -> Result<Vec<ScheduleItem>, Unread> needs 
 pub fn load_schedules(data_dir: str) -> Vec<ScheduleItem> needs { std.sys.Fs } { match read_schedules(data_dir) { .Ok(v) => v.clone(), .Err(_) => [] } }
 
 /// Never over a file that cannot be read now: nobody knows what would be lost.
-pub fn save_schedules(data_dir: str, items: Vec<ScheduleItem>) -> bool needs { std.sys.Fs } {
+pub fn save_schedules(data_dir: str, items: Vec<ScheduleItem>) -> bool needs { std.os.Libc, std.sys.Fs } {
     if read_schedules(data_dir) is .Err(u) { if !u.aside { return false } }
     let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/schedules.json", std.json.encode(items))
@@ -586,7 +586,7 @@ pub fn container_settings_error(item: ContainerSettings) -> str {
     if bad.is_empty() { ddd.hooks.error_in(item.target, item.pre_exec, item.post_exec, item.exec_timeout_s) } else { bad }
 }
 
-pub fn save_all_container_settings(data_dir: str, all: Vec<ContainerSettings>) -> bool needs { std.sys.Fs } {
+pub fn save_all_container_settings(data_dir: str, all: Vec<ContainerSettings>) -> bool needs { std.os.Libc, std.sys.Fs } {
     // With what is damaged or cannot be read, the commands and exceptions of other containers would be gone.
     if read_container_settings(data_dir) is .Err(_) { return false }
     let dir = ensure_meta_dir(data_dir)
@@ -594,7 +594,7 @@ pub fn save_all_container_settings(data_dir: str, all: Vec<ContainerSettings>) -
 }
 
 /// Save the settings of one container or stack. Without any wish, its entry goes away. Returns an error text.
-pub fn save_container_settings(data_dir: str, asked: ContainerSettings) -> str needs { std.sys.Fs } {
+pub fn save_container_settings(data_dir: str, asked: ContainerSettings) -> str needs { std.os.Libc, std.sys.Fs } {
     let before = match read_container_settings(data_dir) { .Ok(v) => v.clone(), .Err(u) => return u.why.clone() }
     let item = with_kept_commands(asked, before)
     let bad = container_settings_error(item)
@@ -643,7 +643,7 @@ pub fn settings_of(all: Vec<ContainerSettings>, target: str) -> ContainerSetting
 }
 
 /// Change the saved settings of one container or stack. Returns an error text.
-pub fn change_container_settings(data_dir: str, c: SettingsChange) -> str needs { std.sys.Fs } {
+pub fn change_container_settings(data_dir: str, c: SettingsChange) -> str needs { std.os.Libc, std.sys.Fs } {
     let old = match read_container_settings(data_dir) { .Ok(v) => settings_of(v, c.target), .Err(u) => return u.why.clone() }
     let next = with_change(old, c)
     let new_command = (c.pre_exec is .Some(_) && next.pre_exec != old.pre_exec) || (c.post_exec is .Some(_) && next.post_exec != old.post_exec)
@@ -689,7 +689,7 @@ pub fn keep_unmentioned(mut s: AppSettings, sent: view std.json.Value, old: AppS
     if sent.get_view("backup_load") is .None { s.backup_load = old.backup_load.clone() }
 }
 
-pub fn save_settings(data_dir: str, s: AppSettings) -> bool needs { std.sys.Fs } {
+pub fn save_settings(data_dir: str, s: AppSettings) -> bool needs { std.os.Libc, std.sys.Fs } {
     if read_settings(data_dir) is .Err(u) { if !u.aside { return false } }
     let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/settings.json", std.json.encode(s))
@@ -800,12 +800,12 @@ pub fn append_audit(data_dir: str, entry: AuditEntry) -> bool needs { std.sys.Fs
 
 pub fn load_scopes(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, "scopes.json") }
 
-pub fn save_scopes(dirs: ddd.storage.Dirs, scopes: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, "scopes.json", scopes) }
+pub fn save_scopes(dirs: ddd.storage.Dirs, scopes: Map<str, str>) -> bool needs { std.os.Libc, std.sys.Fs } { save_archive_notes(dirs, "scopes.json", scopes) }
 
 /// Which schedule made which archive. Only those are ever cleaned up by it.
 pub fn load_made_by(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, MADE_BY) }
 
-pub fn save_made_by(dirs: ddd.storage.Dirs, made_by: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, MADE_BY, made_by) }
+pub fn save_made_by(dirs: ddd.storage.Dirs, made_by: Map<str, str>) -> bool needs { std.os.Libc, std.sys.Fs } { save_archive_notes(dirs, MADE_BY, made_by) }
 
 fn file_stamp(path: str) -> str needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(path)? } catch { _ => return "" }
@@ -841,12 +841,12 @@ pub fn read_checks(data_dir: str) -> Result<Map<str, str>, Unread> needs { std.s
 
 pub fn load_checks(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, CHECKS) }
 
-pub fn save_checks(dirs: ddd.storage.Dirs, checks: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, CHECKS, checks) }
+pub fn save_checks(dirs: ddd.storage.Dirs, checks: Map<str, str>) -> bool needs { std.os.Libc, std.sys.Fs } { save_archive_notes(dirs, CHECKS, checks) }
 
 /// When each archive was last read from start to end, in seconds since 1970.
 pub fn load_read_at(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, "checked_at.json") }
 
-pub fn note_read_at(dirs: ddd.storage.Dirs, filename: str, now_s: u64) needs { std.sys.Fs } {
+pub fn note_read_at(dirs: ddd.storage.Dirs, filename: str, now_s: u64) needs { std.os.Libc, std.sys.Fs } {
     let all = load_read_at(dirs.data)
     all.insert(filename.clone(), "${now_s}")
     let _ = save_archive_notes(dirs, "checked_at.json", all)
@@ -857,7 +857,7 @@ pub fn load_drills(data_dir: str) -> Vec<DrillRecord> needs { std.sys.Fs } {
     try { std.json.decode<Vec<DrillRecord>>(raw)? } catch { _ => [] }
 }
 
-pub fn save_drills(data_dir: str, all: Vec<DrillRecord>) -> bool needs { std.sys.Fs } {
+pub fn save_drills(data_dir: str, all: Vec<DrillRecord>) -> bool needs { std.os.Libc, std.sys.Fs } {
     let dir = ensure_meta_dir(data_dir)
     atomic_write_text("${dir}/drills.json", std.json.encode(all))
 }
@@ -865,12 +865,12 @@ pub fn save_drills(data_dir: str, all: Vec<DrillRecord>) -> bool needs { std.sys
 /// What the job that made an archive was called. The name outlives the job.
 pub fn load_job_titles(data_dir: str) -> Map<str, str> needs { std.sys.Fs } { load_archive_notes(data_dir, "job_titles.json") }
 
-pub fn save_job_titles(dirs: ddd.storage.Dirs, titles: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, "job_titles.json", titles) }
+pub fn save_job_titles(dirs: ddd.storage.Dirs, titles: Map<str, str>) -> bool needs { std.os.Libc, std.sys.Fs } { save_archive_notes(dirs, "job_titles.json", titles) }
 
 /// Archives that somebody brought back from the offsite storage. No job deletes them.
 pub fn read_brought_back(data_dir: str) -> Result<Map<str, str>, Unread> needs { std.sys.Fs } { read_archive_notes(data_dir, BROUGHT_BACK) }
 
-pub fn save_brought_back(dirs: ddd.storage.Dirs, names: Map<str, str>) -> bool needs { std.sys.Fs } { save_archive_notes(dirs, BROUGHT_BACK, names) }
+pub fn save_brought_back(dirs: ddd.storage.Dirs, names: Map<str, str>) -> bool needs { std.os.Libc, std.sys.Fs } { save_archive_notes(dirs, BROUGHT_BACK, names) }
 
 /// Notes that nothing else could tell again. Whoever writes them anew has to know what a damaged file held: with only
 /// the newest notes in it, a new file would say that the older archives belong to no job, or were never found damaged.
@@ -888,7 +888,7 @@ fn read_archive_notes(data_dir: str, file: str) -> Result<Map<str, str>, Unread>
 
 fn load_archive_notes(data_dir: str, file: str) -> Map<str, str> needs { std.sys.Fs } { match read_archive_notes(data_dir, file) { .Ok(m) => m.clone(), .Err(_) => Map.new<str, str>() } }
 
-fn save_archive_notes(dirs: ddd.storage.Dirs, file: str, scopes: Map<str, str>) -> bool needs { std.sys.Fs } {
+fn save_archive_notes(dirs: ddd.storage.Dirs, file: str, scopes: Map<str, str>) -> bool needs { std.os.Libc, std.sys.Fs } {
     if read_archive_notes(dirs.data, file) is .Err(u) { if !u.aside || is_irreplaceable(file) { return false } }
     let dir = ensure_meta_dir(dirs.data)
     let items = Vec.new<ScopeRecord>()
@@ -1324,7 +1324,7 @@ pub fn apply_change(mut items: Vec<ScheduleItem>, c: JobChange) -> bool {
 
 /// The same for a process beside the server, which has no jobs in memory. Returns whether anything changed and whether
 /// that is saved.
-pub fn change_jobs_on_disk(dirs: ddd.storage.Dirs, c: JobChange) -> (bool, bool) needs { std.sys.Fs } {
+pub fn change_jobs_on_disk(dirs: ddd.storage.Dirs, c: JobChange) -> (bool, bool) needs { std.os.Libc, std.sys.Fs } {
     let items: Vec<ScheduleItem> = match read_schedules(dirs.data) { .Ok(v) => v.clone(), .Err(u) => if u.aside { [] } else { return (true, false) } }
     let before = items.clone()
     if !apply_change(mut items, c) { return (false, true) }
@@ -1353,7 +1353,7 @@ pub enum Unheard {
 }
 
 /// Put a question to the server into the backup folder and wait `patience` tenths of a second for the answer.
-fn ask_server(data_dir: str, ending: str, question: str, patience: u64) -> Result<str, Unheard> needs { std.sys.Fs, std.sys.Clock } {
+fn ask_server(data_dir: str, ending: str, question: str, patience: u64) -> Result<str, Unheard> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let _ = ensure_meta_dir(data_dir)
     let dir = asks_dir(data_dir)
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
@@ -1373,7 +1373,7 @@ fn ask_server(data_dir: str, ending: str, question: str, patience: u64) -> Resul
 
 /// Ask the server for a change, for it would overwrite one made below its feet. When none answers for `patience`
 /// tenths of a second, nobody holds the jobs and they change on disk.
-pub fn ask_for_change(dirs: ddd.storage.Dirs, c: JobChange, patience: u64) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+pub fn ask_for_change(dirs: ddd.storage.Dirs, c: JobChange, patience: u64) -> (bool, bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     match ask_server(dirs.data, ".json", std.json.encode(c), patience) {
         .Ok(said) => (said != "nothing", said != "failed"),
         .Err(why) => if why is Unheard.Nobody { change_jobs_on_disk(dirs, c) } else { (true, false) },
@@ -1395,13 +1395,13 @@ pub struct RunAnswer {
     job: Vec<JobRecord> = [], // one, or none when the server does not know it
 }
 
-pub fn ask_about_run(data_dir: str, q: RunAsk, patience: u64) -> Result<RunAnswer, Unheard> needs { std.sys.Fs, std.sys.Clock } {
+pub fn ask_about_run(data_dir: str, q: RunAsk, patience: u64) -> Result<RunAnswer, Unheard> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let said = match ask_server(data_dir, ".run", std.json.encode(q), patience) { .Ok(s) => s, .Err(why) => return .Err(why) }
     try { .Ok(std.json.decode<RunAnswer>(said)?) } catch { _ => .Err(Unheard.Lost) }
 }
 
 /// The other end: apply what was asked for.
-pub fn take_asked(data_dir: str, change: |JobChange| -> (bool, bool)) needs { std.sys.Fs } {
+pub fn take_asked(data_dir: str, change: |JobChange| -> (bool, bool)) needs { std.os.Libc, std.sys.Fs } {
     answer_asked(data_dir, ".json") { (text: str) -> str =>
         let asked: Option<JobChange> = try { .Some(std.json.decode<JobChange>(text)?) } catch { _ => .None }
         let (found, saved) = match asked { .Some(c) => change(c), .None => (true, false) }
@@ -1409,14 +1409,14 @@ pub fn take_asked(data_dir: str, change: |JobChange| -> (bool, bool)) needs { st
     }
 }
 
-pub fn take_run_asks(data_dir: str, answer: |RunAsk| -> RunAnswer) needs { std.sys.Fs } {
+pub fn take_run_asks(data_dir: str, answer: |RunAsk| -> RunAnswer) needs { std.os.Libc, std.sys.Fs } {
     answer_asked(data_dir, ".run") { (text: str) -> str =>
         let asked: Option<RunAsk> = try { .Some(std.json.decode<RunAsk>(text)?) } catch { _ => .None }
         std.json.encode(match asked { .Some(q) => answer(q), .None => RunAnswer { error: "DDD does not understand this request" } })
     }
 }
 
-fn answer_asked(data_dir: str, ending: str, answer: |str| -> str) needs { std.sys.Fs } {
+fn answer_asked(data_dir: str, ending: str, answer: |str| -> str) needs { std.os.Libc, std.sys.Fs } {
     let dir = asks_dir(data_dir)
     for e in try { std.sys.Fs.list(dir)? } catch { _ => return } {
         if !e.name.ends_with(ending) { continue }
@@ -1573,7 +1573,7 @@ pub fn apply_retention(
     schedule_id: str,
     now_s: u64,
     just_made: str = "",
-) -> Pruned needs { std.sys.Fs } {
+) -> Pruned needs { std.os.Libc, std.sys.Fs } {
     let out = Pruned { deleted: [], sizes: [], kept_all: "" }
     if keep.is_all() { return out }
     let scopes = load_scopes(dirs.data)

@@ -958,7 +958,7 @@ pub fn held_containers(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// Try once more to resume a container that a backup could not, or did not live to. Returns its name and why it is still
 /// not back, empty when it is. None: a backup is working with it, or somebody else has done it.
-pub fn resume_late(sock_path: str, data_dir: str, own: str, container_id: str) -> Option<(str, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn resume_late(sock_path: str, data_dir: str, own: str, container_id: str) -> Option<(str, str)> needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let (free, sure, lock) = try_container(data_dir, container_id)
     defer ddd.restore.end_turn(lock)
     if !free { return .None }
@@ -972,7 +972,7 @@ const LONGEST_WAIT_S: u64 = 21600u64
 
 /// Take the lock of a container without waiting. Returns whether it is free, whether that is certain, and the lock, to be
 /// given to `ddd.restore.end_turn`. Some network drives know no locks: then it counts as free, but that is not certain.
-fn try_container(data_dir: str, container_id: str) -> (bool, bool, i32) needs { std.sys.Fs } {
+fn try_container(data_dir: str, container_id: str) -> (bool, bool, i32) needs { std.os.Libc, std.sys.Fs } {
     let dir = "${data_dir}/.ddd/locks"
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${container_id}.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return (true, false, -1i32) }
@@ -983,13 +983,13 @@ fn try_container(data_dir: str, container_id: str) -> (bool, bool, i32) needs { 
 }
 
 /// Does nobody work with this container, for certain?
-pub fn is_left(data_dir: str, container_id: str) -> bool needs { std.sys.Fs } {
+pub fn is_left(data_dir: str, container_id: str) -> bool needs { std.os.Libc, std.sys.Fs } {
     let (free, sure, lock) = try_container(data_dir, container_id)
     ddd.restore.end_turn(lock)
     free && sure
 }
 
-pub fn container_if_free(data_dir: str, container_id: str) -> (bool, i32) needs { std.sys.Fs } {
+pub fn container_if_free(data_dir: str, container_id: str) -> (bool, i32) needs { std.os.Libc, std.sys.Fs } {
     let (free, _, lock) = try_container(data_dir, container_id)
     (free, lock)
 }
@@ -997,7 +997,7 @@ pub fn container_if_free(data_dir: str, container_id: str) -> (bool, i32) needs 
 /// Wait until no other backup works with this container. A second one would see it stopped or paused, take that for its
 /// usual state, and copy its files while the first one lets it run again. Returns the lock, why there can be no backup,
 /// and what to mention in it.
-pub fn hold_container(sock_path: str, data_dir: str, own: str, container_id: str, name: str, job_id: str, longest_s: u64 = LONGEST_WAIT_S) -> (i32, str, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn hold_container(sock_path: str, data_dir: str, own: str, container_id: str, name: str, job_id: str, longest_s: u64 = LONGEST_WAIT_S) -> (i32, str, str) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let until = std.perf.now_ns() + longest_s * 1000000000u64
     while true {
         if is_cancelled(data_dir, job_id) { return (-1i32, CANCELLED, "") }
@@ -1193,7 +1193,7 @@ pub fn install_new(from: str, path: str) -> bool needs { std.sys.Fs } {
 /// a part of one: until all of it is on the disk its name ends in `.tmp`. Where it came from, it is gone afterwards.
 /// `cancel_check` gets how much is copied, and of how much, and answers whether to go on. Returns why it did not work,
 /// "stopped" when it was asked to stop.
-pub fn deliver_archive(from_path: str, to_path: str, cancel_check: |u64, u64| -> bool) -> str needs { std.sys.Fs, ddd.posix.PosixPerm } {
+pub fn deliver_archive(from_path: str, to_path: str, cancel_check: |u64, u64| -> bool) -> str needs { std.os.Libc, std.sys.Fs, ddd.posix.PosixPerm } {
     if !claim_name(to_path) {
         if is_there(to_path) { return "There is a backup of that name already" }
         return if is_there("${to_path}.tmp") { "Somebody else is writing a backup of that name" } else { ddd.posix.folder_problem(ddd.golden_record.split_posix_parent_and_name(to_path).0) }
@@ -1204,7 +1204,7 @@ pub fn deliver_archive(from_path: str, to_path: str, cancel_check: |u64, u64| ->
 }
 
 /// The same for whoever has the name already, see `claim_name`, and gives it back afterwards.
-fn deliver_claimed(from_path: str, to_path: str, cancel_check: |u64, u64| -> bool) -> str needs { std.sys.Fs, ddd.posix.PosixPerm } {
+fn deliver_claimed(from_path: str, to_path: str, cancel_check: |u64, u64| -> bool) -> str needs { std.os.Libc, std.sys.Fs, ddd.posix.PosixPerm } {
     let folder = ddd.golden_record.split_posix_parent_and_name(to_path).0
     if is_there(to_path) { return "There is a backup of that name already" }
     // One step, when both are on one disk.
@@ -1287,7 +1287,7 @@ fn verify_new_archive(
     dirs: ddd.storage.Dirs,
     list_dir: str,
     name: str,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let listing = !ddd.posix.is_sealed_name(path) && try { std.sys.Fs.make_dir_all(list_dir)?; true } catch { _ => false }
     let body = if listing { "${list_dir}/${name}.body" } else { "" }
     let side = ddd.tar_gzip.Side.new()
@@ -1961,7 +1961,7 @@ fn write_raw_tar_file(fd: std.os.Fd, arc_name: str, disk_path: str, mtime: u64) 
 }
 
 /// Read a new bundle back and compare each archive in it with the one that was checked. Returns an error text.
-fn verify_bundle(path: str, results: Vec<ContainerBackupResult>) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn verify_bundle(path: str, results: Vec<ContainerBackupResult>) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let b = ddd.tar_gzip.Bundle.open(path)
     if !b.scan.ok { return b.scan.error.clone() }
     for r in results {

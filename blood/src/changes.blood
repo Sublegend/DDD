@@ -281,7 +281,7 @@ pub fn who_has_image(dir: str, fingerprint: str) -> str needs { std.sys.Fs } {
 }
 
 /// Put the index of a new full backup in its place. Only the newest one of each container or stack is of use.
-pub fn adopt_index(dirs: ddd.storage.Dirs, from_dir: str, archive: str) needs { std.sys.Fs } {
+pub fn adopt_index(dirs: ddd.storage.Dirs, from_dir: str, archive: str) needs { std.os.Libc, std.sys.Fs } {
     let note = match archive_note("${dirs.backup}/${archive}") { .Some(n) => move n, .None => return }
     if !ddd.orchestrator.write_file("${from_dir}/archive.json", std.json.encode(note)) { return }
     let home = index_home(dirs.data)
