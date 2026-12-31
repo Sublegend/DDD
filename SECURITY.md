@@ -13,7 +13,7 @@ We handle reports on a best-effort basis (DDD is a lightly maintained hobby proj
 
 ## Early Pre-Alpha Compiler & Cryptography Disclosure
 
-- **Early Pre-Alpha Compiler / Runtime:** DDD `v0.1` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.26`), an **early pre-alpha** language and compiler with known ownership-checker gaps that is **not yet certified, production-hardened, or independently audited**.
+- **Early Pre-Alpha Compiler / Runtime:** DDD `v0.1` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.28`), an **early pre-alpha** language and compiler with known ownership-checker gaps that is **not yet certified, production-hardened, or independently audited**.
 - **Outbound TLS:** `https://` requests (S3, WebDAV, notifications, heartbeats) use Blood's own `tls` package (TLS 1.3 only), which is an early implementation that has not yet been audited.
 - **Archive Encryption:** Encrypted archives use the [`age`](https://age-encryption.org) format (X25519 keys and scrypt passphrases). While archives can be verified and decrypted with the standard `age` CLI, DDD's implementation has not undergone a third-party security audit.
 - See [Known Limits & Caveats](docs/known-limits.md) for the full list of tested boundaries.
