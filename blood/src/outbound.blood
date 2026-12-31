@@ -80,7 +80,7 @@ pub fn wait_for(fd: std.os.BorrowedFd, write: bool, ms: i32) -> bool needs { std
     try { std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1u64), ms)? != 0i32 } catch { _ => true }
 }
 
-fn Link.close(move l: Link) needs { std.sys.Net } {
+fn Link.close(move l: Link) needs { std.sys.Net, tls.Tls } {
     match move l {
         Link.Plain { fd } => std.sys.Net.close_quiet(move fd),
         Link.Secure { stream } => {
@@ -102,10 +102,11 @@ pub fn tls_problem(e: tls.Error, host: str) -> str {
         tls.Error.Protocol { rule, at: _ } => if rule is tls.Rule.VersionDowngrade { "${host} offers no TLS 1.3 connection that DDD can use, and DDD speaks nothing older" } else { "${host} answered something that is not TLS 1.3" },
         tls.Error.Truncated { at: _ } => "${host} broke off the secure connection",
         tls.Error.Io { fault: _ } => "the connection to ${host} broke",
+        tls.Error.Disabled => "this DDD cannot make secure connections",
     }
 }
 
-fn secure(move fd: std.os.Fd, host: str, roots: tls.TrustStore) -> Result<Link, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } {
+fn secure(move fd: std.os.Fd, host: str, roots: tls.TrustStore) -> Result<Link, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, tls.Tls } {
     let name = try { tls.ServerName.parse(host)? } catch { _ => {
         std.sys.Net.close_quiet(move fd)
         return .Err("${host} is not a name that a certificate can have")
@@ -116,7 +117,8 @@ fn secure(move fd: std.os.Fd, host: str, roots: tls.TrustStore) -> Result<Link, 
     } }
     let cfg = tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: ["http/1.1"] }
     let started = std.perf.now_ns()
-    let state = tls.io.Handshake.client_manual(cfg, move fd, tls.array32(raw.view_of()), std.sys.Clock.wall())
+    // On failure it has closed the connection.
+    let state = try { tls.io.Handshake.client_manual(cfg, move fd, tls.array32(raw.view_of()), std.sys.Clock.wall())? } catch { e => return .Err(tls_problem(e, host)) }
     loop (hs: tls.io.Handshake = move state) {
         let next = try { hs.advance()? } catch { e => return .Err(tls_problem(e, host)) }
         match move next {
@@ -147,7 +149,7 @@ pub fn is_link_local(ip: std.sys.IpAddr) -> bool {
     }
 }
 
-fn open_link(a: Address, roots: tls.TrustStore) -> Result<Link, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.os.Libc } {
+fn open_link(a: Address, roots: tls.TrustStore) -> Result<Link, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.os.Libc, tls.Tls } {
     let addresses = try { std.sys.Dns.resolve(a.host)? } catch { _ => return .Err("the name ${a.host} is unknown") }
     for one in addresses {
         let ip = try { std.sys.IpAddr.parse(one)? } catch { _ => continue }
@@ -166,7 +168,7 @@ fn open_link(a: Address, roots: tls.TrustStore) -> Result<Link, str> needs { std
 }
 
 /// Send all of it. Returns an error text.
-fn send_all(move l: Link, data: [u8], host: str, ms: i32) -> (Link, str) needs { std.sys.Net, std.os.Libc } {
+fn send_all(move l: Link, data: [u8], host: str, ms: i32) -> (Link, str) needs { std.sys.Net, std.os.Libc, tls.Tls } {
     match move l {
         Link.Plain { fd } => {
             let left = std.bytes.Bytes.with_capacity(data.len())
@@ -208,7 +210,7 @@ fn send_all(move l: Link, data: [u8], host: str, ms: i32) -> (Link, str) needs {
 }
 
 /// Take what has arrived, or wait for it. Nothing and no error means that the other side is done.
-fn take(move l: Link, mut into: std.bytes.Bytes, host: str, ms: i32) -> (Link, str) needs { std.sys.Net, std.os.Libc } {
+fn take(move l: Link, mut into: std.bytes.Bytes, host: str, ms: i32) -> (Link, str) needs { std.sys.Net, std.os.Libc, tls.Tls } {
     match move l {
         Link.Plain { fd } => {
             while true {
@@ -356,7 +358,7 @@ fn head_end(b: [u8]) -> Option<u64> {
     .None
 }
 
-fn send_call(move l: Link, c: Call, tell: |u64| -> bool) -> (Link, str) needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
+fn send_call(move l: Link, c: Call, tell: |u64| -> bool) -> (Link, str) needs { std.sys.Net, std.sys.Fs, std.os.Libc, tls.Tls } {
     let host = c.address.host.clone()
     let ms = (c.patience_s * 1000u64).to_i32()
     let body: [u8] = c.body
@@ -399,6 +401,11 @@ pub fn goes_on(a: Answer, at: u64) -> bool {
 
 /// Make one call. `tell` hears how many bytes of a file have gone out or come in, and answers whether to go on.
 pub fn call(c: Call, roots: tls.TrustStore, tell: |u64| -> bool) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    // DDD's one choice of TLS: Blood's own. No connection outlives its call, so nothing is shared between tasks.
+    provide { tls.Unaudited } { exchange(c, roots, tell) }
+}
+
+fn exchange(c: Call, roots: tls.TrustStore, tell: |u64| -> bool) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, tls.Tls } {
     if !is_header_text(c.address.path) || !is_header_text(c.address.host) { return failed("the address holds characters that it must not") }
     for (_, v) in c.headers { if !is_header_text(v) { return failed("a header holds characters that it must not") } }
     let host = c.address.host.clone()

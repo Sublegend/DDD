@@ -6,7 +6,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 
 ## Pre-Alpha Compiler & TLS
 
-- **Blood `0.0.26` is early pre-alpha:** DDD is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.26`), an early pre-alpha language/compiler with no backward-compatibility guarantee before 1.0 and known ownership-checker gaps; it has not yet been certified or independently audited.
+- **Blood `0.0.28` is early pre-alpha:** DDD is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.28`), an early pre-alpha language/compiler with no backward-compatibility guarantee before 1.0 and known ownership-checker gaps; it has not yet been certified or independently audited.
 - **Cryptography & outbound `https://`:** Blood's cryptography and outbound `tls` package are unaudited. Outbound `https://` requires **TLS 1.3**, and HTTP redirects are not followed.
 
 ## Filesystem, Mounts & Platforms

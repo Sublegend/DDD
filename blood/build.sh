@@ -8,8 +8,8 @@ set -euo pipefail
 #   build.sh build-arm64           bin/arm64/ddd, for a Raspberry Pi and other 64-bit ARM computers
 #   build.sh all                   all of these
 #
-# Needs Linux, git, curl, python3, tar with xz, clang with lld, and Blood 0.0.26. Other places for them:
-#   BLOOD                          the compiler; otherwise ~/.blood/toolchains/v0.0.26/blood, or the one in PATH
+# Needs Linux, git, curl, python3, tar with xz, clang with lld, and Blood 0.0.28. Other places for them:
+#   BLOOD                          the compiler; otherwise ~/.blood/toolchains/v0.0.28/blood, or the one in PATH
 #   BLOOD_CC                       a program that links as `clang -fuse-ld=lld` does
 #   BLOOD_MUSL_SYSROOT             a folder with musl's usr/lib and usr/include; otherwise Debian's is downloaded
 #   DDD_BUILD_DIR                  where the work is done; on WSL, not a drive of Windows
@@ -20,7 +20,7 @@ BUILD_DIR="${DDD_BUILD_DIR:-/tmp/blood-ddd-v01}"
 fail() { echo "build.sh: $*" >&2; exit 1; }
 
 # The version that package.lock belongs to
-WANTED="0.0.26"
+WANTED="0.0.28"
 if [[ -z "${BLOOD:-}" ]]; then
     BLOOD="$HOME/.blood/toolchains/v$WANTED/blood"
     [[ -x "$BLOOD" ]] || BLOOD="$(command -v blood || true)"

@@ -3,7 +3,7 @@
 # Architecture & Building from Source
 
 > [!NOTE]
-> DDD `v0.1` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.26`), an **early pre-alpha** compiler/runtime. See [CONTRIBUTING.md](../CONTRIBUTING.md) for contributor guidelines and PR expectations.
+> DDD `v0.1` is written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.28`), an **early pre-alpha** compiler/runtime. See [CONTRIBUTING.md](../CONTRIBUTING.md) for contributor guidelines and PR expectations.
 
 ## Architecture Overview
 
@@ -33,7 +33,7 @@ DDD compiles to a single static musl binary (`/ddd`) packaged directly `FROM scr
 ## Prerequisites
 
 - **Linux** (WSL2 works well — `blood/build.sh` copies sources onto native Linux ext4 at `/tmp/blood-ddd-v01` for fast incremental builds)
-- **[Blood `0.0.26`](https://github.com/anomalyco/blood)** (`blood toolchain install 0.0.26`)
+- **[Blood `0.0.28`](https://github.com/anomalyco/blood)** (`blood toolchain install 0.0.28`)
 - `clang`, `ld.lld`, `git`, `curl`, `python3`, `tar` (with `xz`)
 - **Docker** (with BuildKit) for building the container image and running drills
 
