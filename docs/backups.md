@@ -115,7 +115,7 @@ node_modules/
 - Database server data directories are **never** excluded, and `.log` files belonging to LevelDB/RocksDB are protected because they contain live data.
 - Negation patterns (`!`) are not supported.
 - Exclusions set on a job apply to that job only, in addition to the ones in **Backup settings**.
-- When creating a job, DDD flags folders that look like media or download directories and asks once whether to exclude them.
+- When creating a job, DDD flags folders that look like media, download or cache directories, or are on a network drive, and asks once whether to exclude them.
 
 ---
 

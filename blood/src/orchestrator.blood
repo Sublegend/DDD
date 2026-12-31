@@ -345,6 +345,7 @@ pub fn discover_containers(
     self_cfg: ddd.docker_api.SelfMountConfig,
 ) -> DiscoverySnapshot needs { std.sys.Net } fails { std.sys.IoError, std.json.Bad } {
     let list_val = ddd.docker_api.get_json(sock_path, "/containers/json?all=1")?
+    let remote = ddd.netdrives.remote_volumes(sock_path)
     let stack_names = Vec.new<str>()
     let stack_buckets = Vec.new<Vec<DiscoveredContainer>>()
     let standalone = Vec.new<DiscoveredContainer>()
@@ -412,11 +413,11 @@ pub fn discover_containers(
                                     let vn = get_jstr(mitems[mi], "Name")
                                     let src = if !vn.is_empty() { vn } else { get_jstr(mitems[mi], "Source") }
                                     vols.push(if !src.is_empty() { "${src} -> ${dst}" } else { dst.clone() })
-                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "volume", source: src, destination: dst, read_only: ro, looks_like_media: ddd.golden_record.is_media_mount(dst) })
+                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "volume", source: src, destination: dst, read_only: ro, looks_like_media: ddd.golden_record.is_media_mount(dst), looks_like_cache: ddd.golden_record.is_cache_mount(dst), on_network: remote.contains(src) })
                                 } else if mt == "bind" {
                                     let src = get_jstr(mitems[mi], "Source")
                                     binds.push("${src} -> ${dst}")
-                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "bind", source: src, destination: dst, read_only: ro, looks_like_media: ddd.golden_record.is_media_mount(dst) })
+                                    mdetails.push(ddd.golden_record.MountInfo { mount_type: "bind", source: src, destination: dst, read_only: ro, looks_like_media: ddd.golden_record.is_media_mount(dst), looks_like_cache: ddd.golden_record.is_cache_mount(dst) })
                                 }
                                 mi = mi + 1u64
                             }
@@ -2224,6 +2225,7 @@ pub struct MountSizeItem {
     bytes: u64 = 0u64,
     files: u64 = 0u64,
     capped: bool = false,
+    on_network: bool = false, // on another computer. For a folder of the host, only this look at it tells
 }
 
 @derive(std.Json)
@@ -2361,7 +2363,7 @@ pub fn measure_mount_sizes(
     for (k, slot) in key_to_slot {
         for r in found {
             if r.key == slot {
-                out.push(MountSizeItem { key: k.clone(), bytes: r.bytes, files: r.files, capped: r.capped })
+                out.push(MountSizeItem { key: k.clone(), bytes: r.bytes, files: r.files, capped: r.capped, on_network: r.on_network })
                 break
             }
         }

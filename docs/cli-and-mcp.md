@@ -39,7 +39,7 @@ docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen          # generate an age enc
 The recommended first-day path for local scripts and AI agents. `docker exec` needs no password or token.
 
 ```bash
-# 1. Discover: [media] marks mounts that look like media or downloads, --sizes shows other large ones
+# 1. Discover: [media], [cache] and [network] mark mounts worth a look, --sizes shows other large ones
 docker exec ddd /ddd containers --sizes
 
 # 2. Set the defaults that every backup of a stack or container follows
@@ -58,7 +58,7 @@ docker exec ddd /ddd schedule run <id>
 |---|---|
 | `ddd containers [<target>] [--sizes]` | Lists stacks and containers, or only `stack:<name>` / `container:<name>`, with state, detected database, mounts, and saved settings. `--sizes` measures each volume and folder (read-only); `>=` means counting stopped at a limit. With `--json`: `mount_sizes` and `mount_size_errors` |
 | `ddd settings [get] [<target>]` | Shows all saved settings, or those of `stack:<name>` / `container:<name>` |
-| `ddd settings set <target> ...` | Changes only what it names: `--skip-media`, `--keep-media`, `--exclude`, `--include`, `--leave-out`, `--clear-leave-out`, `--quiesce`, `--image` |
+| `ddd settings set <target> ...` | Changes only what it names: `--skip-media`, `--skip-caches`, `--keep-media`, `--exclude`, `--include`, `--leave-out`, `--clear-leave-out`, `--quiesce`, `--image` |
 | `ddd settings reset <target>` | Forgets the settings of a target |
 | `ddd schedule list` | Lists jobs with their id, targets, time, retention, and last result |
 | `ddd schedule add` / `set` | Creates a job; with `--id` of an existing one, changes only what it names |
@@ -188,7 +188,7 @@ Setting up backups over MCP takes the same steps as [the command line](#set-up-f
 | Tool | What it does |
 |---|---|
 | `ddd_get_container_settings` | Shows all saved backup settings, or those of one `target` (`stack:<name>` / `container:<name>`). A read-only token sees `********` in place of hook commands |
-| `ddd_set_container_settings` | Changes only the settings it names: `exclude`, `leave_out`, `quiesce_mode`, `include_image`, `media_ok`, and hooks. `skip_media: true` finds the media and download mounts and leaves them out; `reset: true` forgets everything saved for the target |
+| `ddd_set_container_settings` | Changes only the settings it names: `exclude`, `leave_out`, `quiesce_mode`, `include_image`, `media_ok`, and hooks. `skip_caches: true` does the same for caches as `skip_media: true`, which finds the media and download mounts and leaves them out; `reset: true` forgets everything saved for the target |
 | `ddd_run_schedule` | Runs a job by its `id` and answers when it is over, with the result. Set your client's timeout to the length of the backup |
 
 - `exclude` and `leave_out` replace the saved list; `[]` empties it. Exclusions belong here, not in `ddd_create_schedule`, where they count for that one job only.

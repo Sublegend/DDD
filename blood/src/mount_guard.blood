@@ -34,34 +34,41 @@ pub fn is_on(value: str) -> bool { ["1", "true", "yes", "on"].to_vec().contains(
 const REMOTE: [str; 10] = ["cifs", "smb3", "smbfs", "nfs", "nfs4", "ceph", "glusterfs", "fuse.glusterfs", "fuse.sshfs", "fuse.rclone"]
 const ON_DISK: [str; 13] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "exfat", "vfat", "ntfs", "ntfs3", "fuseblk", "fuse.mergerfs"]
 
+pub fn is_remote_kind(kind: str) -> bool { REMOTE.to_vec().contains(kind) }
+
+/// The mount that a folder is in.
+struct Holder { at: str = "", disk: str = "", root: str = "", kind: str = "" }
+
+fn holder_of(mountinfo: str, dir: str) -> Holder {
+    let want = ddd.posix.plain_path(dir)
+    let best = Holder {}
+    for line in mountinfo.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 5u64 { continue }
+        let at = ddd.posix.plain_path(std.text.replace(f[4u64], r#"\040"#, " "))
+        // Of two in the same place, the later one covers the other.
+        if !ddd.posix.is_within(want, at) || at.len() < best.at.len() { continue }
+        let after = line.split(" - ")
+        best = Holder { at: at, disk: f[2u64].clone(), root: f[3u64].clone(), kind: if after.len() < 2u64 { "" } else { after[after.len() - 1u64].split(" ")[0u64].clone() } }
+    }
+    best
+}
+
+/// Is this folder on another computer? `mountinfo` is that of a process that sees it.
+pub fn is_remote(mountinfo: str, dir: str) -> bool { is_remote_kind(holder_of(mountinfo, dir).kind) }
+
 /// Can DDD see for itself that this is the right folder, so that nobody has to place the marker? That is so for a network
 /// drive, for the top folder of a drive, and for one of Docker's own volumes, which no drive can be missing from. For a
 /// folder further down, only the user knows. `mountinfo` is that of the own process.
 pub fn is_surely_there(mountinfo: str, dir: str) -> bool {
     let id = ddd.docker_api.own_id(mountinfo)
-    if id.is_empty() { return false }
-    let want = ddd.posix.plain_path(dir)
-    let (best, disk, root, kind) = ("", "", "", "")
-    let (docker_disk, docker_root) = ("", "")
-    for line in mountinfo.split("\n") {
-        let f = line.split(" ")
-        if f.len() < 5u64 { continue }
-        if f[4u64] == "/etc/hosts" {
-            let parts = f[3u64].split("/containers/${id}/")
-            if parts.len() == 2u64 { docker_disk = f[2u64].clone(); docker_root = parts[0u64].clone() }
-        }
-        let at = ddd.posix.plain_path(std.text.replace(f[4u64], r#"\040"#, " "))
-        // Of two in the same place, the later one covers the other.
-        if !ddd.posix.is_within(want, at) || at.len() < best.len() { continue }
-        let after = line.split(" - ")
-        best = at
-        disk = f[2u64].clone()
-        root = f[3u64].clone()
-        kind = if after.len() < 2u64 { "" } else { after[after.len() - 1u64].split(" ")[0u64].clone() }
-    }
-    if best.is_empty() || best == "/" { return false }
-    if !docker_disk.is_empty() && disk == docker_disk { return root.starts_with("${docker_root}/volumes/") && root.ends_with("/_data") }
-    REMOTE.to_vec().contains(kind) || (root == "/" && ON_DISK.to_vec().contains(kind))
+    let h = holder_of(mountinfo, dir)
+    if id.is_empty() || h.at.is_empty() || h.at == "/" { return false }
+    // Docker keeps this file beside its volumes.
+    let hosts = holder_of(mountinfo, "/etc/hosts")
+    let parts = hosts.root.split("/containers/${id}/")
+    if parts.len() == 2u64 && h.disk == hosts.disk { return h.root.starts_with("${parts[0u64]}/volumes/") && h.root.ends_with("/_data") }
+    is_remote_kind(h.kind) || (h.root == "/" && ON_DISK.to_vec().contains(h.kind))
 }
 
 /// Must this folder have the marker? Yes if this container saw it there before, or if a new container must not

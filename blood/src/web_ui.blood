@@ -1128,8 +1128,9 @@ const imgName = img => { const s = String(img || ''); const short = s.replace(/(
 const files = n => count(n) + (n === 1 ? ' file' : ' files');
 /* Docker Desktop shows C:\x as /run/desktop/mnt/host/c/x. For display only: requests keep the real path. */
 const hostPath = p => String(p).replace(/^\/run\/desktop\/mnt\/host\/([a-z])(\/.*)?$/i, (_, d, rest) => d.toUpperCase() + ':' + (rest || '/').replace(/\//g, '\\'));
-/* Bulk media and download mounts. The server judges them, so that the API and the command line say the same. */
-const isMedia = m => Boolean(m && m.looks_like_media);
+/* Bulk media, downloads and caches. The server judges them, so that the API and the command line say the same. */
+const isBulk = m => Boolean(m && (m.looks_like_media || m.looks_like_cache));
+const mountTags = m => [m.looks_like_media && 'media', m.looks_like_cache && 'cache', m.on_network && 'network drive'].filter(Boolean).join(' · ');
 const DB_NAMES = { postgres: 'Postgres', postgresql: 'Postgres', mysql: 'MySQL', mariadb: 'MariaDB', mongodb: 'MongoDB', mongo: 'MongoDB', redis: 'Redis', sqlite: 'SQLite', influxdb: 'InfluxDB', clickhouse: 'ClickHouse', elasticsearch: 'Elasticsearch', opensearch: 'OpenSearch', mssql: 'SQL Server', neo4j: 'Neo4j', couchdb: 'CouchDB', cassandra: 'Cassandra', cockroachdb: 'CockroachDB', qdrant: 'Qdrant', meilisearch: 'Meilisearch' };
 /* DDD exports these with their own tool. The files of the others are copied while they stand still. */
 const DUMPS = ['postgres', 'mysql', 'mariadb', 'mongodb', 'sqlite'];
@@ -2333,14 +2334,14 @@ function serviceItems(c) {
   if (DUMPS.includes(c.db_type)) items.push({ key: c.name + ' db', kind: 'db', c, off: !isRunning(c) });
   for (const m of (c.mount_details || [])) {
     if (m.destination === '/var/run/docker.sock' || !['volume', 'bind'].includes(m.mount_type)) continue;
-    items.push({ key: c.name + ' ' + m.destination, kind: m.mount_type, c, m, media: isMedia(m) });
+    items.push({ key: c.name + ' ' + m.destination, kind: m.mount_type, c, m, bulk: isBulk(m), ask: isBulk(m) || !!m.on_network });
   }
   return items;
 }
 function backupItems() {
   const active = bk.containers.filter(c => bk.svc.has(c.name));
   const items = active.flatMap(serviceItems).filter(i => !i.off);
-  return { active, items, media: bk.containers.flatMap(serviceItems).filter(i => i.media), on: items.filter(i => !bk.off.has(i.key)) };
+  return { active, items, bulk: bk.containers.flatMap(serviceItems).filter(i => i.bulk), on: items.filter(i => !bk.off.has(i.key)) };
 }
 function setPreset(p) {
   bk.preset = p;
@@ -2356,6 +2357,8 @@ function backupScope(it) {
 }
 function mountSideInner(target, key, suffix) {
   const ent = state.mountSizes[target], s = ent && ent.map && ent.map[key];
+  /* That a folder of the host is on a NAS shows only when it is measured. */
+  if (s && s.on_network && !suffix.includes('network drive')) suffix += (suffix ? ' · ' : '') + 'network drive';
   if (s) {
     const txt = (s.capped ? '> ' : '') + fmtBytes(s.bytes);
     const sz = s.bytes >= 1073741824 ? `<span class="warn num">${esc(txt)}</span>` : `<span class="num">${esc(txt)}</span>`;
@@ -2406,7 +2409,7 @@ function serviceBlock(c, i) {
   const on = bk.svc.has(c.name), tgt = bk.kind + ':' + bk.name;
   const kids = serviceItems(c).map((it, j) => {
     const off = !on || it.off;
-    const side = it.kind === 'db' ? '' : `<span class="side">${mountSide(tgt, c.name + ':' + it.m.destination, it.media ? 'media' : '')}</span>`;
+    const side = it.kind === 'db' ? '' : `<span class="side">${mountSide(tgt, c.name + ':' + it.m.destination, mountTags(it.m))}</span>`;
     return `<label class="check${off ? ' disabled' : ''}"><input type="checkbox" id="bi-${i}-${j}" data-chk="item" data-key="${esc(it.key)}" ${!off && !bk.off.has(it.key) ? 'checked' : ''} ${off ? 'disabled' : ''}/><div>${it.kind === 'db'
       ? esc(dbName(c.db_type)) + ' dump' + (it.off ? ' <span class="muted">(needs a running container)</span>' : '') : mountLine(it.m)}</div>${side}</label>`;
   }).join('');
@@ -2420,7 +2423,7 @@ function renderBackup() {
   const scope = backupScope(it);
   const running = bk.phase === 'running';
   const dumping = it.on.some(i => i.kind === 'db');
-  const skip = it.media.length && scope !== 'config_only' ? `<button class="link" id="b-media" data-act="toggle-media">${it.media.some(i => !bk.off.has(i.key)) ? 'Skip' : 'Include'} media &amp; downloads</button>` : '';
+  const skip = it.bulk.length && scope !== 'config_only' ? `<button class="link" id="b-media" data-act="toggle-media">${it.bulk.some(i => !bk.off.has(i.key)) ? 'Skip' : 'Include'} media &amp; caches</button>` : '';
   const presets = { full: 'Everything needed to rebuild it on a blank host.', data_only: 'Volumes, bind mounts and database dump. Environment secrets are redacted.', config_only: 'A small snapshot of the container definition. No data.', custom: 'Custom selection.' };
   let html = bk.error ? callout('err', '<strong>Backup failed.</strong> ' + esc(bk.error)) : '';
   html += `<div class="seg" role="group" aria-label="Preset">${['full', 'data_only', 'config_only'].map(p =>
@@ -2432,7 +2435,7 @@ function renderBackup() {
     const c = bk.containers[0];
     const data = serviceItems(c).map((i, j) => i.kind === 'db'
       ? checkRow('bi-' + j, `data-chk="item" data-key="${esc(i.key)}"`, !i.off && !bk.off.has(i.key), 'Database dump', i.off ? 'Only available while the database is running' : esc(dbName(c.db_type)), 'dump', i.off)
-      : checkRow('bi-' + j, `data-chk="item" data-key="${esc(i.key)}"`, !bk.off.has(i.key), `<span class="mono">${volName(hostPath(i.m.source))}</span>`, `<span class="mono">${esc(i.m.destination)}</span>`, mountSide('container:' + bk.name, c.name + ':' + i.m.destination, i.media ? 'media' : i.kind === 'volume' ? 'Volume' : 'Bind mount')));
+      : checkRow('bi-' + j, `data-chk="item" data-key="${esc(i.key)}"`, !bk.off.has(i.key), `<span class="mono">${volName(hostPath(i.m.source))}</span>`, `<span class="mono">${esc(i.m.destination)}</span>`, mountSide('container:' + bk.name, c.name + ':' + i.m.destination, mountTags(i.m) || (i.kind === 'volume' ? 'Volume' : 'Bind mount'))));
     html += `<div class="block"><div class="h-row"><h3>Data</h3>${skip}</div>${data.length ? `<div class="checks">${data.join('')}</div>` : '<p class="muted">No volumes, bind mounts or databases found.</p>'}</div>`;
   }
   html += `<div class="block"><h3>Configuration</h3><div class="checks">
@@ -2488,9 +2491,9 @@ function onBackupCheck(el) {
   renderBackup();
 }
 function toggleMedia() {
-  const media = backupItems().media;
-  const skip = media.some(i => !bk.off.has(i.key));
-  media.forEach(i => { if (skip) bk.off.add(i.key); else bk.off.delete(i.key); });
+  const bulk = backupItems().bulk;
+  const skip = bulk.some(i => !bk.off.has(i.key));
+  bulk.forEach(i => { if (skip) bk.off.add(i.key); else bk.off.delete(i.key); });
   renderBackup();
 }
 /* An empty selection means "all" to the server, so "none" is sent as include_*: false. */
@@ -2578,14 +2581,14 @@ const leaveField = (id, value, more) => `<textarea id="${id}" class="input mono"
 const ownId = i => own.kind === 'stack' ? i.c.name + ':' + i.m.destination : i.m.destination;
 function ownMountRow(i, id) {
   const on = !own.out.has(ownId(i)) && !own.out.has(i.m.destination);
-  const side = `<span class="side">${mountSide(own.target, i.c.name + ':' + i.m.destination, i.media ? 'media' : '')}</span>`;
+  const side = `<span class="side">${mountSide(own.target, i.c.name + ':' + i.m.destination, mountTags(i.m))}</span>`;
   return `<label class="check"><input type="checkbox" id="${id}" data-own="${esc(ownId(i))}"${on ? ' checked' : ''}/><div>${mountLine(i.m)}</div>${side}</label>`;
 }
 function toggleOwnMedia() {
   if (!own) return;
-  const media = own.cs.flatMap(serviceItems).filter(i => i.m && i.media);
-  const skip = media.some(i => !own.out.has(ownId(i)) && !own.out.has(i.m.destination));
-  for (const i of media) {
+  const bulk = own.cs.flatMap(serviceItems).filter(i => i.m && i.bulk);
+  const skip = bulk.some(i => !own.out.has(ownId(i)) && !own.out.has(i.m.destination));
+  for (const i of bulk) {
     if (skip) own.out.add(ownId(i));
     else { own.out.delete(ownId(i)); own.out.delete(i.m.destination); }
   }
@@ -2594,8 +2597,8 @@ function toggleOwnMedia() {
 function renderOwn() {
   if (drawer !== 'own' || !own) return;
   const items = own.cs.flatMap(serviceItems).filter(i => i.m), st = own.st;
-  const media = items.filter(i => i.media);
-  const skipMedia = media.length ? `<button type="button" class="link" data-act="own-media">${media.some(i => !own.out.has(ownId(i)) && !own.out.has(i.m.destination)) ? 'Skip' : 'Include'} media &amp; downloads</button>` : '';
+  const bulk = items.filter(i => i.bulk);
+  const skipBulk = bulk.length ? `<button type="button" class="link" data-act="own-media">${bulk.some(i => !own.out.has(ownId(i)) && !own.out.has(i.m.destination)) ? 'Skip' : 'Include'} media &amp; caches</button>` : '';
   const mountsList = own.kind === 'stack'
     ? own.cs.map((c, ci) => {
         const ms = serviceItems(c).filter(i => i.m);
@@ -2635,7 +2638,7 @@ function renderOwn() {
     ${jobsHtml}
     <div class="block field"><label for="ownQuiesce">Container state</label><select id="ownQuiesce" class="input">${qOpts.map(([v, l]) => `<option value="${v}"${v === own.quiesce ? ' selected' : ''}>${l}</option>`).join('')}</select><div class="hint">${esc(curQ[2])}</div></div>
     <div class="block field"><label for="ownImage">Images</label><select id="ownImage" class="input">${iOpts.map(([v, l]) => `<option value="${v}"${v === own.image ? ' selected' : ''}>${l}</option>`).join('')}</select><div class="hint">${esc(curI[2])}</div></div>`
-    + (items.length ? `<div class="block"><div class="h-row"><h3>Mounts</h3>${skipMedia}</div><div class="checks">${mountsList}</div>
+    + (items.length ? `<div class="block"><div class="h-row"><h3>Mounts</h3>${skipBulk}</div><div class="checks">${mountsList}</div>
       <p class="hint">Unchecked mounts are skipped. Mounts added later are included automatically.</p></div>` : '') + `<div class="block"><h3><label for="ownLeave">Exclude patterns</label></h3>
       ${leaveField('ownLeave', own.leave, own.kind === 'stack' ? 'Prefix with service name for one service: ' + mono(((own.cs[0] || {}).name || 'web') + ':*.log') + '.' : '')}</div>` + (own.kind === 'container' ? `<div class="block">${fold('Advanced', 'Pre/post hooks', ownCommands(), own.pre || own.post || own.error)}</div>` : ''));
   $('dFoot').innerHTML = `<span class="left">${ownOf(own.target) ? '<button class="btn quiet" data-act="own-reset">Reset</button>' : ''}</span><button class="btn quiet" data-act="close-drawer">Cancel</button><button class="btn primary" data-act="own-save">Save</button>`;
@@ -2654,7 +2657,7 @@ function ownCommands() {
 async function saveOwn(reset) {
   const me = own;
   try {
-    const res = await post('/api/container-settings', { target: me.target, quiesce_mode: reset ? '' : me.quiesce, include_image: reset ? '' : me.image, exclude: reset ? [] : [...me.out], leave_out: reset ? [] : lines(me.leave), pre_exec: reset ? '' : me.pre.trim(), post_exec: reset ? '' : me.post.trim(), exec_timeout_s: reset ? 0 : me.limit, media_ok: !reset && me.cs.flatMap(serviceItems).some(i => i.media) });
+    const res = await post('/api/container-settings', { target: me.target, quiesce_mode: reset ? '' : me.quiesce, include_image: reset ? '' : me.image, exclude: reset ? [] : [...me.out], leave_out: reset ? [] : lines(me.leave), pre_exec: reset ? '' : me.pre.trim(), post_exec: reset ? '' : me.post.trim(), exec_timeout_s: reset ? 0 : me.limit, media_ok: !reset && me.cs.flatMap(serviceItems).some(i => i.ask) });
     if (!res.ok) throw new Error(res.error || 'DDD rejected it');
     let jobsChanged = false;
     if (!reset && !me.isSelf) {
@@ -3749,7 +3752,7 @@ function renderTargets() {
   renderScheduleItems();
 }
 /* Everything is in a backup until somebody says otherwise. What is large and could be had again is worth one question. */
-const mediaToAsk = c => serviceItems(c).filter(i => i.media && !ownFor(i.c).out(i.m) && !ownFor(i.c).mediaOk);
+const mediaToAsk = c => serviceItems(c).filter(i => i.ask && !ownFor(i.c).out(i.m) && !ownFor(i.c).mediaOk);
 function mediaAsked() {
   const by = new Map();
   for (const c of allContainers().filter(jobCovers)) {
@@ -3761,7 +3764,7 @@ function mediaAsked() {
 function renderScheduleItems() {
   const by = mediaAsked(), own = [...sf.off, ...sf.leave];
   let html = '';
-  if (by.size) html += `<h3>Could be skipped</h3><p class="hint" style="margin:-4px 0 10px">These look like media or downloads. They are backed up unless you skip them, and can make backups very large.</p>
+  if (by.size) html += `<h3>Could be skipped</h3><p class="hint" style="margin:-4px 0 10px">These look like media, downloads or caches, or are on a network drive. They are backed up unless you skip them, and can make backups very large.</p>
     <div class="asks">${[...by].map(([t, items]) => `<div class="ask"><div><b>${esc(cutTarget(t))}</b><div class="meta mono trunc" title="${esc([...new Set(items.map(i => hostPath(i.m.source)))].join('\n'))}">${esc([...new Set(items.map(i => i.m.destination))].join(', '))}</div></div>
       <button type="button" class="btn sm" data-act="media-skip" data-target="${esc(t)}" aria-label="Skip these folders of ${esc(cutTarget(t))}">Skip</button><button type="button" class="btn quiet sm" data-act="media-keep" data-target="${esc(t)}" aria-label="Keep these folders of ${esc(cutTarget(t))}">Back up</button></div>`).join('')}</div>`;
   if (own.length) html += `<p class="hint"${by.size ? '' : ' style="margin-top:0"'}>Only this job also leaves out <span class="mono">${esc(own.join(', '))}</span>. <button type="button" class="link" data-act="sch-own-clear">Include again</button></p>`;
@@ -3776,7 +3779,7 @@ async function answerMedia(t, skip) {
   try {
     const res = await post('/api/container-settings', skip ? { ...was, exclude: [...new Set([...was.exclude, ...items.map(i => t.startsWith('stack:') ? i.c.name + ':' + i.m.destination : i.m.destination)])] } : { ...was, media_ok: true });
     if (!res.ok) throw new Error(res.error || 'DDD rejected it');
-    toast(cutTarget(t) + (skip ? ': its media is skipped in every backup' : ': its media is backed up too'), 'ok');
+    toast(cutTarget(t) + (skip ? ': these folders are skipped in every backup' : ': these folders are backed up too'), 'ok');
   } catch (e) { toast('Could not save: ' + e.message, 'err'); }
   await loadContainers();
 }

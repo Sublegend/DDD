@@ -26,6 +26,26 @@ pub fn is_one(m: ddd.golden_record.MountInfo) -> bool {
     m.mount_type == "volume" && (m.driver == "local" || m.driver.is_empty()) && (is_windows_share(m) || kind(m) == "nfs" || kind(m) == "nfs4")
 }
 
+/// Does this volume, as Docker lists it, keep its files on another computer?
+pub fn is_remote(v: view std.json.Value) -> bool {
+    let driver = ddd.golden_record.ascii_lower(ddd.orchestrator.get_jstr(v, "Driver"))
+    let kind = ""
+    if v.get_view("Options") is .Some(o) { kind = ddd.golden_record.ascii_lower(ddd.orchestrator.get_jstr(o, "type")) }
+    if driver.is_empty() || driver == "local" { return ddd.mount_guard.is_remote_kind(kind) }
+    for part in ["nfs", "cifs", "smb", "sshfs", "rclone", "glusterfs", "ceph"] { if driver.contains(part) { return true } }
+    false
+}
+
+/// The names of all such volumes. Empty when Docker does not say.
+pub fn remote_volumes(sock_path: str) -> Vec<str> needs { std.sys.Net } {
+    let out = Vec.new<str>()
+    let all = try { ddd.docker_api.get_json(sock_path, "/volumes")? } catch { _ => return out }
+    if all.get_view("Volumes") is .Some(vs) {
+        for i in 0u64..vs.len() { if vs.at_view(i) is .Some(v) { if is_remote(v) { out.push(ddd.orchestrator.get_jstr(v, "Name")) } } }
+    }
+    out
+}
+
 /// The options come from an archive. With others than these, Docker would show a folder of this computer instead.
 /// Returns an error text.
 pub fn error_in(m: ddd.golden_record.MountInfo) -> str {

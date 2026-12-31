@@ -13,6 +13,8 @@ pub struct MountInfo {
     driver_opts: Vec<str> = [], // its options, as "key=value"
     propagation: str = "", // non-default bind mount propagation (e.g. "rslave", "rshared")
     looks_like_media: bool = false, // set for whoever chooses what to back up, see `is_media_mount`; no archive holds it
+    looks_like_cache: bool = false, // the same, see `is_cache_mount`
+    on_network: bool = false,       // the same: a volume on another computer, such as a NAS
 }
 
 /// Is this where a container keeps bulk media or downloads, judged by the path alone? Config folders never count.
@@ -22,6 +24,22 @@ pub fn is_media_mount(destination: str) -> bool {
     if !destination.starts_with("/") || parts.contains("config") { return false }
     let at: u64 = if parts.len() > 2u64 && ["data", "mnt", "srv", "storage"].to_vec().contains(parts[1u64]) { 2u64 } else { 1u64 }
     ["movies", "films", "tv", "shows", "series", "anime", "music", "audiobooks", "media", "downloads", "torrents", "usenet", "incomplete"].to_vec().contains(parts[at])
+}
+
+/// Is this where a container keeps what it can make again, judged by the path alone?
+pub fn is_cache_mount(destination: str) -> bool {
+    if !destination.starts_with("/") { return false }
+    for p in ascii_lower(destination).split("/") { if ["cache", ".cache", "caches", "transcode", "transcodes", "tmp", "temp"].to_vec().contains(p) { return true } }
+    false
+}
+
+/// What to tell whoever chooses what to back up.
+pub fn mount_tags(m: MountInfo, on_network: bool = false) -> Vec<str> {
+    let out = Vec.new<str>()
+    if m.looks_like_media { out.push("media") }
+    if m.looks_like_cache { out.push("cache") }
+    if m.on_network || on_network { out.push("network") }
+    out
 }
 
 /// A mount of a restored container.
