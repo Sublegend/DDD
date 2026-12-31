@@ -38,7 +38,8 @@ One decision per question. When an answer leaves something open, ask about that 
 ### 5. Check and Hand Over
 1. Run the job once with `ddd schedule run <id>`, then `ddd verify --all`. A container that was paused for its backup can show as `unhealthy` until its next health check. With a `FailingStreak` of 0, nothing failed.
 2. Offer to test a restore: `ddd drill run stack:<name>` starts a copy of an app beside the original, without its ports and without internet, tells whether it runs, and removes it again. Take a small app.
-3. Tell the user, in a few lines:
+3. Run `ddd checkup`. It lists what is wrong and what is still open, with the command that helps. Settle its problems and what is still to do, or ask about it.
+4. Tell the user, in a few lines:
    - the address of the web page, whether its password is chosen, and where the key is
    - what is backed up, when, and how many backups are kept
    - what is left out. Name what cannot be replaced, such as photos: DDD does not protect it

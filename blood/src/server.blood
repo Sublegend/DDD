@@ -1215,39 +1215,26 @@ fn current_problems(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync
     let bad = folder_problem(ctx, st_shared)
     let no_key = ddd.crypt.Keys.problem()
     if bad.is_empty() && !no_key.is_empty() { return ["No backups are made: ${no_key}"].to_vec() }
-    let (all, checks, copies, settings, failed) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Vec<str>, Map<str, str>, ddd.offsite.Memory, ddd.state.AppSettings, Vec<ddd.state.DrillRecord>) =>
-        let all = ddd.state.schedule_problems(st.schedules, now_s)
-        let away = ddd.offsite.problem(ctx.place, st.offsite)
-        if !away.is_empty() { all.push(away) }
-        let failed = Vec.new<ddd.state.DrillRecord>()
-        for d in st.drills { if !d.ok { failed.push(d.clone()) } }
-        (all, st.verified.clone(), st.offsite.clone(), st.settings.clone(), failed)
+    let (jobs, checks, copies, settings, drills) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Vec<ddd.state.ScheduleItem>, Map<str, str>, ddd.offsite.Memory, ddd.state.AppSettings, Vec<ddd.state.DrillRecord>) =>
+        (st.schedules.clone(), st.verified.clone(), st.offsite.clone(), st.settings.clone(), st.drills.clone())
     }
     if !bad.is_empty() {
         // Nothing can be said about archives that are out of reach.
         let out = [bad].to_vec()
-        for p in all { out.push(p.clone()) }
+        for p in ddd.checkup.job_problems(ctx.place, copies, jobs, now_s) { out.push(p.clone()) }
         return out
     }
-    let noted = Vec.new<str>()
-    checks.for_each { (name: str, note: str) -> () => if note.starts_with("bad ") { noted.push(name.clone()) } }
-    let bad_ones = ddd.care.damaged(ctx.backup_dir, noted, checks)
-    if !bad_ones.is_empty() {
-        let away = Vec.new<str>()
-        if ctx.place.usable() {
-            for it in archives(ctx, st_shared) {
-                if bad_ones.contains(it.filename) && copies.has(it.filename, it.size_bytes) { away.push(it.filename.clone()) }
-            }
-        }
-        all.push(ddd.care.damage_problem(bad_ones, away))
-    }
-    for p in ddd.state.unread_problems(ctx.data()) { all.push(p.clone()) }
-    if settings.drill_every_days > 0u64 && !failed.is_empty() {
-        let there = Vec.new<str>()
-        for it in archives(ctx, st_shared) { there.push("${it.kind}:${it.target_name}") }
-        for p in ddd.care.drill_problems(failed, settings.drill_skip, there) { all.push(p.clone()) }
-    }
-    all
+    let items = if ddd.checkup.needs_archives(checks, settings, drills) { archives(ctx, st_shared) } else { [] }
+    ddd.checkup.problems(ctx.dirs(), ctx.place, copies, checks, settings, jobs, drills, items, now_s)
+}
+
+/// What is wrong, and what is still open after setting DDD up.
+fn checkup(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, login: str, now_s: u64) -> Vec<ddd.checkup.Point> needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ddd.crypt.Keys } {
+    let wrong = current_problems(ctx, st_shared, now_s)
+    let items = if folder_problem(ctx, st_shared).is_empty() { archives(ctx, st_shared) } else { [] }
+    let snap: Option<ddd.orchestrator.DiscoverySnapshot> = try { .Some(ddd.orchestrator.discover_containers(ctx.sock_path, ctx.self_cfg)?) } catch { _ => .None }
+    let (jobs, settings, drills) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Vec<ddd.state.ScheduleItem>, ddd.state.AppSettings, Vec<ddd.state.DrillRecord>) => (st.schedules.clone(), st.settings.clone(), st.drills.clone()) }
+    ddd.checkup.look(ddd.checkup.Facts { problems: wrong, login: login.clone(), encrypted: ddd.crypt.Keys.is_on(), copied: ctx.place.is_set, settings: settings, jobs: jobs, own: ddd.state.load_container_settings(ctx.data()), drills: drills, items: items, scopes: ddd.state.load_scopes(ctx.data()) }, snap)
 }
 
 /// Send a message to the address in the settings. Good news goes only to those who asked for all of it.
@@ -2756,6 +2743,7 @@ fn handle_connection(
             role: role,
             place: ctx.place.clone(),
             actor: "mcp:${peer_ip}",
+            auth: .Some(auth.clone()),
         }
         let checks = ddd.state.load_checks(ctx.data())
         let resp_opt = ddd.mcp.handle_mcp_request(
@@ -3118,6 +3106,12 @@ fn handle_connection(
         let said = if !why.is_empty() { ddd.config.error_json(why) } else { load_config(ctx, st_shared, if from.is_empty() { get_jstr(body, "name") } else { from }, text, only_look, peer_ip) }
         let good = said.starts_with("{\"ok\":true")
         send_json(fd, if good { 200u64 } else { 400u64 }, if good { "OK" } else { "Bad Request" }, said)
+        return .None
+    }
+
+    // 7b. What is wrong, and what is still open after a setup
+    if req.method == "GET" && req.path == "/api/checkup" {
+        send_json(fd, 200u64, "OK", ddd.checkup.to_json(checkup(ctx, st_shared, auth.standing(), now_s)))
         return .None
     }
 

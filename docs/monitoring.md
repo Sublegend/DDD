@@ -12,6 +12,10 @@ Configure notifications under **Settings**, or with `ddd alerts set --url <addre
 - **Health endpoint:** `GET /api/health` returns `"backups_ok": false` whenever a scheduled backup failed/incomplete, a damaged archive is detected, a restore drill failed, offsite copying has been failing, or a mounted folder is missing.
 - **Damaged settings files:** A file in `.ddd/` that cannot be decoded is kept as `<name>.damaged` and reported as a problem. While `container_settings.json` is unknown no backups are made, and while DDD cannot tell which archives must stay, nothing is pruned. While `made_by.json` or `stays_here.json` is unknown, nothing is copied offsite either. While `checks.json` is unknown, every incremental backup becomes a full one. Repair the file and give it back its name, or delete the `.damaged` file to start without its contents.
 
+### What Is Still to Set Up
+
+`docker exec ddd /ddd checkup` (also `GET /api/checkup` and the MCP tool `ddd_checkup`) lists what is wrong and what is still open: apps that no job covers, large folders nobody decided about, jobs that never ran, no alerts, no tested restore, no encryption, and no second copy. The **Docker** tab shows what is open as **Finish setup**, where a line can be hidden for that browser. Only real problems change `"backups_ok"` and the exit code.
+
 ---
 
 ## Regular Integrity Checks & Automated Restore Drills

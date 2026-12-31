@@ -120,8 +120,11 @@ h3 { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
 #signOut { margin-right: -11px; }
 #schTargets { margin-top: 10px; max-height: 340px; overflow: auto; }
 .asks { border-top: 1px solid var(--line); }
-.ask { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 13.5px; }
-.ask > div { flex: 1; min-width: 0; }
+.ask, .open-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+.ask > div, .open-row > div { flex: 1; min-width: 0; }
+.setup { margin: 0 0 26px; }
+.setup h2 { font-size: 14px; margin-bottom: 8px; }
+.setup .meta { white-space: normal; overflow-wrap: anywhere; }
 .btn.sm { height: 29px; padding: 0 11px 2px; }
 .icon-btn { width: 30px; height: 30px; display: inline-grid; place-items: center; border-radius: var(--r); color: var(--dim); }
 .icon-btn:hover { background: var(--raised); color: var(--text); }
@@ -861,6 +864,7 @@ fn ui_body_html() -> str {
         </div>
       </div>
       <div id="problems" class="problems" role="status" hidden></div>
+      <div id="setup" class="setup" hidden></div>
       <div id="dockerList"></div>
     </section>
 
@@ -1348,6 +1352,53 @@ function renderProblems() {
   el.hidden = !ps.length;
   el.innerHTML = ps.map(p => callout('err', esc(p))).join('') + (ps.length ? '<button class="btn quiet sm" style="margin-left:-11px" data-act="tab" data-view="jobs">Open jobs</button>' : '');
 }
+/* What is still open after setting DDD up. The server makes the list, so that `ddd checkup` says the same. */
+let setupHidden = [], setupTimer = 0;
+try { setupHidden = JSON.parse(localStorage.getItem('ddd-setup-hidden')) || []; } catch { /* nothing is hidden */ }
+const setupKey = p => p.id + ' ' + (p.targets || []).slice().sort().join(' ');
+const checkupSoon = () => { clearTimeout(setupTimer); setupTimer = setTimeout(loadCheckup, 250); };
+async function loadCheckup() {
+  if (state.readOnly) return;
+  try { state.open = ((await api('/api/checkup')).points || []).filter(p => p.level !== 'problem'); renderSetup(); } catch { /* keep the last list */ }
+}
+const SETUP = {
+  password: ['Choose one', () => showLogin(false, 'first', '', true)],
+  jobs: ['Add a job', () => { switchView('jobs'); toggleScheduleForm(true); }],
+  not_covered: ['Open jobs', () => switchView('jobs')],
+  first_run: ['Run now', p => { switchView('jobs'); runSchedule(p.targets[0]); }],
+  alerts: ['Set up', () => openSetting('notUrl')],
+  restore_test: ['Set up', () => openSetting('careDrill')],
+  encryption: ['See how', () => openSetting('sysInfo')],
+  second_copy: ['See how', () => openSetting('offsite')]
+};
+function openSetting(id) {
+  switchView('settings');
+  const el = $(id);
+  el.scrollIntoView({ block: 'center' });
+  if (el.matches('input, select')) el.focus({ preventScroll: true });
+}
+/* The folders by the stack or container that keeps the answer. */
+function setupFolders(p) {
+  const by = new Map();
+  for (const c of allContainers()) {
+    const mine = (c.mount_details || []).filter(m => p.targets.includes(c.name + ':' + m.destination)).map(m => ({ c, m })), t = c.stack_name ? 'stack:' + c.stack_name : 'container:' + c.name;
+    if (mine.length) by.set(t, [...(by.get(t) || []), ...mine]);
+  }
+  return by;
+}
+function renderSetup() {
+  const shown = (state.open || []).filter(p => (p.id === 'folders' || SETUP[p.id]) && !setupHidden.includes(setupKey(p)));
+  const hide = p => `<button type="button" class="icon-btn" data-act="setup-hide" data-key="${esc(setupKey(p))}" title="Hide" aria-label="Hide: ${esc(p.text)}">${icon('x')}</button>`;
+  const all = shown.flatMap(p => p.id === 'folders'
+    ? [...setupFolders(p)].map(([t, items]) => `<div class="open-row"><div>Should backups of <b>${esc(cutTarget(t))}</b> hold these folders? They look large or easy to get again.<div class="meta mono">${esc([...new Set(items.map(i => i.m.destination))].join(', '))}</div></div>
+      <button type="button" class="btn sm" data-act="setup-folders" data-target="${esc(t)}" data-skip="1" aria-label="Skip these folders of ${esc(cutTarget(t))}">Skip</button><button type="button" class="btn quiet sm" data-act="setup-folders" data-target="${esc(t)}" aria-label="Back up these folders of ${esc(cutTarget(t))}">Back up</button></div>`)
+    : `<div class="open-row"><div>${esc(p.text)}${p.id === 'not_covered' ? `<div class="meta">${esc(p.targets.map(cutTarget).join(', '))}</div>` : ''}</div>
+      <button type="button" class="btn sm" data-act="setup-go" data-key="${esc(setupKey(p))}">${SETUP[p.id][0]}</button>${hide(p)}</div>`);
+  /* The containers below matter more, so it stays short. */
+  const rows = (state.showAll.setup ? all : all.slice(0, 3)).join('');
+  $('setup').hidden = !rows;
+  keepHtml($('setup'), rows && `<h2>Finish setup</h2><div class="asks">${rows}</div>${all.length > 3 ? `<button type="button" class="btn quiet sm" style="margin:6px 0 0 -11px" data-act="show-all" data-key="setup">${state.showAll.setup ? 'Show fewer' : 'Show all ' + all.length}</button>` : ''}`);
+}
 /* ---------- storage ---------- */
 function renderStorage() {
   const h = state.health, mono = x => `<span class="mono">${esc(x)}</span>`;
@@ -1385,6 +1436,7 @@ async function loadContainers() {
     state.dockerError = '';
   } catch (e) { state.dockerError = e.message; }
   renderDocker();
+  renderSetup();
   if (!$('schForm').hidden) renderTargets();
 }
 /* The server remembers the list for a minute. `afresh` makes it look into the folder again. */
@@ -1416,6 +1468,7 @@ async function loadSchedules() {
     renderSchedules();
     renderBackups();
     renderDocker();
+    checkupSoon();
   } catch { /* keep the last list */ }
 }
 async function loadSettings() {
@@ -1444,7 +1497,7 @@ async function loadSettings() {
   } catch { /* keep the last values */ }
 }
 async function refreshAll() {
-  await Promise.all([loadHealth(), loadContainers(), loadBackups(), loadSchedules(), state.view === 'settings' ? loadSettings() : null]);
+  await Promise.all([loadHealth(), loadContainers(), loadBackups(), loadSchedules(), loadCheckup(), state.view === 'settings' ? loadSettings() : null]);
 }
 
 /* ---------- navigation ---------- */
@@ -2687,6 +2740,7 @@ async function saveOwn(reset) {
     toast(reset ? 'Reset to defaults' : 'Settings saved', 'ok');
     if (jobsChanged) await loadSchedules();
     loadContainers();
+    checkupSoon();
   } catch (e) { me.error = 'Could not save: ' + e.message; renderOwn(); }
 }
 
@@ -3774,7 +3828,9 @@ function renderScheduleItems() {
 /* The answer is kept with the stack or container, so it counts for every backup of it. */
 async function answerMedia(t, skip) {
   const items = mediaAsked().get(t);
-  if (!items) return;
+  if (items) await saveMedia(t, skip, items);
+}
+async function saveMedia(t, skip, items) {
   const was = ownOf(t) || { target: t, exclude: [] };
   try {
     const res = await post('/api/container-settings', skip ? { ...was, exclude: [...new Set([...was.exclude, ...items.map(i => t.startsWith('stack:') ? i.c.name + ':' + i.m.destination : i.m.destination)])] } : { ...was, media_ok: true });
@@ -3782,6 +3838,7 @@ async function answerMedia(t, skip) {
     toast(cutTarget(t) + (skip ? ': these folders are skipped in every backup' : ': these folders are backed up too'), 'ok');
   } catch (e) { toast('Could not save: ' + e.message, 'err'); }
   await loadContainers();
+  checkupSoon();
 }
 function pickTarget(t, on) {
   if (sf.what === 'all') { if (on) sf.skip.delete(t); else sf.skip.add(t); }
@@ -3928,6 +3985,7 @@ async function saveCare(e) {
     if (!res.ok) throw new Error(res.error || 'DDD rejected them');
     state.settings = next;
     toast('Saved', 'ok');
+    checkupSoon();
   } catch (err) { toast('Could not save: ' + err.message, 'err'); }
 }
 async function saveNotify() {
@@ -3937,6 +3995,7 @@ async function saveNotify() {
   if ($('notAuth').value.trim() && !res.notify_login) toast('The saved login belongs to another server. Enter the one for this address', 'err');
   state.settings.notify_auth = $('notAuth').value = res.notify_login ? '********' : '';
   state.settings.notify_on = $('notOn').value;
+  checkupSoon();
   return true;
 }
 function validSchedule(x) {
@@ -4054,6 +4113,9 @@ const ACTIONS = {
   'refresh-backups': async (d, el) => { const b = $('bRefresh'); b.disabled = true; await Promise.all([loadBackups(true), loadHealth()]); b.disabled = false; },
   'move-leftovers': moveLeftovers,
   logout,
+  'setup-go': d => { const p = (state.open || []).find(x => setupKey(x) === d.key); if (p) SETUP[p.id][1](p); },
+  'setup-hide': d => { setupHidden = [...setupHidden, d.key].slice(-60); try { localStorage.setItem('ddd-setup-hidden', JSON.stringify(setupHidden)); } catch { /* only for now */ } renderSetup(); },
+  'setup-folders': d => { const p = (state.open || []).find(x => x.id === 'folders'), items = p && setupFolders(p).get(d.target); if (items) return saveMedia(d.target, !!d.skip, items); },
   'choose-password': () => showLogin(false, 'first', '', true),
   'change-password': () => showLogin(false, 'other', '', true),
   'keep-password': keepPassword,
@@ -4134,7 +4196,7 @@ const ACTIONS = {
   'sch-cancel': () => toggleScheduleForm(false),
   'sch-run': d => runSchedule(d.id),
   'sch-del': d => deleteSchedule(d.id),
-  'show-all': d => { state.showAll[d.key] = !state.showAll[d.key]; ({ history: renderHistory, drills: renderDrills }[d.key] || renderAudit)(); }
+  'show-all': d => { state.showAll[d.key] = !state.showAll[d.key]; ({ history: renderHistory, drills: renderDrills, setup: renderSetup }[d.key] || renderAudit)(); }
 };
 /* After a failure, re-check Docker but keep what the user had chosen. */
 async function openRestoreKeeping(old) {

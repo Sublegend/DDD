@@ -711,6 +711,7 @@ async function main() {
     // The bar of a running job moves the rows away from the mouse when it comes or goes.
     await waitFor('no job runs', () => browser.evalJs(`!Object.values(state.jobs).some(jobActive)`), 30000);
     await sleep(400);
+    await browser.evalJs(`document.querySelector('#dockerList .row').scrollIntoView({ block: 'center' })`);
     await browser.hover('#dockerList .row .name');
     await sleep(400);
     const hovered = await browser.evalJs(tones);
@@ -978,6 +979,25 @@ async function main() {
     await waitFor('the group is gone', () => browser.evalJs(`!groupOf('container:app-one').length`));
     const left = await browser.evalJs(`api('/api/backups').then(r => ({ mine: r.archives.filter(a => a.target_name === 'app-one').length, all: r.archives.length }))`);
     check('Delete all removes this group and nothing else', left.mine === 0 && left.all === others && others > 0, JSON.stringify({ left, others }));
+
+    // What is still open after setting DDD up
+    await browser.evalJs(`localStorage.removeItem('ddd-setup-hidden'); post('/api/settings', { notify_url: '' }).then(() => post('/api/schedules', { id: 'only-one', target_kind: 'container', target_name: 'app-one', schedule: '0 3 1 1 *' })).then(() => { history.replaceState(null, '', '#docker'); location.reload(); })`);
+    const setup = () => browser.evalJs(`(() => { const el = document.getElementById('setup'); return el && !el.hidden && el.offsetParent ? el.innerText : ''; })()`);
+    const openPoints = await waitFor('the open points', async () => { const t = await setup().catch(() => ''); return /No backup job covers/.test(t) && t; });
+    check('the Docker tab lists what is still to set up', /Finish setup/i.test(openPoints), openPoints);
+    const checkupSays = dind('exec', 'ddd', '/ddd', 'checkup');
+    check('ddd checkup says the same', /Nobody gets a message when a backup fails/.test(checkupSays) && /ddd alerts set/.test(checkupSays), checkupSays);
+    check('and names what no job covers, but not DDD itself or what one covers', /No backup job covers/.test(checkupSays) && !/container:(ddd|app-one)\b/.test(checkupSays), checkupSays);
+    check('it stays short until all of it is asked for', await browser.evalJs(`document.querySelectorAll('#setup .open-row').length === 3 && (document.querySelector('#setup [data-act="show-all"]').click(), document.querySelectorAll('#setup .open-row').length > 3)`));
+    const go = text => `[...document.querySelectorAll('#setup .open-row')].find(x => x.textContent.includes('${text}')).querySelector`;
+    await browser.evalJs(`${go('Nobody gets')}('[data-act="setup-go"]').click()`);
+    check('its button leads to the place', await browser.evalJs(`!document.getElementById('v-settings').hidden && document.activeElement.id === 'notUrl'`));
+    await browser.click('button[data-act="tab"][data-view="docker"]');
+    await browser.evalJs(`${go('Nobody gets')}('[data-act="setup-hide"]').click()`);
+    check('a line can be hidden', !/Nobody gets a message/.test(await setup()));
+    await browser.evalJs('location.reload()');
+    await waitFor('the page', () => browser.evalJs(`document.querySelectorAll('#dockerList .row').length >= 3 && Array.isArray(state.open)`).catch(() => false));
+    check('and stays hidden', !/Nobody gets a message/.test(await setup()));
 
     // 9. Nobody has chosen a password yet: the first visit asks for one, and Settings changes it
     await env.restartDdd('');
