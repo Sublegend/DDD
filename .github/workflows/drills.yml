@@ -28,7 +28,7 @@ jobs:
           - { name: restore-2, run: "python3 -u blood/drill/restore_drill.py run", targets: "2", shard: "2/3" }
           - { name: restore-3, run: "python3 -u blood/drill/restore_drill.py run", targets: "2", shard: "3/3" }
           - { name: chaos, run: "python3 -u blood/drill/chaos_checks.py" }
-          - { name: edge, run: "DDD_EDGE_JOBS=2 python3 -u blood/drill/edge_checks.py disk target_disk drive key mysql80 mysql84 mariadb11 split upgrade" }
+          - { name: edge, run: "DDD_EDGE_JOBS=2 python3 -u blood/drill/edge_checks.py disk target_disk drive key mysql80 mysql84 mariadb11 split marker upgrade" }
           - { name: arm64, run: "python3 -u blood/drill/edge_checks.py arm64", runner: ubuntu-26.04-arm, arch: arm64 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

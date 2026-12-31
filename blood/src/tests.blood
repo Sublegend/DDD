@@ -3761,6 +3761,31 @@ test "backups_stop_when_the_drive_is_not_mounted" {
     }
 }
 
+const OWN_ID: str = "4d4118b5b3d2406360ffcba9d49bf47e4bca4cd7bfea16a1c331736a49b3036f"
+
+fn there(line: str) -> bool { ddd.mount_guard.is_surely_there("2150 1 0:99 / / rw - overlay overlay rw\n2169 2154 ${line}\n2394 2154 8:64 /var/lib/docker/containers/${OWN_ID}/hosts /etc/hosts rw,relatime - ext4 /dev/sde rw\n", "/backups") }
+
+test "ddd_sees_for_itself_which_folders_are_there" {
+    // A volume of Docker, a network drive, and the top of a drive
+    assert there("8:64 /var/lib/docker/volumes/ddd-data/_data /backups rw,relatime master:270 - ext4 /dev/sde rw")
+    assert there("0:58 / /backups rw,relatime - cifs //nas/share rw,vers=3.0")
+    assert there("0:58 /ddd /backups rw,relatime - nfs4 nas:/share rw")
+    assert there("8:17 / /backups rw,relatime - xfs /dev/sdb1 rw")
+    // With Docker's folder on a drive of its own
+    assert ddd.mount_guard.is_surely_there("2169 2154 8:64 /volumes/x/_data /backups rw - ext4 /dev/sde rw\n2394 2154 8:64 /containers/${OWN_ID}/hosts /etc/hosts rw - ext4 /dev/sde rw", "/backups/ddd")
+    // A folder that can be the empty one below a drive that is gone, or on the computer's own disk
+    assert !there("8:64 /mnt/nas /backups rw,relatime - ext4 /dev/sde rw")
+    assert !there("8:17 /ddd /backups rw,relatime - ext4 /dev/sdb1 rw")
+    assert !there("8:17 /mnt/volumes/x/_data /backups rw,relatime - ext4 /dev/sdb1 rw")
+    assert !there("8:64 /srv/volumes/x/_data /backups rw,relatime - ext4 /dev/sde rw")
+    assert !there("0:112 /Users /backups rw,noatime - 9p C:\\134 rw,aname=drvfs")
+    assert !there("0:58 / /other rw,relatime - cifs //nas/share rw")
+    // The later mount covers the one before it.
+    assert !there("0:58 / /backups rw - cifs //nas/share rw\n2170 2154 8:64 /mnt/nas /backups rw - ext4 /dev/sde rw")
+    // Outside of a container nobody knows.
+    assert !ddd.mount_guard.is_surely_there("2169 2154 0:58 / /backups rw,relatime - cifs //nas/share rw", "/backups")
+}
+
 fn offset_of(tz: str, time: str) -> i64 {
     let z = match ddd.zones.find(tz) { .Some(z) => move z, .None => return -1i64 }
     let at = try { std.time.parse_rfc3339(time)? } catch { _ => return -2i64 }
@@ -8196,7 +8221,7 @@ test "each_folder_has_its_own_guard" {
     provide { std.sys.Host } {
         let id = std.text.repeat("ab", 32u64)
         let own = "9 1 8:1 /var/lib/docker/containers/${id}/hosts /etc/hosts rw - ext4 a rw\n1 0 0:30 / / rw - overlay o rw\n"
-        let all = "${own}21 1 8:1 /a /data rw - ext4 a rw\n22 1 8:2 / /backups rw - ext4 b rw\n24 1 8:3 / /offsite rw - ext4 c rw\n"
+        let all = "${own}21 1 8:1 /a /data rw - ext4 a rw\n22 1 8:2 /b /backups rw - ext4 b rw\n24 1 8:3 /c /offsite rw - ext4 c rw\n"
         let d = ddd.storage.Dirs { data: "/data", staging: "/data/staging", backup: "/backups" }
         let c = ddd.storage.guarded(d, "/offsite", all, true)
         assert c.data_apart && !c.staging_apart && c.staging_in_data && !c.backup_in_data
@@ -8210,6 +8235,9 @@ test "each_folder_has_its_own_guard" {
         assert one.expect_data_marker && one.backup_in_data && one.staging_in_data && !one.expect_marker && !one.expect_offsite_marker
         let old = ddd.storage.guarded(ddd.storage.Dirs.one("/backups"), "", all, true)
         assert old.expect_marker && !old.data_apart && !old.staging_apart && !old.expect_data_marker
+        // Nobody has to mark a volume of Docker or a network drive that is there.
+        let seen = ddd.storage.guarded(d, "/offsite", "${own}21 1 8:1 /var/lib/docker/volumes/v/_data /data rw - ext4 a rw\n22 1 0:40 / /backups rw - cifs //nas/b rw\n24 1 8:3 /c /offsite rw - ext4 c rw\n", true)
+        assert !seen.expect_data_marker && !seen.expect_marker && seen.expect_offsite_marker
     }
 }
 
