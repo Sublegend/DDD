@@ -89,6 +89,12 @@ fn post(address: ddd.outbound.Address, kind: str, auth: str, body: str) -> ddd.o
     ddd.outbound.Call { method: "POST", address: address.clone(), headers: headers, body: body.clone(), file: .None, into: "", into_at: 0u64 }
 }
 
+/// Send a message to see whether it arrives. Returns an error text.
+pub fn send_test(url: str, auth: str, ca_file: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if url.is_empty() { return "No address is set" }
+    send(Outgoing { kind: "message", job: "", url: url.clone(), auth: auth.clone(), title: "DDD test", text: "This is a test message from DDD. Messages about your backups arrive here.", tries: 0u64, not_before: 0u64 }, ca_file).0
+}
+
 /// The call that brings a message to a person.
 pub fn message_call(a: ddd.outbound.Address, login: str, title: str, text: str) -> ddd.outbound.Call {
     let service = service_of(a)

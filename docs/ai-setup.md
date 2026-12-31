@@ -37,12 +37,12 @@ One decision per question. When an answer leaves something open, ask about that 
 
 ### 5. Check and Hand Over
 1. Run the job once with `ddd schedule run <id>`, then `ddd verify --all`. A container that was paused for its backup can show as `unhealthy` until its next health check. With a `FailingStreak` of 0, nothing failed.
-2. Offer to test a restore: `ddd restore <archive>` makes a copy of an app beside the original, without its ports. Take a small app that sends and downloads nothing, and delete the copy and its volumes afterwards (their names contain `-restored`).
+2. Offer to test a restore: `ddd drill run stack:<name>` starts a copy of an app beside the original, without its ports and without internet, tells whether it runs, and removes it again. Take a small app.
 3. Tell the user, in a few lines:
    - the address of the web page, whether its password is chosen, and where the key is
    - what is backed up, when, and how many backups are kept
    - what is left out. Name what cannot be replaced, such as photos: DDD does not protect it
    - whether a restore was tested
-   - that nobody hears of a failed backup yet, and that you can help to set up alerts (**Settings → Notifications**)
+   - that nobody hears of a failed backup yet, and that you can help to set up alerts (`ddd alerts set --url <address>`, then `ddd alerts test`)
 
 In Windows PowerShell 5.1, leave out `2>&1` after `docker`: it shows ordinary messages in red, as if they were errors.

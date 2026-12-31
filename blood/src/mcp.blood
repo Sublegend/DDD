@@ -129,6 +129,26 @@ pub fn settings_change(args: view std.json.Value) -> Result<(ddd.state.SettingsC
     .Ok((c, skip_media, skip_caches))
 }
 
+/// The arguments of ddd_set_alerts_and_drills: the settings to change as a JSON object, empty for none, and whether to
+/// send a test message.
+pub fn care_change(args: view std.json.Value) -> Result<(str, bool), str> {
+    let parts = Vec.new<str>()
+    let try_it = maybe_bool(args, "send_test")? ?? false
+    if args is std.json.Value.Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "send_test" { continue }
+            if !["notify_url", "notify_auth", "notify_on", "drill_every_days", "drill_skip", "drill_internet"].to_vec().contains(keys[i]) { return .Err("ddd_set_alerts_and_drills has no argument '${keys[i]}'") }
+            if args.get_view(keys[i]) is .Some(v) { if !(v is std.json.Value.Null) { parts.push("${std.json.encode(keys[i])}:${v.encode()}") } }
+        }
+    }
+    if parts.is_empty() && !try_it { return .Err("Say what to change") }
+    .Ok((if parts.is_empty() { "" } else { "{${std.text.join(parts, ",")}}" }, try_it))
+}
+
+fn care_now(ctx: McpContext) -> str needs { std.sys.Fs } {
+    ddd.state.care_json(ddd.state.load_settings(ctx.data()), ddd.state.load_drills(ctx.data()), ddd.state.load_schedules(ctx.data()), ctx.role != ddd.auth.AuthRole.ReadOnly)
+}
+
 /// The saved settings, all or those of one target, as this caller may see them.
 fn saved_settings_json(ctx: McpContext, target: str, notes: Vec<str>) -> str needs { std.sys.Fs } {
     let all = ddd.state.load_container_settings(ctx.data())
@@ -213,13 +233,13 @@ One decision per question. When an answer leaves something open, ask about that 
 
 ### 5. Check and Hand Over
 1. Run the job once with `ddd schedule run <id>`, then `ddd verify --all`. A container that was paused for its backup can show as `unhealthy` until its next health check. With a `FailingStreak` of 0, nothing failed.
-2. Offer to test a restore: `ddd restore <archive>` makes a copy of an app beside the original, without its ports. Take a small app that sends and downloads nothing, and delete the copy and its volumes afterwards (their names contain `-restored`).
+2. Offer to test a restore: `ddd drill run stack:<name>` starts a copy of an app beside the original, without its ports and without internet, tells whether it runs, and removes it again. Take a small app.
 3. Tell the user, in a few lines:
    - the address of the web page, whether its password is chosen, and where the key is
    - what is backed up, when, and how many backups are kept
    - what is left out. Name what cannot be replaced, such as photos: DDD does not protect it
    - whether a restore was tested
-   - that nobody hears of a failed backup yet, and that you can help to set up alerts (**Settings → Notifications**)
+   - that nobody hears of a failed backup yet, and that you can help to set up alerts (`ddd alerts set --url <address>`, then `ddd alerts test`)
 
 In Windows PowerShell 5.1, leave out `2>&1` after `docker`: it shows ordinary messages in red, as if they were errors.
 
@@ -241,6 +261,8 @@ docker exec ddd /ddd schedule run <id> --json
 
 - `ddd containers [<target>] [--sizes] [--json]`: stacks and containers with state, database, mounts and saved settings. `[media]` (`looks_like_media` in JSON) marks media and download mounts by their path alone, `[cache]` (`looks_like_cache`) caches and temporary files. `[network]` (`on_network`) marks what is on another computer, such as a NAS: a volume always, a folder of the host only with `--sizes`. `--sizes` is the fast way to find the other large ones, such as photo libraries, ML caches and big `/data` volumes. With `--json` it adds `mount_sizes`, a list of `{"key":"<container>:<path>","bytes":…,"files":…,"capped":…,"on_network":…}` as in `sizes` of `POST /api/mount-sizes` (`capped`: there is more than that), and `mount_size_errors`, a list of `{"target","error"}` for what could not be measured. `<target>` is `stack:<name>` or `container:<name>`.
 - `ddd settings [get] [<target>]`, `settings set <target>`, `settings reset <target>`: the backup settings of `stack:<name>` or `container:<name>`. `set` changes only what it names: `--skip-media`, `--skip-caches`, `--keep-media`, `--exclude`, `--include`, `--leave-out`, `--clear-leave-out`, `--quiesce`, `--image`.
+- `ddd alerts`, `alerts set --url <address>`, `alerts test`, `alerts off`: who gets a message when a backup fails. An address or `--login` with a token in it is better sent on standard input: `--url -`.
+- `ddd drill`, `drill run <archive|target>`, `drill set --days <n>`: restore tests: how they went, one now, or by themselves after so many days.
 - `ddd schedule list`, `add`, `set`, `rm <id>`, `run <id>`: jobs. `set --id <id>` changes only what it names. A running DDD takes changes over at once. `run` waits for the result unless `--no-wait` is given.
 - In Git Bash on Windows, put `MSYS_NO_PATHCONV=1` before the command, or `/ddd` and `/path` are turned into Windows paths.
 
@@ -294,6 +316,7 @@ For a single run with other options use `POST /api/backup/container` or `POST /a
   - `ddd_list_schedules`: List configured interval/cron backup schedules.
   - `ddd_get_container_settings`: The saved backup settings of all containers and stacks, or of one (`{"target":"stack:media"}`; `saved` is false when it has none). A read-only token sees `********` in place of `pre_exec` and `post_exec`.
   - `ddd_list_offsite`: List the archives in the offsite storage (an S3 bucket, a WebDAV folder or another drive), and which of them are also here.
+  - `ddd_get_alerts_and_drills`: Whether anybody gets a message when a backup fails (the address itself is not shown), how often restores are tested, and how the last test of each container and stack went.
   - `ddd_audit_log`: Read recent entries from `.ddd/audit.jsonl` in the data folder (`{"limit":50}`).
 - Safe non-destructive (blocked under `DDD_READONLY_TOKEN`):
   - `ddd_backup_container`: Synchronous backup with optional `scope` (`full`|`data_only`|`config_only`|`custom`; `config_only` skips ALL volumes and bind mounts, also `/config`), `include_db_dump`, `include_volumes`, `include_binds`, `include_config`, `include_secrets`, `selected_volumes`, `selected_binds`, `exclude` (mounts to leave out; anything new is still included), `leave_out` (files and folders inside them, as in a .gitignore: `cache/`, `*.log`, `/config/Logs`, `db:*.bak`; the files of a database server always stay), `quiesce_mode` (`auto`|`live`|`pause`|`stop`; auto keeps containers running, pauses them for the moment their SQLite files are copied, pauses Redis, and stops a database that has no dump while its files are copied), `include_image` (`auto`|`always`|`never`; auto saves the image itself when no registry offers it).
@@ -302,6 +325,8 @@ For a single run with other options use `POST /api/backup/container` or `POST /a
   - `ddd_create_schedule`: Add/update an interval (`6h`, `daily`) or 5-field cron (`0 3 * * *`) backup job for one container or stack, a `list` of `targets`, or `all` except `skip`, with a `name`, `keep_last` per target (and `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`), `quiesce_mode` and `include_image`. It follows the backup settings of each container and stack; `exclude` and `leave_out` are job-specific overrides on top of them, so put media, downloads and caches into `ddd_set_container_settings`. `style` `changes` saves only what changed since the last full backup. Cron times are in the time zone of the server (`TZ`, else UTC).
   - `ddd_set_container_settings`: Set how every backup of a `stack:<name>` or `container:<name>` is made (`{"target":"stack:media","skip_media":true,"leave_out":["cache/"]}`). Only what is named changes: `exclude` and `leave_out` (each replaces its list; `[]` empties it), `quiesce_mode`, `include_image` (`""` for no wish), `media_ok` (the media is wanted), `pre_exec`, `post_exec`, `exec_timeout_s`. `skip_media` adds the mounts that look like media or downloads to `exclude`. `reset` forgets what was saved before. Changing `pre_exec` or `post_exec` needs `"confirm":true`, because they run commands inside the container.
   - `ddd_run_schedule`: Run a job now by its `id` from `ddd_list_schedules` and wait for the result (`{"ok":true,"job_id":"...","job":{...}}`), so there is nothing to poll. It takes as long as the backup: set the timeout of your client accordingly.
+  - `ddd_set_alerts_and_drills`: Set who gets a message when a backup fails (`{"notify_url":"https://ntfy.sh/<topic>","send_test":true}`) and how often DDD tests restores by itself (`{"drill_every_days":30}`). Only what is named changes: `notify_url`, `notify_auth`, `notify_on`, `drill_every_days`, `drill_skip`, `drill_internet`.
+  - `ddd_run_drill`: Test whether a backup can be restored and wait for the result (`{"target":"stack:blog"}` for its newest backup, or `archive_filename`). The copy is removed again.
   - `ddd_delete_schedule`: Remove a schedule by `id`.
   - `ddd_fetch_offsite`: Bring an archive back from the offsite storage, with the full backup it builds on (`{"archive_filename":"..."}`).
 - Explicitly guarded destructive (requires `"confirm": true` AND blocked under `DDD_READONLY_TOKEN`):
@@ -343,7 +368,7 @@ For a single run with other options use `POST /api/backup/container` or `POST /a
   - `"style":"changes"` saves only what changed since the newest full backup of each target (default `full`). Without a full one the run makes one. Such an archive is called `<name>_<time>~<time of the full one>` and can only be restored with that full archive next to it. For a database with a dump it holds the dump instead of the files. `POST /api/backup/*` takes `style` as well.
 - `DELETE /api/schedules/<id>`
 - `POST /api/schedules/<id>/run[?wait=true|?sync=1]` — Start a job now. Returns `202` with `{"ok":true,"job_id":"..."}` at once, or with `?wait=true` when it is over: `200` with `{"ok":true,"job_id":"...","job":{...}}`, or `500` with `ok` false and `error` when it failed, was cancelled or is incomplete. `409` while the job is already waiting or running, `503` when DDD stops first. Set the timeout of your client accordingly.
-- `GET /api/drills` — How the last restore drill of each container and stack went. `POST /api/drills` — Body: `{"archive_filename":"..."}`. Job (`GET /api/jobs/<id>`) that restores the archive as a copy without ports and, unless `drill_internet` is set, without internet, loads the database dump if that is how it is restored, waits until the containers are healthy or keep running, and removes everything again. The original is not touched.
+- `GET /api/drills` — How the last restore drill of each container and stack went. `POST /api/drills` — Body: `{"archive_filename":"..."}`, or `{"target":"stack:<name>"}` for its newest backup. Job (`GET /api/jobs/<id>`) that restores the archive as a copy without ports and, unless `drill_internet` is set, without internet, loads the database dump if that is how it is restored, waits until the containers are healthy or keep running, and removes everything again. The original is not touched.
 - `GET /api/container-settings`, `POST /api/container-settings` — How a container or stack wants to be backed up: the defaults for its jobs and one-off backups, and the place for media, download and cache exclusions. `POST` replaces the whole entry of `target`. For a stack, `exclude` takes `container:/path` as well. Body: `{"target":"container:web","quiesce_mode":"stop","include_image":"","exclude":["/cache"],"leave_out":["*.log"],"pre_exec":"php occ maintenance:mode --on","post_exec":"php occ maintenance:mode --off","exec_timeout_s":300}`. `pre_exec` and `post_exec` run inside a single container with `sh`: if the first fails there is no backup, and the second is always tried. A read-only token sees `********` in place of them; sending that back keeps what is there. Every backup follows these settings unless it says otherwise; an entry without any wish is removed. `media_ok` only says that its media folders are wanted in the backup, so the web page stops asking.
 - `GET /api/config/export` — The jobs, the settings of containers and the general settings as one JSON file, without secrets (they show as `********`). `POST /api/config/export` with `{"secrets":true}` returns `{"name","content","encrypted"}` with them, encrypted as `age` text if DDD has a key. `POST /api/config/import` — Body: `{"content":"<the file>"}` or `{"offsite":"ddd-config_<time>.json.age"}` (names are in `configs` of `GET /api/offsite`), with `"dry_run":true` to only hear what would change. Jobs with the same `id` are replaced, others stay, and one mistake refuses the whole file.
 - `GET /api/history`, `GET /api/audit`, `GET|POST /api/settings` (`notify_url`: an http:// or https:// address that gets a message: ntfy, Gotify, Apprise, Home Assistant, Discord, Slack, Mattermost or Telegram (`https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>`), `verify_every_days`: read every archive again after so many days and compare it with its checksums (default 30, 0 for never; one that fails is named in `problems` of `/api/health`), `drill_every_days`: restore the newest backup of every container and stack for a test after so many days (default 0, never), `drill_skip`: names to leave out, `drill_internet`: whether the copies may reach the internet (default false), `offsite_delete`: `never` or `follow` (when a job deletes an old backup, delete its offsite copy too), `notify_auth`: its login as `Bearer <token>`, a token alone or `user:password`, shown as `********`, `notify_on`: `problems` or `all`, `backup_load`: `auto` gives way to other containers, `gentle` or `fast`), `POST /api/settings/test-notify`
@@ -373,6 +398,9 @@ pub fn tools_list_json() -> str {
 {"name":"ddd_set_container_settings","description":"[Safe non-destructive] Set how every backup of a container or stack is made, scheduled or by hand. The place to leave out media, downloads and caches. Only what is named changes, the rest stays as it is. Changing pre_exec or post_exec requires confirm:true, because these commands run inside the container.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"stack:<name> or container:<name>"},"exclude":{"type":"array","items":{"type":"string"},"description":"Mounts to leave out: /path, or container:/path in a stack, e.g. /downloads or sonarr:/tv. Replaces the saved list; [] empties it"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Files and folders inside the mounts to leave out, as in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack. Replaces the saved list; [] empties it"},"quiesce_mode":{"type":"string","enum":["","auto","live","pause","stop"],"description":"What happens to running containers. Empty: no wish"},"include_image":{"type":"string","enum":["","auto","always","never"],"description":"Save the image itself. Empty: no wish"},"media_ok":{"type":"boolean","description":"true: its media, cache and network mounts are wanted in the backup, so the web page stops asking"},"skip_media":{"type":"boolean","description":"true: find the mounts that look like media or downloads (looks_like_media in ddd_list_containers), add them to exclude, and clear media_ok"},"skip_caches":{"type":"boolean","description":"true: the same for the mounts that look like caches and temporary files (looks_like_cache)"},"reset":{"type":"boolean","description":"true: forget everything saved for this target, also its commands. Other fields of the same call then start afresh"},"pre_exec":{"type":"string","description":"Command to run with sh inside the container before a backup; only for container:<name>. If it fails there is no backup. Empty removes it. Needs confirm:true"},"post_exec":{"type":"string","description":"Command to run after a backup, always tried. Empty removes it. Needs confirm:true"},"exec_timeout_s":{"type":"integer","minimum":0,"description":"How long each command may take, 0 for the usual time"},"confirm":{"type":"boolean","description":"Must be true to change pre_exec or post_exec. Not needed for anything else"}},"required":["target"],"additionalProperties":false}},
 {"name":"ddd_run_schedule","description":"[Safe non-destructive] Run a scheduled backup job now and wait for its result, so there is nothing to poll. It takes as long as the backup does. Refused while the job is already waiting or running. Old backups of the job are removed by its retention, as after every run.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"ID of the job, from ddd_list_schedules"}},"required":["id"],"additionalProperties":false}},
 {"name":"ddd_create_schedule","description":"[Safe non-destructive] Create a backup job for one container or stack, a chosen list, or everything. Its parts are backed up one after the other (interval like 6h/daily or 5-field cron like '0 3 * * *') with retention by number (keep_last) and by age (keep_daily, keep_weekly, keep_monthly, keep_yearly). It follows the backup settings of each container and stack (ddd_set_container_settings), so set those first.","inputSchema":{"type":"object","properties":{"target_kind":{"type":"string","enum":["container","stack","list","all"],"description":"container or stack: one, named by target_name. list: everything in targets. all: every stack and container, also those added later, except what is in skip."},"target_name":{"type":"string"},"targets":{"type":"array","items":{"type":"string"},"description":"For list: stack:<name> or container:<name>"},"skip":{"type":"array","items":{"type":"string"},"description":"For all: stack:<name> or container:<name> to leave out"},"name":{"type":"string","description":"What to call this job"},"schedule":{"type":"string","description":"Interval (e.g. 6h, 24h, daily) or 5-field cron (e.g. 0 3 * * *)"},"keep_last":{"type":"integer","minimum":0,"description":"Number of newest archives to retain (default 7)"},"keep_daily":{"type":"integer","minimum":0,"description":"Also keep the newest archive of each of the last N days that have one (default 0). keep_weekly, keep_monthly and keep_yearly work the same; an archive stays if any rule keeps it, and with 0 for all of them everything stays"},"keep_weekly":{"type":"integer","minimum":0},"keep_monthly":{"type":"integer","minimum":0},"keep_yearly":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0,"maximum":5,"description":"How often to try again what failed, after 5, 15 and then 45 minutes (default 2)"},"style":{"type":"string","enum":["full","changes"],"description":"changes: save only what changed since the last full backup. Small, but a restore needs that full archive too. Default full"},"quiesce_mode":{"type":"string","enum":["auto","live","pause","stop"],"description":"What happens to running containers. auto (default): nothing stops unless its data needs it"},"include_image":{"type":"string","enum":["auto","always","never"],"description":"Save the image itself. auto (default): only when no registry offers it"},"offsite":{"type":"boolean","description":"Copy the backups to the offsite storage, if one is set. Default true"},"ping_url":{"type":"string","description":"A monitor that hears how each run went and raises the alarm when none comes: a Healthchecks.io ping address or an Uptime Kuma push address"},"exclude":{"type":"array","items":{"type":"string"},"description":"Job-specific override: mounts that only this job leaves out, on top of the saved backup settings. /path, or container:/path in a stack. For media, downloads and caches use ddd_set_container_settings instead, so that manual backups and the web page leave them out too"},"leave_out":{"type":"array","items":{"type":"string"},"description":"Job-specific override: files and folders inside the mounts that only this job leaves out, on top of the saved backup settings. As in a .gitignore: cache/, *.log, /config/Logs, or container:*.bak in a stack. For what is never worth a backup use ddd_set_container_settings instead"}},"required":["target_kind","schedule"]}},
+{"name":"ddd_get_alerts_and_drills","description":"[Read-only] Whether anybody gets a message when a backup fails, how often restores are tested, and how the last test of each container and stack went.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"ddd_set_alerts_and_drills","description":"[Safe non-destructive] Set who gets a message when a backup fails, and how often DDD tests restores by itself. Only what is named changes. Ask the user where messages should go, and send a test message.","inputSchema":{"type":"object","properties":{"notify_url":{"type":"string","description":"http:// or https:// address of ntfy, Gotify, Apprise, Home Assistant, Discord, Slack, Mattermost or Telegram, e.g. https://ntfy.sh/<topic>. Empty: no messages"},"notify_auth":{"type":"string","description":"Its login: Bearer <token>, a token alone or user:password"},"notify_on":{"type":"string","enum":["problems","all"],"description":"all: a message after every run"},"send_test":{"type":"boolean","description":"true: send a test message, after the change"},"drill_every_days":{"type":"integer","minimum":0,"description":"Restore the newest backup of everything for a test after so many days, 0 for never"},"drill_skip":{"type":"array","items":{"type":"string"},"description":"Containers and stacks that must not start twice. Replaces the list"},"drill_internet":{"type":"boolean","description":"Whether the copies may reach the internet"}},"additionalProperties":false}},
+{"name":"ddd_run_drill","description":"[Safe non-destructive] Test whether a backup can be restored, and wait for the result: DDD starts a copy beside the original, without its ports and without internet, waits until it runs, and removes it again.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"stack:<name> or container:<name>: its newest backup"},"archive_filename":{"type":"string","description":"Or this archive"}},"additionalProperties":false}},
 {"name":"ddd_list_offsite","description":"[Read-only] List the archives in the offsite storage (an S3 bucket, a WebDAV folder or another drive), whether each is also in the backup folder (here), and which local archives still wait to be copied.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"ddd_fetch_offsite","description":"[Safe non-destructive] Bring an archive back from the offsite storage into the backup folder, together with the full backup it builds on. Then restore it like any other. Never overwrites a file.","inputSchema":{"type":"object","properties":{"archive_filename":{"type":"string","description":"A name from ddd_list_offsite"}},"required":["archive_filename"]}},
 {"name":"ddd_delete_schedule","description":"[Safe non-destructive] Delete a backup schedule by its ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
@@ -392,10 +420,11 @@ pub fn is_readonly_mcp_tool(tool_name: str) -> bool {
         || tool_name == "ddd_get_container_settings"
         || tool_name == "ddd_audit_log"
         || tool_name == "ddd_list_offsite"
+        || tool_name == "ddd_get_alerts_and_drills"
 }
 
 /// Tools that need only what DDD knows, and work while the drive with the backups is missing.
-fn changes_only_data(tool_name: str) -> bool { ["ddd_set_container_settings", "ddd_create_schedule", "ddd_update_schedule", "ddd_delete_schedule"].to_vec().contains(tool_name) }
+fn changes_only_data(tool_name: str) -> bool { ["ddd_set_container_settings", "ddd_create_schedule", "ddd_update_schedule", "ddd_delete_schedule", "ddd_set_alerts_and_drills"].to_vec().contains(tool_name) }
 
 fn rpc_ok(id_json: str, result_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
@@ -550,6 +579,8 @@ pub fn handle_mcp_jsonrpc(raw_json: str, ctx: McpContext) -> Option<str> needs {
         { (c: ddd.state.SettingsChange) -> str => ddd.state.change_container_settings(ctx.data(), c) },
         { (sid: str) -> (bool, str) => run_answer(ddd.server.run_schedule_here(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, ctx.place, ddd.zones.Zone.utc(), sid, ctx.actor)) },
         { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, service_options: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => back_up_here(ctx, item, opts, service_options) },
+        { (text: str) -> str => ddd.state.change_settings_on_disk(ctx.data(), text) },
+        { (what: str) -> (bool, str) => run_answer(ddd.server.run_drill_here(ctx.sock_path, ctx.self_cfg, what, ctx.actor)) },
     )
 }
 
@@ -558,7 +589,8 @@ pub fn handle_mcp_jsonrpc(raw_json: str, ctx: McpContext) -> Option<str> needs {
 /// The server keeps the jobs in memory, so `change_jobs` is for whoever holds them. It answers whether anything changed
 /// and whether that is saved. `change_settings` answers with an error text. `run_schedule` starts a job, waits for its end
 /// and answers whether it is complete, and what to tell. `run_backup` does the same for one container or stack, and leaves
-/// its traces in the catalog and the history.
+/// its traces in the catalog and the history. `change_app_settings` takes a JSON object with what changes and answers with
+/// an error text. `run_drill` tests the restore of an archive, or of the newest one of a target.
 pub fn handle_mcp_request(
     raw_json: str,
     ctx: McpContext,
@@ -566,6 +598,8 @@ pub fn handle_mcp_request(
     change_settings: |ddd.state.SettingsChange| -> str,
     run_schedule: |str| -> (bool, str),
     run_backup: |ddd.server.BackupItem, ddd.orchestrator.BackupOptions, Vec<ddd.orchestrator.ServiceBackupOptions>| -> (bool, str),
+    change_app_settings: |str| -> str,
+    run_drill: |str| -> (bool, str),
 ) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     let val = try { std.json.Value.parse(raw_json)? } catch {
         _ => return .Some(rpc_error("null", -32700i64, "Parse error: invalid JSON"))
@@ -776,6 +810,11 @@ pub fn handle_mcp_request(
         return .Some(tool_result_text(resp_id, saved_settings_json(ctx, target, []), false))
     }
 
+    if tool_name == "ddd_get_alerts_and_drills" {
+        record_mcp_audit(ctx, tool_name, "", true, "read")
+        return .Some(tool_result_text(resp_id, care_now(ctx), false))
+    }
+
     if tool_name == "ddd_audit_log" {
         let limit = get_ju64(args, "limit", 50u64)
         let all = ddd.state.load_audit(ctx.data())
@@ -897,6 +936,27 @@ pub fn handle_mcp_request(
         record_audit(ctx, "container_settings", c.target, bad.is_empty(), if bad.is_empty() { "Backup settings changed" } else { bad.clone() })
         if !bad.is_empty() { return .Some(tool_result_text(resp_id, error_json(bad), true)) }
         return .Some(tool_result_text(resp_id, saved_settings_json(ctx, c.target, notes), false))
+    }
+
+    if tool_name == "ddd_set_alerts_and_drills" {
+        let (text, try_it) = match care_change(args) { .Ok(x) => x, .Err(e) => return .Some(tool_result_text(resp_id, error_json(e), true)) }
+        let bad = if text.is_empty() { "" } else { change_app_settings(text) }
+        record_audit(ctx, "settings", "alerts and drills", bad.is_empty(), if bad.is_empty() { "changed" } else { bad.clone() })
+        if bad.is_empty() && try_it {
+            let s = ddd.state.load_settings(ctx.data())
+            let why = ddd.notify.send_test(s.notify_url, s.notify_auth, ctx.self_cfg.ca_file)
+            if !why.is_empty() { bad = "${if text.is_empty() { "" } else { "The change is saved, but the" }}${if text.is_empty() { "The" } else { "" }} test message was not sent: ${why}" }
+        }
+        return .Some(tool_result_text(resp_id, if bad.is_empty() { care_now(ctx) } else { error_json(bad) }, !bad.is_empty()))
+    }
+
+    if tool_name == "ddd_run_drill" {
+        let what = get_jstr(args, "archive_filename").trim()
+        if what.is_empty() { what = get_jstr(args, "target").trim() }
+        if what.is_empty() { return .Some(tool_result_text(resp_id, error_json("Missing target or archive_filename"), true)) }
+        let (ok, body) = run_drill(what)
+        record_mcp_audit(ctx, tool_name, what, ok, if ok { "passed" } else { "failed" })
+        return .Some(tool_result_text(resp_id, body, !ok))
     }
 
     if tool_name == "ddd_run_schedule" {
@@ -1107,6 +1167,8 @@ pub fn run_mcp_stdio(
             { (c: ddd.state.SettingsChange) -> str => ddd.state.change_container_settings(ctx.data(), c) },
             { (sid: str) -> (bool, str) => run_answer(ddd.server.run_schedule_beside(sock_path, ctx.self_cfg, ctx.backup_dir, ctx.place, zone, sid, ctx.actor)) },
             { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, service_options: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => back_up_here(ctx, item, opts, service_options) },
+            { (text: str) -> str => ddd.state.ask_for_settings(ctx.data(), text, ddd.state.PATIENCE) },
+            { (what: str) -> (bool, str) => run_answer(ddd.server.run_drill_beside(sock_path, ctx.self_cfg, what, ctx.actor)) },
         )
         if answer is .Some(resp) {
             let one_line = strip_newlines(resp)

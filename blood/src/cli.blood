@@ -53,6 +53,13 @@ pub struct Args {
     keep: Vec<(str, u64)> = [], // "--keep-daily" and its number
     retries: u64 = 0u64,
     ping_url: str = "",
+    // ddd alerts and ddd drill
+    url: str = "",
+    login: str = "",
+    notify_on: str = "",
+    days: u64 = 0u64,
+    names: Vec<str> = [],     // left out of restore tests
+    names_back: Vec<str> = [], // and no longer
 }
 
 pub fn Args.has(a: Args, flag: str) -> bool { a.given.contains(flag) }
@@ -60,10 +67,13 @@ pub fn Args.has(a: Args, flag: str) -> bool { a.given.contains(flag) }
 const SETTINGS_SET: str = "--skip-media --skip-caches --keep-media --exclude --include --leave-out --clear-leave-out --quiesce --image"
 const SCHEDULE_SET: str = "--id --name --cron --every --schedule --all --skip --keep --keep-daily --keep-weekly --keep-monthly --keep-yearly --changes --full --retries --quiesce --image --offsite --no-offsite --ping-url --enabled --disabled"
 
+const ALERTS_SET: str = "--url --login --on"
+const DRILL_SET: str = "--days --skip --unskip --internet --no-internet"
+
 /// The options that only one of the forms of a command takes: `ddd settings reset` knows less than `ddd settings set`.
 fn form_knows(cmd: str, form: str, flag: str) -> bool {
     if flag == "--json" { return true }
-    let own = if form == "set" || form == "add" { if cmd == "settings" { SETTINGS_SET } else { SCHEDULE_SET } } else if form == "run" { "--no-wait" } else { "" }
+    let own = if form == "set" || form == "add" { if cmd == "settings" { SETTINGS_SET } else if cmd == "alerts" { ALERTS_SET } else if cmd == "drill" { DRILL_SET } else { SCHEDULE_SET } } else if form == "run" { "--no-wait" } else { "" }
     own.split(" ").contains(flag)
 }
 
@@ -82,6 +92,8 @@ fn knows(cmd: str, flag: str) -> bool {
         else if cmd == "config" { "--json --secrets --dry-run --from-offsite" }
         else if cmd == "password" { "--json" }
         else if cmd == "containers" { "--json --sizes" }
+        else if cmd == "alerts" { "--json ${ALERTS_SET}" }
+        else if cmd == "drill" { "--json --no-wait ${DRILL_SET}" }
         else if cmd == "settings" { "--json ${SETTINGS_SET}" }
         else if cmd == "schedule" { "--json --no-wait ${SCHEDULE_SET}" }
         else { "" }
@@ -141,7 +153,7 @@ pub fn parse(args: Vec<str>) -> Args {
         }
         a.given.push(flag.clone())
         let is_switch = ["--help", "-h", "--json", "--all", "--no-secrets", "--changes", "--no-start", "--replace-folders", "--replace-volumes", "--allow-incomplete", "--overwrite", "--secrets", "--dry-run", "--from-offsite",
-            "--skip-media", "--skip-caches", "--keep-media", "--clear-leave-out", "--no-wait", "--full", "--offsite", "--no-offsite", "--enabled", "--disabled", "--sizes"].to_vec().contains(flag)
+            "--skip-media", "--skip-caches", "--keep-media", "--clear-leave-out", "--no-wait", "--full", "--offsite", "--no-offsite", "--enabled", "--disabled", "--sizes", "--internet", "--no-internet"].to_vec().contains(flag)
         if is_switch && has_value { a.error = "${flag} takes no value"; return a }
         if !is_switch && !has_value {
             if i >= args.len() { a.error = "${flag} needs a value"; return a }
@@ -201,6 +213,18 @@ pub fn parse(args: Vec<str>) -> Args {
             if value.is_empty() { a.error = "--id needs a value"; return a }
             a.id = value.clone()
         }
+        else if flag == "--url" { a.url = value.trim() }
+        else if flag == "--login" { a.login = value.trim() }
+        else if flag == "--on" { allowed = "problems|all"; a.notify_on = value.clone() }
+        else if flag == "--days" {
+            let given: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch { _ => .None }
+            let .Some(n) = given else { a.error = "--days needs a number, 0 for never"; return a }
+            a.days = n
+        }
+        else if a.cmd == "drill" && (flag == "--skip" || flag == "--unskip") {
+            if value.trim().is_empty() { a.error = "${flag} needs the name of a container or stack"; return a }
+            if flag == "--skip" { a.names.push(value.trim()) } else { a.names_back.push(value.trim()) }
+        }
         else if flag == "--skip" {
             if !is_target(value) { a.error = "'${value}' ${TARGET_HELP}"; return a }
             a.skip.push(value.clone())
@@ -252,6 +276,8 @@ pub fn parse(args: Vec<str>) -> Args {
     }
     if a.error.is_empty() && a.cmd == "settings" { a.error = settings_mistake(mut a) }
     if a.error.is_empty() && a.cmd == "schedule" { a.error = schedule_mistake(a) }
+    if a.error.is_empty() && a.cmd == "alerts" { a.error = alerts_mistake(mut a) }
+    if a.error.is_empty() && a.cmd == "drill" { a.error = drill_mistake(mut a) }
     if a.cmd == "restore" {
         if n != 1u64 { a.error = "Name one archive" }
         else if !a.files.is_empty() && a.services.len() > 1u64 { a.error = "Files come from one service at a time" }
@@ -280,6 +306,31 @@ fn settings_mistake(mut a: Args) -> str {
     if a.has("--skip-media") && a.has("--keep-media") { return "Use --skip-media or --keep-media, not both" }
     for m in a.include { if a.exclude.contains(m) { return "${m} cannot be both left out and included" } }
     ddd.state.container_settings_error(changed_settings(ddd.state.ContainerSettings { target: a.pos[1u64].clone() }, a, []))
+}
+
+fn alerts_mistake(mut a: Args) -> str {
+    if a.pos.is_empty() { a.pos = ["show"].to_vec() }
+    let form = a.pos[0u64].clone()
+    if !["show", "set", "test", "off"].to_vec().contains(form) { return "Say set, test or off, or nothing to see how it is" }
+    if a.pos.len() > 1u64 { return "ddd alerts ${form} does not know what to do with '${a.pos[1u64]}'" }
+    for f in a.given { if !form_knows("alerts", form, f) && !SHARED.split(" ").contains(f) { return "ddd alerts ${form} has no option ${f}" } }
+    if form != "set" { return "" }
+    if !a.has("--url") && !a.has("--login") && !a.has("--on") { return "Say what to change" }
+    if a.has("--url") && a.url.is_empty() { return "--url needs an address. To send no more messages: ddd alerts off" }
+    if a.url == "-" { "" } else { ddd.notify.url_error(a.url) }
+}
+
+fn drill_mistake(mut a: Args) -> str {
+    if a.pos.is_empty() { a.pos = ["list"].to_vec() }
+    let form = a.pos[0u64].clone()
+    if !["list", "set", "run"].to_vec().contains(form) { return "Say list, set or run" }
+    for f in a.given { if !form_knows("drill", form, f) && !SHARED.split(" ").contains(f) { return "ddd drill ${form} has no option ${f}" } }
+    if form == "run" { return if a.pos.len() == 2u64 { "" } else { "Name one archive, stack:<name> or container:<name>" } }
+    if a.pos.len() > 1u64 { return "ddd drill ${form} does not know what to do with '${a.pos[1u64]}'" }
+    if form == "list" { return "" }
+    if a.has("--internet") && a.has("--no-internet") { return "Use --internet or --no-internet, not both" }
+    for f in DRILL_SET.split(" ") { if a.has(f) { return "" } }
+    "Say what to change"
 }
 
 fn schedule_mistake(a: Args) -> str {
@@ -426,6 +477,12 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "schedule" {
         return "ddd schedule list [--json]\nddd schedule add | set [options] [<target>...] [--json]\nddd schedule rm <id> [--json]\nddd schedule run <id> [--no-wait] [--json]\n\nScheduled backup jobs. A running DDD takes over a change within seconds; without one it waits for the next start.\n<target> is stack:<name> or container:<name>. `add` and `set` do the same: with the id of a job they change what they\nname, else they make a new job.\n\n  --id <id>              the job to change, or the id of a new one\n  --name <name>          what to call it\n  --cron <expr>          when: 5 fields such as '0 3 * * *', in the time zone of TZ\n  --every <interval>     when: 6h, 30m, daily. The first run begins at once\n  --schedule <expr>      when: either of these\n  --all                  everything, also what is added later\n  --skip <target>        except this one (can be repeated)\n  --keep <n>             the newest n backups of each target (default 7)\n  --keep-daily <n>       also the newest of each of the last n days; the same with --keep-weekly, --keep-monthly, --keep-yearly\n  --changes | --full     only what changed since the last full backup, or all of it (default)\n  --retries <0-5>        how often what failed is tried again (default 2)\n  --quiesce <how>        auto, live, pause or stop; default for that of each container\n  --image <when>         auto, always or never; default for that of each container\n  --no-offsite | --offsite   keep the backups here, or copy them to the offsite storage (default)\n  --ping-url <url>       tell a monitor how each run went; empty for none\n  --disabled | --enabled\n\nThere is no --exclude here: what to leave out of a stack or container belongs into `ddd settings`, so that every backup\nof it, scheduled or not, leaves it out.\n\n`run` starts a job now and waits for its result, also when no DDD server is running.\n  --no-wait              only start it; needs a running server\n\nExamples:\n  ddd schedule add --name Nightly --cron '0 3 * * *' --all --skip stack:media --keep 7 --keep-weekly 4\n  ddd schedule set --id <id> --keep 14\n\nThe address of a monitor is shown as ********.${shared}"
     }
+    if cmd == "alerts" {
+        return "ddd alerts [--json]\nddd alerts set [--url <address>] [--login <login>] [--on problems|all] [--json]\nddd alerts test [--json]\nddd alerts off [--json]\n\nWho hears of it when a backup fails, or when one that is kept turns out to be damaged.\n\n  --url <address>  ntfy, Gotify, Apprise, Home Assistant, Discord, Slack, Mattermost or Telegram, such as https://ntfy.sh/<topic>\n  --login <login>  'Bearer <token>', a token alone or user:password, if the address needs one\n  --on <when>      problems (default), or all for a message after every run\n\nEither can be - to read it from the standard input, a line for each, because others may read a command line:\n  echo 'https://discord.com/api/webhooks/...' | docker exec -i ddd /ddd alerts set --url -\n\n`test` sends a message now. The address itself is never shown, as it can hold a token.${shared}"
+    }
+    if cmd == "drill" {
+        return "ddd drill [list] [--json]\nddd drill run <archive> | stack:<name> | container:<name> [--no-wait] [--json]\nddd drill set [--days <n>] [--skip <name>] [--unskip <name>] [--internet | --no-internet] [--json]\n\nTest whether a backup can be restored: DDD starts a copy beside the original, without its ports and without internet,\nwaits until it is healthy or keeps running, and removes it again. The original is not touched.\n\n`run` tests an archive, or the newest backup of a stack or container.\n`set` has DDD do that by itself with the newest backup of everything:\n  --days <n>       every n days, 0 for never (default)\n  --skip <name>    leave out a container or stack that must not start twice (can be repeated)\n  --unskip <name>  no longer leave it out\n  --internet       let the copies reach the internet, for an app that does not start without${shared}"
+    }
     if cmd == "verify" {
         return "ddd verify <archive>... | --all [--json]\n\nRead archives and check every file against its SHA-256, with the full backup a small one builds on.${shared}"
     }
@@ -438,7 +495,7 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "restore" {
         return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen. Under the original\n                              names, the old container has to be gone and its volumes empty\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --replace-volumes  with --mode compose: volumes that hold files may be replaced\n  --allow-incomplete  restore in place although files are known to be missing from the backup. What this\n                     computer still has of them is deleted\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
     }
-    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd download <archive>           copy a backup out, with the full backup it needs\n  ddd unpack <file>                bring the backups of such a file back\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd password [reset]             where the password of the web page comes from; forget it
+    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd download <archive>           copy a backup out, with the full backup it needs\n  ddd unpack <file>                bring the backups of such a file back\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd alerts [set | test | off]    who hears of a failed backup\n  ddd drill [list | run | set]     test whether backups can be restored\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd password [reset]             where the password of the web page comes from; forget it
   ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
 }
 
@@ -1042,6 +1099,104 @@ fn schedule(a: Args, ctx: ddd.mcp.McpContext, wanted: ddd.storage.Wanted) -> u8 
     0u8
 }
 
+/// Hand the server, or the file, the settings that `parts` names. Returns an error text.
+fn save_app_settings(ctx: ddd.mcp.McpContext, parts: Vec<str>, what: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let bad = ddd.state.ask_for_settings(ctx.data(), "{${std.text.join(parts, ",")}}", ddd.state.PATIENCE)
+    ddd.mcp.record_audit(ctx, "settings", what, bad.is_empty(), if bad.is_empty() { "changed" } else { bad.clone() })
+    bad
+}
+
+fn show_care(a: Args, ctx: ddd.mcp.McpContext) needs { std.sys.Fs, std.sys.Stdio } {
+    let s = ddd.state.load_settings(ctx.data())
+    let drills = ddd.state.load_drills(ctx.data())
+    let jobs = ddd.state.load_schedules(ctx.data())
+    if a.json { say(ddd.state.care_json(s, drills, jobs, true)); return }
+    if a.cmd == "alerts" {
+        let to = match ddd.outbound.parse_address(s.notify_url) { .Some(x) => x.host.clone(), .None => "" }
+        say(if to.is_empty() { "Nobody gets a message when a backup fails. To change that: ddd alerts set --url <address>" } else { "${printable(to)} gets a message ${if s.notify_on == "all" { "after every run of a job" } else { "when something goes wrong" }}" })
+        for j in jobs { if j.enabled && !j.ping_url.is_empty() { say("  the job '${printable(ddd.state.job_title(j))}' also tells a monitor how it went") } }
+        return
+    }
+    say(if s.drill_every_days == 0u64 { "Restores are not tested by themselves. To change that: ddd drill set --days 30" } else { "The newest backup of everything is restored for a test every ${s.drill_every_days} days${if s.drill_internet { ", with access to the internet" } else { "" }}" })
+    if !s.drill_skip.is_empty() { say("  except ${printable(std.text.join(s.drill_skip, ", "))}") }
+    if drills.is_empty() { say("No restore was tested yet") }
+    for d in drills { say("  ${if d.ok { "passed" } else { "FAILED" }}  ${d.kind}:${printable(d.target)}  ${ddd.posix.format_epoch_iso(d.at_epoch)}  ${printable(d.message)}") }
+}
+
+fn alerts(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let form = a.pos[0u64].clone()
+    if form == "show" { show_care(a, ctx); return 0u8 }
+    if form == "test" {
+        let s = ddd.state.load_settings(ctx.data())
+        let bad = ddd.notify.send_test(s.notify_url, s.notify_auth, ctx.self_cfg.ca_file)
+        if !bad.is_empty() { return refuse(a, bad) }
+        say(if a.json { "{\"ok\":true}" } else { "Sent. Look whether it arrived" })
+        return 0u8
+    }
+    let parts = Vec.new<str>()
+    if form == "off" { parts.push("\"notify_url\":\"\""); parts.push("\"notify_auth\":\"\"") } else {
+        // Both can be secret, and others can read a command line. In that order when both come this way.
+        let reader = std.io.StdinLineReader.new(std.io.Options {})
+        let (url, login) = (a.url.clone(), a.login.clone())
+        if url == "-" { url = (try { reader.next_line()? } catch { _ => .None } ?? "").trim() }
+        if login == "-" { login = (try { reader.next_line()? } catch { _ => .None } ?? "").trim() }
+        if a.has("--url") && url.is_empty() { return refuse(a, "The standard input holds no address") }
+        if a.has("--url") { parts.push("\"notify_url\":${std.json.encode(url)}") }
+        if a.has("--login") { parts.push("\"notify_auth\":${std.json.encode(login)}") }
+        if a.has("--on") { parts.push("\"notify_on\":${std.json.encode(a.notify_on)}") }
+    }
+    let bad = save_app_settings(ctx, parts, "alerts")
+    if !bad.is_empty() { return refuse(a, bad) }
+    show_care(a, ctx)
+    if form == "set" && !a.json { say("To see whether a message arrives: ddd alerts test") }
+    0u8
+}
+
+/// Restore tests: how they went, how often they run, and one right now.
+fn drill(a: Args, ctx: ddd.mcp.McpContext, wanted: ddd.storage.Wanted) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+    let form = a.pos[0u64].clone()
+    if form == "list" { show_care(a, ctx); return 0u8 }
+    if form == "set" {
+        let parts = Vec.new<str>()
+        if a.has("--days") { parts.push("\"drill_every_days\":${a.days}") }
+        if a.has("--skip") || a.has("--unskip") {
+            let skip = ddd.state.load_settings(ctx.data()).drill_skip.clone()
+            for n in a.names { if !skip.contains(n) { skip.push(n.clone()) } }
+            skip.retain { (n: str) -> bool => !a.names_back.contains(n) }
+            parts.push("\"drill_skip\":${std.json.encode(skip)}")
+        }
+        if a.has("--internet") || a.has("--no-internet") { parts.push("\"drill_internet\":${if a.has("--internet") { "true" } else { "false" }}") }
+        let bad = save_app_settings(ctx, parts, "drills")
+        if !bad.is_empty() { return refuse(a, bad) }
+        show_care(a, ctx)
+        return 0u8
+    }
+    let away = ddd.mount_guard.problem(ctx.self_cfg)
+    if !away.is_empty() { return refuse(a, away) }
+    match ddd.state.ask_about_run(ctx.data(), ddd.state.RunAsk { drill: a.pos[1u64].clone() }, ddd.state.PATIENCE) {
+        .Ok(r) => {
+            if !r.error.is_empty() { return refuse(a, r.error) }
+            if a.has("--no-wait") { say(if a.json { "{\"ok\":true,\"job_id\":${std.json.encode(r.job_id)}}" } else { "Started ${r.job_id}" }); return 0u8 }
+            match ddd.server.follow_job(ctx.data(), r.job_id, { (stage: str) -> () => if !a.json { complain(printable(stage)) } }) { .Ok(j) => tell_drill(a, ctx, j), .Err(e) => refuse(a, e) }
+        }
+        .Err(why) => {
+            if why is ddd.state.Unheard.Lost { return refuse(a, ddd.server.NO_ANSWER) }
+            if a.has("--no-wait") { return refuse(a, "No DDD server is running that could do this. Leave out --no-wait to test it in this command") }
+            if !a.json { complain("No DDD server is running, so this command tests it itself") }
+            match ddd.server.run_drill_here(ctx.sock_path, ddd.docker_api.discover_self_config(ctx.sock_path, wanted), a.pos[1u64], "cli") { .Ok(j) => tell_drill(a, ctx, j), .Err(e) => refuse(a, e) }
+        }
+    }
+}
+
+fn tell_drill(a: Args, ctx: ddd.mcp.McpContext, job: ddd.state.JobRecord) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if a.json { return tell_result(a, job) }
+    if job.status != "done" { complain("The restore test of ${printable(job.archive_name)} failed: ${printable(job.error)}"); return 1u8 }
+    let how = ""
+    for d in ddd.state.load_drills(ctx.data()) { if d.archive_name == job.archive_name { how = d.message.clone() } }
+    say("${printable(job.archive_name)} can be restored${if how.is_empty() { "" } else { ": ${printable(how)}" }}. The copy is removed again")
+    0u8
+}
+
 /// Where the password of the web page comes from, or have the page ask for a new one. The password itself never goes
 /// through a command line, where others could read it.
 fn password(a: Args, ctx: ddd.mcp.McpContext, auth: ddd.auth.AuthConfig) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -1079,13 +1234,13 @@ pub fn take_over(self_cfg: ddd.docker_api.SelfMountConfig) -> str needs { std.os
 /// Everything but `worker`, `serve`, `mcp`, `keygen` and `version`.
 pub fn run(a: Args, sock_path: str, wanted: ddd.storage.Wanted) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // None of these needs to know which container this is.
-    let quick = ["list", "verify", "download", "unpack", "config", "settings", "schedule", "password"].to_vec().contains(a.cmd)
+    let quick = ["list", "verify", "download", "unpack", "config", "settings", "schedule", "password", "alerts", "drill"].to_vec().contains(a.cmd)
     let self_cfg = if quick { ddd.storage.here(wanted) } else { ddd.docker_api.discover_self_config(sock_path, wanted) }
     self_cfg.ca_file = (std.sys.Env.var("DDD_CA_FILE") ?? "").trim()
     let backup_dir = self_cfg.backup_dir.clone()
     let ctx = ddd.mcp.McpContext { sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), role: ddd.auth.AuthRole.Full, place: ddd.offsite.Place.from_env(self_cfg), actor: "cli" }
     // The jobs and settings are there also while the drive with the backups is not.
-    let unmounted = if ["containers", "settings", "schedule", "config", "password"].to_vec().contains(a.cmd) { ddd.mount_guard.data_problem(self_cfg) } else { ddd.mount_guard.problem(self_cfg) }
+    let unmounted = if ["containers", "settings", "schedule", "config", "password", "alerts", "drill"].to_vec().contains(a.cmd) { ddd.mount_guard.data_problem(self_cfg) } else { ddd.mount_guard.problem(self_cfg) }
     if unmounted.is_empty() { unmounted = take_over(self_cfg) }
     if !unmounted.is_empty() { complain(unmounted); return 1u8 }
     // A command can come before the first start.
@@ -1095,6 +1250,8 @@ pub fn run(a: Args, sock_path: str, wanted: ddd.storage.Wanted) -> u8 needs { st
     if a.cmd == "containers" { return containers(a, ctx) }
     if a.cmd == "settings" { return settings(a, ctx) }
     if a.cmd == "schedule" { return schedule(a, ctx, wanted) }
+    if a.cmd == "alerts" { return alerts(a, ctx) }
+    if a.cmd == "drill" { return drill(a, ctx, wanted) }
     // So that a DDD that starts now leaves alone what this command makes.
     let work = ddd.restore.begin_work(ctx.data())
     defer ddd.restore.end_turn(work)

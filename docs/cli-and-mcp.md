@@ -24,6 +24,9 @@ docker exec ddd /ddd containers                            # stacks and containe
 docker exec ddd /ddd containers --sizes                    # the same, with how much each mount holds
 docker exec ddd /ddd settings set stack:media --skip-media # leave media mounts out of every backup
 docker exec ddd /ddd schedule list                         # scheduled jobs and how they went
+docker exec ddd /ddd alerts set --url https://ntfy.sh/<topic>  # who hears of a failed backup; then `alerts test`
+docker exec ddd /ddd drill run stack:my-stack              # test whether its newest backup can be restored
+docker exec ddd /ddd drill set --days 30                   # do that by itself with everything, every 30 days
 docker exec ddd /ddd config export > ddd-config.json       # export jobs & settings
 docker exec -i ddd /ddd config import - < ddd-config.json  # import jobs & settings
 docker exec ddd /ddd config import --from-offsite          # import newest config from offsite
@@ -179,8 +182,8 @@ Every MCP invocation is logged to `/data/.ddd/audit.jsonl` (in the backup folder
 
 | Tier | Tools | Guardrails |
 |---|---|---|
-| **Read-only** | `ddd_health`, `ddd_list_containers`, `ddd_list_backups`, `ddd_inspect_backup`, `ddd_browse_backup`, `ddd_preflight_restore`, `ddd_list_schedules`, `ddd_get_container_settings`, `ddd_audit_log`, `ddd_list_offsite` | Allowed with `DDD_READONLY_TOKEN` |
-| **Non-destructive** | `ddd_backup_container`, `ddd_backup_stack`, `ddd_restore_sandbox`, `ddd_set_container_settings`, `ddd_create_schedule`, `ddd_run_schedule`, `ddd_delete_schedule`, `ddd_fetch_offsite` | Requires full access (`DDD_API_TOKEN` or stdio) |
+| **Read-only** | `ddd_health`, `ddd_list_containers`, `ddd_list_backups`, `ddd_inspect_backup`, `ddd_browse_backup`, `ddd_preflight_restore`, `ddd_list_schedules`, `ddd_get_container_settings`, `ddd_get_alerts_and_drills`, `ddd_audit_log`, `ddd_list_offsite` | Allowed with `DDD_READONLY_TOKEN` |
+| **Non-destructive** | `ddd_backup_container`, `ddd_backup_stack`, `ddd_restore_sandbox`, `ddd_set_container_settings`, `ddd_create_schedule`, `ddd_run_schedule`, `ddd_delete_schedule`, `ddd_set_alerts_and_drills`, `ddd_run_drill`, `ddd_fetch_offsite` | Requires full access (`DDD_API_TOKEN` or stdio) |
 | **Destructive** | `ddd_restore_files`, `ddd_restore_inplace`, `ddd_delete_backup` | Requires `"confirm": true`; blocked under `DDD_READONLY_TOKEN` |
 
 Setting up backups over MCP takes the same steps as [the command line](#set-up-from-the-command-line):
@@ -190,6 +193,9 @@ Setting up backups over MCP takes the same steps as [the command line](#set-up-f
 | `ddd_get_container_settings` | Shows all saved backup settings, or those of one `target` (`stack:<name>` / `container:<name>`). A read-only token sees `********` in place of hook commands |
 | `ddd_set_container_settings` | Changes only the settings it names: `exclude`, `leave_out`, `quiesce_mode`, `include_image`, `media_ok`, and hooks. `skip_caches: true` does the same for caches as `skip_media: true`, which finds the media and download mounts and leaves them out; `reset: true` forgets everything saved for the target |
 | `ddd_run_schedule` | Runs a job by its `id` and answers when it is over, with the result. Set your client's timeout to the length of the backup |
+| `ddd_get_alerts_and_drills` | Shows whether anybody gets a message when a backup fails, how often restores are tested, and how the last tests went. The address of the messages can hold a token, so only its server is named |
+| `ddd_set_alerts_and_drills` | Changes only what it names: `notify_url`, `notify_auth`, `notify_on`, `drill_every_days`, `drill_skip`, `drill_internet`. `send_test: true` sends a test message |
+| `ddd_run_drill` | Tests whether an archive, or the newest backup of a `target`, can be restored, and answers with the result. The copy is removed again |
 
 - `exclude` and `leave_out` replace the saved list; `[]` empties it. Exclusions belong here, not in `ddd_create_schedule`, where they count for that one job only.
 - `pre_exec` and `post_exec` run commands inside the container, so changing them requires `"confirm": true`. Calls that don't name them keep them.
