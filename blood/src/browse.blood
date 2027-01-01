@@ -121,7 +121,7 @@ fn roots_of(golden_record_json: str, scan: ddd.tar_gzip.TarScanResult) -> Vec<Ro
 }
 
 /// Where the archive of a service is: the file itself, or a part of its stack bundle.
-pub fn place_of(backup_dir: str, archive: str, service: str) -> Result<ddd.tar_gzip.Place, str> needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn place_of(backup_dir: str, archive: str, service: str) -> Result<ddd.tar_gzip.Place, str> needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let file = "${backup_dir}/${archive}"
     if service.is_empty() { return .Ok(ddd.tar_gzip.whole(file)) }
     // Names go into paths, and those of a manifest are not to be trusted.
@@ -132,7 +132,7 @@ pub fn place_of(backup_dir: str, archive: str, service: str) -> Result<ddd.tar_g
 }
 
 /// The same as a file of its own, for a worker: unpacked from its stack bundle into `stage`.
-fn member_file(backup_dir: str, archive: str, service: str, stage: str) -> (str, str) needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn member_file(backup_dir: str, archive: str, service: str, stage: str) -> (str, str) needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let file = "${backup_dir}/${archive}"
     if service.is_empty() { return (file, "") }
     if !ddd.posix.is_archive_name(archive) || !ddd.posix.is_archive_name("${service}.tar.gz") { return ("", "Invalid name") }
@@ -185,7 +185,7 @@ fn head_of(scan: ddd.tar_gzip.TarScanResult, service: str, stamp: str) -> Head {
 }
 
 /// Read an archive, check it, and write down what it holds. Returns an error text.
-fn make_list(dirs: ddd.storage.Dirs, archive: str, service: str, stamp: str, list: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn make_list(dirs: ddd.storage.Dirs, archive: str, service: str, stamp: str, list: str) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let work = ddd.restore.begin_work(dirs.data)
     defer ddd.restore.end_turn(work)
     let stage = new_stage(dirs.staging)
@@ -201,7 +201,7 @@ fn make_list(dirs: ddd.storage.Dirs, archive: str, service: str, stamp: str, lis
 
 /// The list as it is kept, out of the lines in `body`. When the archive builds on a full backup whose list is missing,
 /// that one is only read for it with `may_read`.
-fn finish_list(dirs: ddd.storage.Dirs, head: Head, listed: Vec<ddd.tar_gzip.ListedFile>, body: str, list: str, may_read: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn finish_list(dirs: ddd.storage.Dirs, head: Head, listed: Vec<ddd.tar_gzip.ListedFile>, body: str, list: str, may_read: bool) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // Sizes and times of unchanged files are only in the full backup.
     if !listed.is_empty() {
         if !ddd.posix.is_archive_name(head.base_archive) { return "The archive names a full backup that cannot exist" }
@@ -270,7 +270,7 @@ pub fn has_list(dirs: ddd.storage.Dirs, archive: str, service: str) -> bool need
 
 /// Check an archive, and keep the list of its files when there is none yet: it costs no more reading. `at`: where the
 /// archive is. An encrypted one only gets a list, which is not encrypted, once somebody looks into it.
-pub fn check(dirs: ddd.storage.Dirs, archive: str, service: str, at: ddd.tar_gzip.Place, collect_entries: bool, mut side: ddd.tar_gzip.Side) -> (ddd.tar_gzip.TarScanResult, Vec<ddd.tar_gzip.ListedFile>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn check(dirs: ddd.storage.Dirs, archive: str, service: str, at: ddd.tar_gzip.Place, collect_entries: bool, mut side: ddd.tar_gzip.Side) -> (ddd.tar_gzip.TarScanResult, Vec<ddd.tar_gzip.ListedFile>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let stamp = ddd.state.check_stamp(dirs.backup, archive)
     let stage = new_stage(dirs.staging)
     defer drop_stage(stage)
@@ -288,14 +288,14 @@ pub fn check(dirs: ddd.storage.Dirs, archive: str, service: str, at: ddd.tar_gzi
 
 /// Keep the list of a new archive, whose lines were written while it was checked. Its name is not known before all of a
 /// stack is done, so the list waits in `dir` for [adopt_lists].
-pub fn keep_for_later(dirs: ddd.storage.Dirs, dir: str, name: str, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>, body: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn keep_for_later(dirs: ddd.storage.Dirs, dir: str, name: str, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>, body: str) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let _ = finish_list(dirs, head_of(scan, name, ""), listed, body, "${dir}/${name}.list", false)
     let _ = try { std.sys.Fs.remove(body)? } catch { _ => () }
 }
 
 /// Take over what [keep_for_later] left for an archive that is now in its place. `services`: the containers in a stack
 /// bundle, or none.
-pub fn adopt_lists(dirs: ddd.storage.Dirs, from_dir: str, archive: str, services: Vec<str>) needs { std.sys.Clock, std.sys.Fs } {
+pub fn adopt_lists(dirs: ddd.storage.Dirs, from_dir: str, archive: str, services: Vec<str>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
     let stamp = ddd.state.check_stamp(dirs.backup, archive)
     if stamp.is_empty() { return }
     let dir = lists_dir(dirs.data)
@@ -336,7 +336,7 @@ pub fn adopt_lists(dirs: ddd.storage.Dirs, from_dir: str, archive: str, services
 
 /// What is known about an archive that was checked before, without reading it again: only its Golden Record is read. The
 /// list of its files is made when there is none.
-pub fn known(dirs: ddd.storage.Dirs, archive: str, service: str, at: ddd.tar_gzip.Place) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn known(dirs: ddd.storage.Dirs, archive: str, service: str, at: ddd.tar_gzip.Place) -> ddd.tar_gzip.TarScanResult needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let r = ddd.tar_gzip.read_record(at)
     r.ok = false
     if r.golden_record_json.is_empty() || r.locked { return r }
@@ -360,7 +360,7 @@ pub fn known(dirs: ddd.storage.Dirs, archive: str, service: str, at: ddd.tar_gzi
 }
 
 /// The list of an archive, made now unless there is one. Returns its path, its head and an error text.
-fn open_list(dirs: ddd.storage.Dirs, archive: str, service: str) -> (str, Head, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn open_list(dirs: ddd.storage.Dirs, archive: str, service: str) -> (str, Head, str) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let none = Head { stamp: "" }
     if !may_have_list(archive, service) { return ("", none, "Invalid filename") }
     let stamp = ddd.state.check_stamp(dirs.backup, archive)
@@ -392,7 +392,7 @@ fn is_container_root(path: str, roots: Vec<Root>) -> bool {
 
 /// What is directly in `folder`, or everything below it whose name contains `search`. Without a folder: the mounts, and
 /// what else is in the archive.
-pub fn look(dirs: ddd.storage.Dirs, archive: str, service: str, folder: str, search: str) -> FolderView needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn look(dirs: ddd.storage.Dirs, archive: str, service: str, folder: str, search: str) -> FolderView needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if !ddd.posix.is_archive_name(archive) { return no_view(archive, service, "Invalid filename") }
     if archive.ends_with(".tar") && service.is_empty() {
         if ddd.state.check_stamp(dirs.backup, archive).is_empty() { return no_view(archive, service, "Archive not found") }
@@ -489,7 +489,7 @@ pub fn last_name(container_path: str) -> str {
     if name.is_empty() || name == "." || name == ".." { "files" } else { name }
 }
 
-pub fn take(dirs: ddd.storage.Dirs, archive: str, service: str, path: str) -> Taken needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn take(dirs: ddd.storage.Dirs, archive: str, service: str, path: str) -> Taken needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let stage = new_stage(dirs.staging)
     let t = Taken { error: "", file: "", name: "", stage: stage.clone() }
     let (list, head, err) = open_list(dirs, archive, service)
@@ -544,7 +544,7 @@ pub fn take(dirs: ddd.storage.Dirs, archive: str, service: str, path: str) -> Ta
     t
 }
 
-fn unpack_picked(dirs: ddd.storage.Dirs, archive: str, service: str, head: Head, stage: str, here: Vec<ddd.tar_gzip.ListedFile>, there: Vec<ddd.tar_gzip.ListedFile>, targets: Vec<ddd.tar_gzip.ExtractTarget>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn unpack_picked(dirs: ddd.storage.Dirs, archive: str, service: str, head: Head, stage: str, here: Vec<ddd.tar_gzip.ListedFile>, there: Vec<ddd.tar_gzip.ListedFile>, targets: Vec<ddd.tar_gzip.ExtractTarget>) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let made = try { std.sys.Fs.make_dir_all(stage)?; true } catch { _ => false }
     if !made { return "The staging folder is not writable" }
     if !here.is_empty() {
@@ -611,7 +611,7 @@ fn list_volumes(sock_path: str) -> Vec<str> needs { std.sys.Net } { ddd.restore.
 
 /// Put single files and folders back, beside everything else that is there. A worker unpacks and checks them first, in
 /// a folder of its own on the same disk, and only then moves them into place.
-pub fn put_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, req: FilesRequest) -> FilesResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn put_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, req: FilesRequest) -> FilesResult needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let t0 = std.perf.now_ns()
     let r = FilesResult { ok: false, archive_filename: req.archive_filename.clone(), service: req.service.clone() }
     let work = ddd.restore.begin_work(self_cfg.data())
@@ -631,7 +631,7 @@ pub fn put_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, req: F
 
 const OWN_FOLDER: str = "Security error: refusing to write into a folder of DDD itself. Give another folder for the files"
 
-fn put_back_steps(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, req: FilesRequest, older: Vec<ddd.restore.Older>, stage: str, mut r: FilesResult) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn put_back_steps(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, req: FilesRequest, older: Vec<ddd.restore.Older>, stage: str, mut r: FilesResult) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if req.paths.is_empty() { r.error = "Choose at least one file or folder"; return }
     if req.paths.len() > 1000u64 { r.error = "Choose at most 1000 files and folders, or a folder that holds them"; return }
     if req.archive_filename.ends_with(".tar") && req.service.is_empty() { r.error = "Say which service of the stack the files belong to"; return }
@@ -776,7 +776,7 @@ fn kind_at(path: str) -> str needs { std.sys.Fs } {
 }
 
 /// What a move would replace or run into. Nothing is changed yet.
-fn compare(from: str, to: str, shown: str, busy: bool, mut r: FilesResult) needs { std.sys.Fs } {
+fn compare(from: str, to: str, shown: str, busy: bool, mut r: FilesResult) needs { std.os.Libc, std.sys.Fs } {
     let new = kind_at(from)
     let old = kind_at(to)
     if new == "file" {
@@ -806,7 +806,7 @@ fn compare(from: str, to: str, shown: str, busy: bool, mut r: FilesResult) needs
 }
 
 /// Move what was unpacked into place. Each file is replaced in one step.
-fn move_in(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn move_in(from: str, to: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     if kind_at(from) == "dir" && kind_at(to) == "dir" {
         let a = ddd.posix.open_dir(from)
         defer ddd.posix.close_dir(a)
@@ -848,7 +848,7 @@ struct OpenRoot {
     stage: i32, // where files are unpacked first
 }
 
-fn open_roots(job: FilesJob, id: u64, mut roots: Vec<OpenRoot>) -> str needs { std.sys.Fs } {
+fn open_roots(job: FilesJob, id: u64, mut roots: Vec<OpenRoot>) -> str needs { std.os.Libc, std.sys.Fs } {
     for p in job.picks {
         if root_of(roots, p.root) is .Some(_) { continue }
         // The way to a part of a volume may have become a link to somewhere else.
@@ -874,7 +874,7 @@ fn root_of(roots: Vec<OpenRoot>, path: str) -> Option<u64> {
 /// Open the folder that a pick goes into, without following a link on the way, which would lead out of the volume.
 /// Returns it, the name in it, and what is in the way. With `make`, missing folders are created as they were in the
 /// backup (`between`); without, -1 says that one is missing.
-fn open_way(top: str, p: Pick, between: Vec<ddd.tar_gzip.ListedEntry>, make: bool) -> (i32, str, str) needs { std.sys.Fs, ddd.posix.PosixPerm } {
+fn open_way(top: str, p: Pick, between: Vec<ddd.tar_gzip.ListedEntry>, make: bool) -> (i32, str, str) needs { std.os.Libc, std.sys.Fs, ddd.posix.PosixPerm } {
     let at = ddd.posix.walk_in(top, "", false)
     if p.rel.is_empty() { return (at, ".", "") }
     let arc = p.top.clone()

@@ -1313,7 +1313,7 @@ test "a_service_name_leads_out_of_no_folder" {
 }
 
 test "a_made_up_size_in_a_stack_ends_nothing" {
-    provide { std.sys.Host, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+    provide { std.sys.Host, ddd.posix.PosixPerm, ddd.crypt.Keys.Off, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("ddd_made_up")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -1336,7 +1336,7 @@ test "a_made_up_size_in_a_stack_ends_nothing" {
 }
 
 test "a_stack_without_services_is_not_a_good_one" {
-    provide { std.sys.Host, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+    provide { std.sys.Host, ddd.posix.PosixPerm, ddd.crypt.Keys.Off, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("ddd_no_services")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -2077,9 +2077,9 @@ fn retention_folder(root: str, names: Vec<str>) needs { std.sys.Fs, std.os.Libc,
     assert ddd.state.save_scopes(ddd.storage.Dirs.one(root), scopes) && ddd.state.save_made_by(ddd.storage.Dirs.one(root), made)
 }
 
-fn round_after(root: str, rule: ddd.state.Keep, now: u64, made: str) -> Vec<str> needs { std.sys.Fs } { ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", rule, ddd.zones.Zone.utc(), "sch", now, made).deleted }
+fn round_after(root: str, rule: ddd.state.Keep, now: u64, made: str) -> Vec<str> needs { std.os.Libc, std.sys.Fs } { ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", rule, ddd.zones.Zone.utc(), "sch", now, made).deleted }
 
-fn keep_one(root: str) -> ddd.state.Pruned needs { std.sys.Fs } { ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch", 1900000000u64) }
+fn keep_one(root: str) -> ddd.state.Pruned needs { std.os.Libc, std.sys.Fs } { ddd.state.apply_retention(ddd.storage.Dirs.one(root), "container", "app", ddd.state.Keep.newest(1u64), ddd.zones.Zone.utc(), "sch", 1900000000u64) }
 
 /// A golden record for the restore tests: one service on two networks with settings that need care.
 fn careful_record() -> str {
@@ -2320,7 +2320,7 @@ test "a_mount_gets_a_usable_name_outside_its_container" {
 }
 
 test "a_restore_does_not_wait_for_a_drill" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = "/tmp/ddd_test_turns"
         let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
         let drill = ddd.restore.wait_for_turn(dir, "drill")
@@ -4715,7 +4715,7 @@ test "who_waits_for_a_job_hears_how_it_ended" {
 }
 
 test "a_command_asks_the_server_to_run_a_job" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("ddd_runs")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -5090,7 +5090,7 @@ test "measure_path_sums_files_ignores_symlinks_and_respects_entry_cap" {
 }
 
 test "writers_at_the_same_time_never_mix_a_file" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("ddd_writers")?
         defer std.r#test.TempDir.close(move dir)?
         let path = "${dir.path()}/schedules.json"
@@ -5163,7 +5163,7 @@ test "a_tool_changes_jobs_only_where_they_are_kept" {
 }
 
 test "a_process_beside_the_server_asks_it_to_change_jobs" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("ddd_asks")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -5427,7 +5427,7 @@ test "nothing_is_put_back_into_the_backup_folder" {
 }
 
 test "no_link_on_the_way_is_followed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("ddd_walk")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -6592,7 +6592,7 @@ fn parts_in(r: Result<Vec<ddd.sets.Part>, str>) -> Vec<ddd.sets.Part> {
 }
 
 /// Take a file apart that arrives in pieces of `step` bytes.
-fn split_into(dir: str, data: [u8], step: u64) -> Result<Vec<ddd.sets.Part>, str> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+fn split_into(dir: str, data: [u8], step: u64) -> Result<Vec<ddd.sets.Part>, str> needs { std.os.Libc, std.sys.Fs, ddd.posix.PosixPerm } {
     let s = ddd.sets.Split.into(ddd.storage.Dirs.one(dir))
     let at: u64 = 0u64
     while at < data.len() {
@@ -6984,7 +6984,7 @@ layer CaseBlind: std.sys.Fs needs { std.sys.Fs } {
 }
 
 /// Unpack `entries` into `out` on such a disk. A path that ends in "/" is a folder, and one with "->" is a link.
-fn unpack_case_blind(root: str, out: str, entries: Vec<str>) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn unpack_case_blind(root: str, out: str, entries: Vec<str>) -> ddd.tar_gzip.TarScanResult needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let tar = std.bytes.Bytes.new()
     for e in entries {
         let parts = e.split("->")
@@ -8352,7 +8352,7 @@ test "archives_from_before_are_found_and_only_renamed_by_themselves" {
 }
 
 test "notes_of_archives_that_wait_to_be_moved_are_kept" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("ddd_leftover_notes")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -8404,19 +8404,19 @@ test "the_jobs_lie_beside_the_archives_too" {
         defer std.r#test.TempDir.close(move dir)?
         let job = a_job("nightly", "Nightly")
         job.ping_url = "https://example.com/secret-ping"
-        provide { ddd.crypt.Keys.Off } {
+        provide { ddd.crypt.Keys.Off, std.os.Libc } {
             assert ddd.config.mirror(dir.path(), ddd.config.make([job.clone()].to_vec(), [], ddd.state.AppSettings {}, ddd.crypt.Keys.is_on(), "now"))
             let text = std.sys.Fs.read_text("${dir.path()}/${ddd.config.MIRROR}")?
             assert text.contains("Nightly") && !text.contains("secret-ping")
         }
-        provide { ddd.crypt.Keys.Held(ddd.crypt.KeySet.parse(ddd.crypt.keygen(), "")) } {
+        provide { ddd.crypt.Keys.Held(ddd.crypt.KeySet.parse(ddd.crypt.keygen(), "")), std.os.Libc } {
             assert ddd.config.mirror(dir.path(), ddd.config.make([job.clone()].to_vec(), [], ddd.state.AppSettings {}, ddd.crypt.Keys.is_on(), "now"))
             assert !std.sys.Fs.exists("${dir.path()}/${ddd.config.MIRROR}")?
             let sealed = std.sys.Fs.read_text("${dir.path()}/${ddd.config.MIRROR}.age")?
             assert !sealed.contains("Nightly")
             assert (match ddd.config.unpack("${ddd.config.MIRROR}.age", sealed) { .Ok(t) => t.contains("secret-ping"), .Err(_) => false })
         }
-        assert !provide { ddd.crypt.Keys.Off } { ddd.config.mirror("${dir.path()}/gone", ddd.config.make([], [], ddd.state.AppSettings {}, false, "now")) }
+        assert !provide { ddd.crypt.Keys.Off, std.os.Libc } { ddd.config.mirror("${dir.path()}/gone", ddd.config.make([], [], ddd.state.AppSettings {}, false, "now")) }
     }
 }
 

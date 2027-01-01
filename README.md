@@ -21,7 +21,7 @@
 ![Platforms](docs/assets/badge-platform.svg)
 ![License](docs/assets/badge-license.svg)
 
-Single `7.16 MiB` `FROM scratch` container (`~3.4 MiB` compressed) written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.28`) — full **Backup → Verify → Guided Restore** with an embedded Web UI, CLI, Prometheus metrics, and MCP server.
+Single `7.16 MiB` `FROM scratch` container (`~3.4 MiB` compressed) written in pure [Blood](https://github.com/anomalyco/blood) (`0.0.29`) — full **Backup → Verify → Guided Restore** with an embedded Web UI, CLI, Prometheus metrics, and MCP server.
 
 </div>
 
@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/7a6d35f2-3f82-49a8-a003-7c876d978066
 > **Reliable?** Probably not. **Blood?** All of it.
 
 > [!WARNING]
-> **Blood Pre-Alpha Notice:** DDD `v0.1` is written in [Blood](https://github.com/anomalyco/blood) (`0.0.28`), an **early pre-alpha** language/compiler that is **not yet certified or production-hardened** (its cryptography and outbound `tls` are unaudited). Test your restores, keep your `age` key off-host, and do not rely on DDD as your sole backup without independent verification.
+> **Blood Pre-Alpha Notice:** DDD `v0.1` is written in [Blood](https://github.com/anomalyco/blood) (`0.0.29`), an **early pre-alpha** language/compiler that is **not yet certified or production-hardened** (its cryptography and outbound `tls` are unaudited). Test your restores, keep your `age` key off-host, and do not rely on DDD as your sole backup without independent verification.
 
 > [!TIP]
 > **Setting it up with an AI?** Give it the link to this repository and say *"Help me set this up"*.
@@ -264,7 +264,7 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 | [CLI, REST API & MCP Integration](docs/cli-and-mcp.md) | `/ddd` commands, setup from the command line, Bearer tokens, `?wait=true`, `/llms.txt` & `ddd llms`, MCP tools |
 | [Monitoring, Checks & Metrics](docs/monitoring.md) | Notifications, heartbeats, monthly checks, restore drills, Prometheus `/metrics` |
 | [Known Limits & Caveats](docs/known-limits.md) | Tested providers/DBs, platform & filesystem limits, security boundaries |
-| [Architecture & Building from Source](docs/building.md) | Building with Blood `0.0.28` (`amd64`/`arm64`), module map, unit & DinD tests |
+| [Architecture & Building from Source](docs/building.md) | Building with Blood `0.0.29` (`amd64`/`arm64`), module map, unit & DinD tests |
 
 ---
 

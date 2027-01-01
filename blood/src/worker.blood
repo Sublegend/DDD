@@ -358,7 +358,7 @@ fn archive_one_file(
 }
 
 /// Open a folder and make sure it is the one meant, not one that a link on the way leads to. Returns -1 if it is not.
-fn open_real_folder(path: str, real_path: str) -> i32 needs { std.sys.Fs } {
+fn open_real_folder(path: str, real_path: str) -> i32 needs { std.os.Libc, std.sys.Fs } {
     let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { std.sys.IoError { .. } => return -1i32 }
     let is_it = try { std.sys.Fs.read_link("/proc/self/fd/${raw}")? == real_path } catch { std.sys.IoError { .. } => false }
     if is_it { return raw }
@@ -366,7 +366,7 @@ fn open_real_folder(path: str, real_path: str) -> i32 needs { std.sys.Fs } {
     -1i32
 }
 
-fn close_folder(raw: i32) needs { std.sys.Fs } {
+fn close_folder(raw: i32) needs { std.os.Libc, std.sys.Fs } {
     if raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
 }
 
@@ -1175,7 +1175,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
     }
 }
 
-pub fn run_verify_job(archive_path: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn run_verify_job(archive_path: str) -> ddd.tar_gzip.TarScanResult needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     ddd.tar_gzip.scan_or_extract_archive(archive_path, [], true, false)
 }
 
@@ -1342,7 +1342,7 @@ fn note_ended(path: str, place: str) needs { std.sys.Fs, std.os.Libc, std.sys.Cl
 }
 
 /// Everything in this place is on the disk. One that the archive had nothing for may not exist.
-fn is_on_disk(path: str) -> bool needs { std.sys.Fs, ddd.posix.PosixPerm } {
+fn is_on_disk(path: str) -> bool needs { std.os.Libc, std.sys.Fs, ddd.posix.PosixPerm } {
     let at = path.clone()
     while !is_folder_at(at) {
         if at.is_empty() || at == "/" { return false }

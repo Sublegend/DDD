@@ -678,7 +678,7 @@ pub fn note_path(data_dir: str, stage: str) -> str {
     "${data_dir}/.ddd/restoring/${id}.json"
 }
 
-fn save_note(path: str, n: HalfDone) -> bool needs { std.sys.Fs } {
+fn save_note(path: str, n: HalfDone) -> bool needs { std.os.Libc, std.sys.Fs } {
     let dir = ddd.posix.parent_dir(path)
     if !(try { std.sys.Fs.exists(dir)? } catch { _ => false }) {
         let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
@@ -691,7 +691,7 @@ fn save_note(path: str, n: HalfDone) -> bool needs { std.sys.Fs } {
 
 /// Undoing did not work for all old files, so the note stays for those. Everything else of the restore is gone, and what has
 /// the same name later belongs to somebody else. `volumes`: new ones that may still be there.
-fn only_old_files(u: Underway, volumes: Vec<str>) needs { std.sys.Fs } {
+fn only_old_files(u: Underway, volumes: Vec<str>) needs { std.os.Libc, std.sys.Fs } {
     if !is_noted(u.note_file) { return }
     let _ = save_note(u.note_file, what_is_left(u.held.note, read_note(u.note_file), volumes))
 }
@@ -773,7 +773,7 @@ pub struct Older {
 
 /// End what earlier restores left before a new one begins: ended later, it would undo the new one. What still has to wait
 /// is returned, and may not be touched. Needs the lock of the restores.
-pub fn end_older(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, lock: i32, mut said: Vec<str>) -> Vec<Older> needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+pub fn end_older(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, lock: i32, mut said: Vec<str>) -> Vec<Older> needs { std.os.Libc, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let left = Vec.new<Older>()
     let dir = "${self_cfg.data()}/.ddd/restoring"
     // Without a lock, one of them may be under way at this moment.
@@ -796,7 +796,7 @@ pub fn end_older(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, lock:
 }
 
 /// Does the lock hold? Locking it once more changes nothing, but fails where there are no locks.
-pub fn is_locked(lock: i32) -> bool needs { std.sys.Fs } {
+pub fn is_locked(lock: i32) -> bool needs { std.os.Libc, std.sys.Fs } {
     if lock < 0i32 { return false }
     let fd = std.os.from_raw(lock)
     let ok = try { std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?; true } catch { std.sys.IoError { .. } => false }
@@ -1039,7 +1039,7 @@ fn belong_together(a: HalfDone, b: HalfDone) -> bool { a.target == b.target || (
 /// Undo or finish the restores that were cut off together with DDD. Call when no other restore runs. One is only undone
 /// when nobody used its volumes and folders since then.
 /// Returns for each one whether that worked, the container and what to say.
-pub fn end_interrupted(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<(bool, str, str)> needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+pub fn end_interrupted(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<(bool, str, str)> needs { std.os.Libc, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let out = Vec.new<(bool, str, str)>()
     let dir = "${self_cfg.data()}/.ddd/restoring"
     let names = Vec.new<str>()
@@ -1251,7 +1251,7 @@ fn base_file(backup_dir: str, stage: str, archive: str, member: str, who: str) -
 }
 
 /// Get the full backups ready that these archives build on. Returns why that is not possible.
-fn fetch_bases(backup_dir: str, stage: str, scans: Vec<ddd.tar_gzip.TarScanResult>) -> str needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn fetch_bases(backup_dir: str, stage: str, scans: Vec<ddd.tar_gzip.TarScanResult>) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let done = Vec.new<str>()
     for s in scans {
         let base = s.base_archive
@@ -1291,7 +1291,7 @@ struct Bases {
 }
 
 /// Where the full backup is that this archive builds on.
-fn Bases.find(mut b: Bases, scan: ddd.tar_gzip.TarScanResult) -> Result<ddd.tar_gzip.Place, str> needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn Bases.find(mut b: Bases, scan: ddd.tar_gzip.TarScanResult) -> Result<ddd.tar_gzip.Place, str> needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let why = base_missing(b.backup_dir, scan.base_archive)
     if !why.is_empty() { return .Err(why) }
     let path = "${b.backup_dir}/${scan.base_archive}"
@@ -1308,13 +1308,13 @@ fn Bases.find(mut b: Bases, scan: ddd.tar_gzip.TarScanResult) -> Result<ddd.tar_
     .Err("The full backup '${scan.base_archive}', which this one builds on, does not hold '${scan.base_member}'")
 }
 
-fn Bases.check(mut b: Bases, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>) -> BaseCheck needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn Bases.check(mut b: Bases, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>) -> BaseCheck needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if scan.base_archive.is_empty() { return BaseCheck { error: "", locked: false } }
     match b.find(scan) { .Ok(at) => check_base(at, scan, listed), .Err(why) => BaseCheck { error: why, locked: false } }
 }
 
 /// Does DDD have the key for it? Nothing else is looked at.
-fn Bases.opens(mut b: Bases, scan: ddd.tar_gzip.TarScanResult) -> BaseCheck needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn Bases.opens(mut b: Bases, scan: ddd.tar_gzip.TarScanResult) -> BaseCheck needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if scan.base_archive.is_empty() { return BaseCheck { error: "", locked: false } }
     let at = match b.find(scan) { .Ok(p) => p, .Err(why) => return BaseCheck { error: why, locked: false } }
     let r = ddd.tar_gzip.read_record(at)
@@ -1330,7 +1330,7 @@ fn base_missing(backup_dir: str, base: str) -> str needs { std.sys.Fs } {
 }
 
 /// Check that the full backup is the right one and holds everything this archive takes from it.
-fn check_base(at: ddd.tar_gzip.Place, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>) -> BaseCheck needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn check_base(at: ddd.tar_gzip.Place, scan: ddd.tar_gzip.TarScanResult, listed: Vec<ddd.tar_gzip.ListedFile>) -> BaseCheck needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if scan.base_archive.is_empty() { return BaseCheck { error: "", locked: false } }
     let r = ddd.tar_gzip.read_base(at, scan.base_sha256, listed, [], false)
     if r.ok { return BaseCheck { error: "", locked: false } }
@@ -1342,7 +1342,7 @@ fn check_base(at: ddd.tar_gzip.Place, scan: ddd.tar_gzip.TarScanResult, listed: 
 
 /// Read and check the archive of one container, together with the full backup it builds on. What had to be unpacked for
 /// that stays in `stage`, where the workers of a restore find it.
-pub fn scan_backup(backup_dir: str, archive_filename: str, stage: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn scan_backup(backup_dir: str, archive_filename: str, stage: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let (scan, listed) = ddd.tar_gzip.scan_with_base_files("${backup_dir}/${archive_filename}", collect_entries)
     if !scan.ok || scan.base_archive.is_empty() { return scan }
     let err = fetch_bases(backup_dir, stage, [scan.clone()].to_vec())
@@ -1359,7 +1359,7 @@ fn with_base(scan: ddd.tar_gzip.TarScanResult, base: BaseCheck) -> ddd.tar_gzip.
 }
 
 /// The same for looking at an archive only. Nothing is unpacked.
-pub fn look_at_backup(dirs: ddd.storage.Dirs, archive_filename: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn look_at_backup(dirs: ddd.storage.Dirs, archive_filename: str, collect_entries: bool) -> ddd.tar_gzip.TarScanResult needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let work = begin_work(dirs.data)
     defer end_turn(work)
     let side = ddd.tar_gzip.Side.new()
@@ -1385,7 +1385,7 @@ pub fn last_check(dirs: ddd.storage.Dirs, archive_filename: str) -> LastCheck ne
 
 /// What there is to show about an archive before anybody checks it. Only its beginning is read, and what is known about
 /// its files from before. `ok` says that it can be opened, not that it is intact.
-pub fn glance(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn glance(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let path = "${dirs.backup}/${archive_filename}"
     if archive_filename.ends_with(".tar") { return ddd.tar_gzip.Bundle.open(path).scan }
     if ddd.browse.has_list(dirs, archive_filename, "") { return ddd.browse.known(dirs, archive_filename, "", ddd.tar_gzip.whole(path)) }
@@ -1398,7 +1398,7 @@ pub fn glance(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.Tar
 /// What a restore of one container has to know before anything is asked. An archive that passed its last check is not read
 /// again for that: the restore itself checks everything. Any other one is checked now. Returns when it was checked last,
 /// and whether that is now.
-pub fn preview_backup(dirs: ddd.storage.Dirs, archive_filename: str) -> (ddd.tar_gzip.TarScanResult, u64, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn preview_backup(dirs: ddd.storage.Dirs, archive_filename: str) -> (ddd.tar_gzip.TarScanResult, u64, bool) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let last = last_check(dirs, archive_filename)
     if (last.result ?? false) && last.at > 0u64 {
         let scan = ddd.browse.known(dirs, archive_filename, "", ddd.tar_gzip.whole("${dirs.backup}/${archive_filename}"))
@@ -1412,7 +1412,7 @@ pub fn preview_backup(dirs: ddd.storage.Dirs, archive_filename: str) -> (ddd.tar
 }
 
 /// The same for an archive of any kind, without the list of its files.
-pub fn check_archive(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn check_archive(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if archive_filename.ends_with(".tar") { inspect_archive(dirs, archive_filename) } else { look_at_backup(dirs, archive_filename, false) }
 }
 
@@ -1425,7 +1425,7 @@ pub fn guide_part(service: str, scan: ddd.tar_gzip.TarScanResult) -> ddd.folders
 /// A drill has all its volumes and containers for itself and can take many minutes. It has a turn of its own ("drill"),
 /// so that nobody who needs a restore now waits for it. Only getting images is done one at a time by all ("images"),
 /// because loading one moves names of images around.
-pub fn wait_for_turn(data_dir: str, what: str = "restore") -> i32 needs { std.sys.Fs } {
+pub fn wait_for_turn(data_dir: str, what: str = "restore") -> i32 needs { std.os.Libc, std.sys.Fs } {
     let dir = ddd.state.ensure_meta_dir(data_dir)
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${what}.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return -1i32 }
     let fd = std.os.from_raw(raw)
@@ -1435,7 +1435,7 @@ pub fn wait_for_turn(data_dir: str, what: str = "restore") -> i32 needs { std.sy
 }
 
 /// The same without waiting: is it free? Where there are no locks, nobody can tell, and it counts as free.
-pub fn turn_if_free(data_dir: str, what: str = "restore") -> (bool, i32) needs { std.sys.Fs } {
+pub fn turn_if_free(data_dir: str, what: str = "restore") -> (bool, i32) needs { std.os.Libc, std.sys.Fs } {
     let dir = ddd.state.ensure_meta_dir(data_dir)
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/${what}.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return (true, -1i32) }
     let fd = std.os.from_raw(raw)
@@ -1447,7 +1447,7 @@ pub fn turn_if_free(data_dir: str, what: str = "restore") -> (bool, i32) needs {
 /// alone (`turn_if_free` with "work") knows that nothing half done in the backup folder is still being worked on.
 /// Whoever makes a file there for a while, such as an upload, holds it too. Undoing something never makes one this way,
 /// so nobody waits for themselves.
-pub fn begin_work(data_dir: str) -> i32 needs { std.sys.Fs } {
+pub fn begin_work(data_dir: str) -> i32 needs { std.os.Libc, std.sys.Fs } {
     let dir = ddd.state.ensure_meta_dir(data_dir)
     let raw = try { std.os.into_raw(std.sys.Fs.open("${dir}/work.lock", std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => return -1i32 }
     let fd = std.os.from_raw(raw)
@@ -1455,7 +1455,7 @@ pub fn begin_work(data_dir: str) -> i32 needs { std.sys.Fs } {
     std.os.into_raw(move fd)
 }
 
-pub fn end_turn(lock: i32) needs { std.sys.Fs } {
+pub fn end_turn(lock: i32) needs { std.os.Libc, std.sys.Fs } {
     if lock >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(lock)) }
 }
 
@@ -2508,7 +2508,7 @@ fn undo_unpack(
 }
 
 /// After the data was unpacked and something else went wrong: put the old contents back. Returns what to say about it.
-fn give_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, mut shared: Vec<Prepared>) -> str needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+fn give_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, mut shared: Vec<Prepared>) -> str needs { std.os.Libc, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     // Another service that shares one of these has to unpack it again.
     not_filled(u.plan, mut shared)
     let back = ""
@@ -3403,7 +3403,7 @@ struct Checked {
 /// Check every service archive of a stack bundle where it is, against the manifest and file by file. The bundle is read
 /// once from start to end, and nothing is written but the lists of its files. Returns them in the order of the manifest,
 /// and the SHA-256 of the whole bundle, empty when it could not be read to its end.
-fn check_members(dirs: ddd.storage.Dirs, bundle: ddd.tar_gzip.Bundle, archive_filename: str, members: Vec<StackMemberMeta>) -> (Vec<Checked>, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn check_members(dirs: ddd.storage.Dirs, bundle: ddd.tar_gzip.Bundle, archive_filename: str, members: Vec<StackMemberMeta>) -> (Vec<Checked>, str) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     // In the order they have in the file
     let order = Vec.new<(u64, u64)>()
     for i in 0u64..members.len() { order.push((match bundle.file(members[i].inner_file) { .Some(p) => p.from, .None => 18446744073709551615u64 }, i)) }
@@ -3453,7 +3453,7 @@ fn check_members(dirs: ddd.storage.Dirs, bundle: ddd.tar_gzip.Bundle, archive_fi
 
 /// Scan an archive for the inspector. A stack bundle carries no checksums of its own, so every service archive
 /// inside it is hashed against the manifest and verified file by file; the counts cover all of them.
-pub fn inspect_archive(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn inspect_archive(dirs: ddd.storage.Dirs, archive_filename: str) -> ddd.tar_gzip.TarScanResult needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if !archive_filename.ends_with(".tar") { return look_at_backup(dirs, archive_filename, true) }
     let work = begin_work(dirs.data)
     defer end_turn(work)
@@ -3504,7 +3504,7 @@ pub fn preflight_stack_archive(
     sock_path: str,
     self_cfg: ddd.docker_api.SelfMountConfig,
     archive_filename: str,
-) -> StackPreflightResponse needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+) -> StackPreflightResponse needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     if !ddd.posix.is_archive_name(archive_filename) {
         return StackPreflightResponse { ok: false, error: "Invalid stack archive filename", services: [] }
     }

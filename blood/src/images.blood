@@ -186,7 +186,7 @@ fn tag(sock_path: str, id: str, name: str) -> str needs { std.sys.Net } {
 ///
 /// The archive may come from anywhere, and an image file can name tags of its own. Loading one that calls itself
 /// "postgres:16" would hand it to every later container of that name, so tags are put back as they were.
-fn load_saved(sock_path: str, archive: str, stage: str, fingerprint: str) -> (str, str) needs { std.sys.Net, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+fn load_saved(sock_path: str, archive: str, stage: str, fingerprint: str) -> (str, str) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let dir = "${stage}/image"
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return ("", "the backup folder is not writable") }
     let scan = ddd.tar_gzip.unpack_image(archive, dir)
@@ -221,7 +221,7 @@ pub struct Provided {
 
 /// Get the image for a restore. `saved_in`: an archive that carries it, or empty. `source`: "auto" uses the image of that
 /// name that is here, unless its database could not open the backup's files; "backup" insists on the exact one.
-pub fn provide_for(sock_path: str, gr: view std.json.Value, saved_in: str, stage: str, source: str) -> Provided needs { std.sys.Net, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+pub fn provide_for(sock_path: str, gr: view std.json.Value, saved_in: str, stage: str, source: str) -> Provided needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let p = Provided { name: "", error: "", notes: [], warnings: [] }
     let digest = ""
     let id = ""

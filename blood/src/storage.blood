@@ -170,7 +170,7 @@ pub struct Copied {
 
 /// Copy a file, and wait until it is on the disk. `tell` gets how much is done, and of how much, and can stop it. What
 /// is written so far stays there when it goes wrong. The copy has the time of the file.
-pub fn copy_synced(from: str, to: str, tell: |u64, u64| -> bool) -> Copied needs { std.sys.Fs } {
+pub fn copy_synced(from: str, to: str, tell: |u64, u64| -> bool) -> Copied needs { std.os.Libc, std.sys.Fs } {
     let before = try { std.sys.Fs.stat(from)? } catch { std.sys.IoError { .. } => return Copied { why: "The file cannot be read", unreadable: true } }
     let read_from = try { std.os.into_raw(std.sys.Fs.open(from, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => return Copied { why: "The file cannot be read", unreadable: true } }
     let src = std.os.from_raw(read_from)
@@ -230,7 +230,7 @@ fn is_full(kind: std.sys.IoKind) -> bool {
 }
 
 /// Give a file of DDD itself its place, which may be on another disk. It replaces what is there. Returns whether it worked.
-pub fn place_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+pub fn place_file(from: str, to: str) -> bool needs { std.os.Libc, std.sys.Fs } {
     if try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false } { return true }
     let tmp = "${to}.${std.perf.now_ns()}.tmp"
     let ok = copy_synced(from, tmp, { (_: u64, _: u64) -> bool => true }).why.is_empty() && try { std.sys.Fs.rename(tmp, to)?; true } catch { std.sys.IoError { .. } => false }
@@ -239,7 +239,7 @@ pub fn place_file(from: str, to: str) -> bool needs { std.sys.Fs } {
 }
 
 /// The same for a folder with all that is in it. There must be nothing at `to` yet.
-pub fn place_folder(from: str, to: str) -> bool needs { std.sys.Fs } {
+pub fn place_folder(from: str, to: str) -> bool needs { std.os.Libc, std.sys.Fs } {
     if try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false } { return true }
     let tmp = "${to}.${std.perf.now_ns()}.tmp"
     let ok = copy_folder(from, tmp) && try { std.sys.Fs.rename(tmp, to)?; true } catch { std.sys.IoError { .. } => false }
@@ -248,7 +248,7 @@ pub fn place_folder(from: str, to: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Copy a folder of DDD itself. Each file keeps its time. Links are not followed, and DDD makes none.
-pub fn copy_folder(from: str, to: str) -> bool needs { std.sys.Fs } {
+pub fn copy_folder(from: str, to: str) -> bool needs { std.os.Libc, std.sys.Fs } {
     let left = [""].to_vec()
     while !left.is_empty() {
         let rel = try { left.pop()? } catch { _ => break }
@@ -284,7 +284,7 @@ pub fn is_new(d: Dirs) -> bool needs { std.sys.Fs } { d.is_split() && !has_state
 
 /// Take over what an older version kept in the backup folder. `.ddd` appears as a whole or not at all. Returns what to
 /// tell, and whether all is well.
-pub fn adopt_state(d: Dirs) -> (str, bool) needs { std.sys.Fs } {
+pub fn adopt_state(d: Dirs) -> (str, bool) needs { std.os.Libc, std.sys.Fs } {
     if !is_new(d) || !has_state(d.backup) { return ("", true) }
     let (old, new) = ("${d.backup}/.ddd", "${d.data}/.ddd")
     let tmp = "${new}.${std.perf.now_ns()}.tmp"
@@ -338,7 +338,7 @@ pub fn leftovers(d: Dirs) -> Leftovers needs { std.sys.Fs } {
 
 /// `/data/backups` is a new folder on the disk that holds the archives already, so they only get another name. Nothing is
 /// ever copied here: that can take hours, and is for somebody to start. Returns how many there were.
-pub fn tidy_layout(d: Dirs) -> u64 needs { std.sys.Fs } {
+pub fn tidy_layout(d: Dirs) -> u64 needs { std.os.Libc, std.sys.Fs } {
     if !d.is_split() || d.backup != "${if d.data == "/" { "" } else { d.data }}/backups" { return 0u64 }
     let moved: u64 = 0u64
     let names = leftovers(d).names.clone()

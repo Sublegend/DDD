@@ -17,14 +17,14 @@ pub fn sync_fs_of(raw: i32) -> bool needs { PosixPerm } {
 }
 
 /// The same for the disk that holds the folder `path`.
-pub fn sync_dir_fs(path: str) -> bool needs { PosixPerm, std.sys.Fs } {
+pub fn sync_dir_fs(path: str) -> bool needs { std.os.Libc, PosixPerm, std.sys.Fs } {
     let dir = open_dir("${path}/.")
     defer close_dir(dir)
     sync_fs_of(dir)
 }
 
 /// The names in the folder `path` are on the disk: without this, a new or renamed file can be gone after a power cut.
-pub fn sync_dir(path: str) -> bool needs { std.sys.Fs } {
+pub fn sync_dir(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
     let raw = open_dir("${path}/.")
     if raw < 0i32 { return false }
     let fd = std.os.from_raw(raw)
@@ -372,7 +372,7 @@ pub fn peer_ip_of_fd(raw_fd: i32) -> str needs { std.os.Libc } {
 }
 
 /// Open a folder, but not through a link in its last part. -1 when it is missing, a link, or no folder.
-pub fn open_dir(path: str) -> i32 needs { std.sys.Fs } {
+pub fn open_dir(path: str) -> i32 needs { std.os.Libc, std.sys.Fs } {
     let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { std.sys.IoError { .. } => return -1i32 }
     let fd = std.os.from_raw(raw)
     let is_dir = try { std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.Dir } catch { _ => false }
@@ -382,7 +382,7 @@ pub fn open_dir(path: str) -> i32 needs { std.sys.Fs } {
     -1i32
 }
 
-pub fn close_dir(raw: i32) needs { std.sys.Fs } {
+pub fn close_dir(raw: i32) needs { std.os.Libc, std.sys.Fs } {
     if raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
 }
 
@@ -391,7 +391,7 @@ pub fn via(raw: i32) -> str { "/proc/self/fd/${raw}" }
 
 /// Open the folder `rel` below `top` one step at a time, so that no link on the way is followed. A container that is
 /// running can put one there at any moment. `make`: create what is missing. -1 when there is no such folder.
-pub fn walk_in(top: str, rel: str, make: bool) -> i32 needs { std.sys.Fs } {
+pub fn walk_in(top: str, rel: str, make: bool) -> i32 needs { std.os.Libc, std.sys.Fs } {
     let at = open_dir("${top}/.")
     for seg in rel.split("/") {
         if at < 0i32 { return at }

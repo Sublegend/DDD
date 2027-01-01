@@ -442,7 +442,7 @@ pub fn parse_mcp_backup_options(args: view std.json.Value, default_level: u8) ->
 }
 
 /// What the catalog knows about an archive that was just made or checked. The web page shows the same.
-pub fn record_check(ctx: McpContext, filename: str, stamp: str, ok: bool) needs { std.sys.Fs, std.sys.Clock } {
+pub fn record_check(ctx: McpContext, filename: str, stamp: str, ok: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     if stamp.is_empty() || !ddd.mount_guard.problem(ctx.self_cfg).is_empty() { return }
     ddd.state.note_read_at(ctx.dirs(), filename, ddd.posix.now_epoch_secs())
     let checks = ddd.state.load_checks(ctx.data())
@@ -456,7 +456,7 @@ pub fn record_mcp_backup(
     kind: str,
     target: str,
     res: ddd.server.ItemResult,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     if !res.archive.is_empty() {
         let scopes = ddd.state.load_scopes(ctx.data())
         scopes.insert(res.archive.clone(), ddd.state.catalog_scope(res.status, res.scope))
