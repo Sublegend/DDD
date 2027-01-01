@@ -10,7 +10,7 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      # This computer only. Set DDD_PASSWORD before you change this to "8080:8080" for your network.
+      # This computer only. Open the web page and choose a password before you change this to "8080:8080" for your network.
       - "127.0.0.1:8080:8080"
     environment:
       DDD_PORT: "8080"
@@ -30,8 +30,8 @@ services:
       # Or to another drive, such as a USB disk: mount it at /offsite below. Only one of the three can be used.
       # Backups on a NAS (see the volume at the end): write nothing unless the drive holds a file .ddd-mount-ok, which you create once:
       # DDD_REQUIRE_MOUNT_MARKER: "1"
-      # Uncomment to enable signed-cookie Web UI authentication:
-      # DDD_PASSWORD: "change-me"
+      # The web page asks for a password at the first visit. On a server that the internet can reach, set it here instead:
+      # DDD_PASSWORD: "..."
       # Optional worker performance & memory overrides (unset = auto defaults):
       # DDD_THREADS: "8"           # 1-32 compression & I/O threads per worker (default: 4 compress, 8 I/O)
       # DDD_STACK_WORKERS: "4"     # 1-8 parallel services per stack (default: 1 gentle / 2 auto / 3 fast)

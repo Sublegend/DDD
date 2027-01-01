@@ -69,7 +69,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.N
     }
 
     let a = ddd.cli.parse(args)
-    let known = ["serve", "mcp", "list", "backup", "stack", "verify", "download", "unpack", "restore", "config", "health", "llms", "containers", "settings", "schedule"].to_vec()
+    let known = ["serve", "mcp", "list", "backup", "stack", "verify", "download", "unpack", "restore", "config", "health", "llms", "containers", "settings", "schedule", "password"].to_vec()
     if a.help {
         write_line(ddd.cli.help_text(a.cmd))
         return 0u8

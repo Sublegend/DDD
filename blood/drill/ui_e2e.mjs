@@ -133,12 +133,12 @@ volumes: { web_data: {} }
   dind('run', '-d', '--name', 'evil', '--label', 'com.docker.compose.project="><img src=x onerror=window.pwned=1>', '--label', 'com.docker.compose.service=evil', 'alpine:3.19', 'sleep', 'infinity');
 
   // Start DDD with password + encryption
-  const startDdd = () => {
+  const startDdd = (password = PASSWORD) => {
     dind('rm', '-fv', 'ddd');
     dind('run', '-d', '--name', 'ddd', '-p', '8080:8080',
       '-v', '/var/run/docker.sock:/var/run/docker.sock',
       '-v', 'ddd_backups:/backups',
-      '-e', `DDD_PASSWORD=${PASSWORD}`,
+      ...(password ? ['-e', `DDD_PASSWORD=${password}`] : []),
       '-e', `DDD_ENCRYPTION_KEY=${secretKey}`,
       IMAGE);
   };
@@ -148,8 +148,8 @@ volumes: { web_data: {} }
     const j = await r.json();
     return j.ok && j.auth_enabled;
   });
-  return { secretKey, restartDdd: async () => {
-    startDdd();
+  return { secretKey, restartDdd: async password => {
+    startDdd(password);
     await waitFor('ddd restarted', async () => {
       const r = await fetch(`${BASE_URL}/api/health`);
       return (await r.json()).ok;
@@ -969,6 +969,43 @@ async function main() {
     await waitFor('the group is gone', () => browser.evalJs(`!groupOf('container:app-one').length`));
     const left = await browser.evalJs(`api('/api/backups').then(r => ({ mine: r.archives.filter(a => a.target_name === 'app-one').length, all: r.archives.length }))`);
     check('Delete all removes this group and nothing else', left.mine === 0 && left.all === others && others > 0, JSON.stringify({ left, others }));
+
+    // 9. Nobody has chosen a password yet: the first visit asks for one, and Settings changes it
+    await env.restartDdd('');
+    dind('exec', 'ddd', '/ddd', 'password', 'reset');
+    await browser.send('Page.navigate', { url: BASE_URL });
+    const form = () => browser.evalJs(`(() => { const on = id => document.getElementById(id).offsetParent !== null; return { up: !document.getElementById('login').hidden, now: on('loginNow'), pw: on('loginPassword'), again: on('loginAgain'), not: on('loginNot'), go: document.getElementById('loginGo').textContent, err: on('loginErr') ? document.getElementById('loginErr').textContent : '' }; })()`);
+    const fill = (pw, again, now = '') => browser.evalJs(`document.getElementById('loginNow').value = ${JSON.stringify(now)}; document.getElementById('loginPassword').value = ${JSON.stringify(pw)}; document.getElementById('loginAgain').value = ${JSON.stringify(again)}; document.getElementById('loginForm').requestSubmit();`);
+    const first = await waitFor('the first visit', async () => { const f = await form().catch(() => null); return f?.up && f.again && f; });
+    check('the first visit asks for a new password, twice', first.pw && !first.now && !first.not && first.go === 'Set password' && !first.err, JSON.stringify(first));
+    await browser.setViewport(390, 844, true);
+    const fits = await browser.evalJs(`(() => { const r = document.getElementById('loginForm').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()`);
+    check('its form fits on a phone', fits);
+    await browser.setViewport(1280, 800, false);
+    await fill('first password', 'frist password');
+    check('two different ones are not taken', /not the same/.test((await form()).err));
+    await fill('short', 'short');
+    check('nor is a short one', /8 characters/.test(await waitFor('the reason', async () => { const e = (await form()).err; return /character/.test(e) && e; })));
+    await fill('first password', 'first password');
+    await waitFor('the page behind it', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .row').length >= 3`));
+    check('whoever chose it is signed in, without a warning', await browser.evalJs(`document.getElementById('unlocked').hidden && !document.getElementById('signOut').hidden`));
+    await browser.click('button[data-act="tab"][data-view="settings"]');
+    await waitFor('the button for another password', () => browser.evalJs(`!!document.querySelector('#sysInfo [data-act="change-password"]')`));
+    await browser.click('#sysInfo [data-act="change-password"]');
+    const other = await form();
+    check('Settings asks for the current password too', other.up && other.now && other.again && other.not && other.go === 'Change password', JSON.stringify(other));
+    await browser.click('#loginNot');
+    check('Not now goes back', !(await form()).up);
+    await browser.click('#sysInfo [data-act="change-password"]');
+    await fill('second password', 'second password', 'wrong');
+    check('a wrong current one is told', /current password is wrong/.test(await waitFor('the reason', async () => (await form()).err)));
+    await fill('second password', 'second password', 'first password');
+    await waitFor('the page again', async () => !(await form()).up);
+    const now = await browser.evalJs(`fetch('/api/auth/status').then(r => r.json())`);
+    check('the new password counts, and this page stays signed in', now.authenticated && now.password_from === 'page', JSON.stringify(now));
+    await browser.evalJs(`fetch('/api/auth/logout', { method: 'POST' }).then(() => location.reload())`);
+    const next = await waitFor('the sign-in', async () => { const f = await form().catch(() => null); return f?.up && f.go === 'Sign in' && f; });
+    check('the next visit only asks to sign in', next.pw && !next.again && !next.now && !next.not, JSON.stringify(next));
 
     check('zero uncaught JS page errors during full E2E session', pageErrors.length === 0, pageErrors.join(' | '));
     check('zero JS console.error messages during full E2E session', consoleErrors.length === 0, consoleErrors.join(' | '));

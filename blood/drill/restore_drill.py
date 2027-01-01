@@ -204,7 +204,7 @@ def reset(host):
     docker(host, "network", "prune", "-f")
     on(host, "sh", "-c", "rm -rf /srv/shop /srv/restored /srv/moved /srv/nest /srv/pick")
     docker(host, "run", "-d", "--name", "ddd", "-p", "8080:8080", "-v", "/var/run/docker.sock:/var/run/docker.sock",
-           "-v", "ddd_backups:/backups", "ddd:drill")
+           "-v", "ddd_backups:/backups", "-e", "DDD_AUTH=off", "ddd:drill")
     wait(f"DDD on {host}", lambda: api(host, "GET", "/api/health").get("ok"))
 
 
@@ -1889,7 +1889,7 @@ def scenario_unmounted():
     reset("dst")
     docker("dst", "rm", "-f", "ddd")
     on("dst", "sh", "-c", "umount /srv/nas 2>/dev/null; rm -rf /srv/drive; mkdir -p /srv/nas /srv/drive; mount --bind /srv/drive /srv/nas")
-    docker("dst", "run", "-d", "--name", "ddd", "-p", "8080:8080", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "/srv/nas:/backups", "ddd:drill")
+    docker("dst", "run", "-d", "--name", "ddd", "-p", "8080:8080", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "/srv/nas:/backups", "-e", "DDD_AUTH=off", "ddd:drill")
     docker("dst", "run", "-d", "--init", "--name", "note", "-v", "note:/data", "alpine:3.19", "sleep", "infinity")
     up = lambda: wait("DDD", lambda: api("dst", "GET", "/api/health").get("ok"))
     up()
@@ -2014,7 +2014,7 @@ chmod 644 *.key""")
 def ddd_with(*args):
     """DDD on the host of this scenario once more, with further arguments for docker run."""
     docker("dst", "rm", "-f", "ddd", check=False)
-    docker("dst", "run", "-d", "--name", "ddd", "-p", "8080:8080", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "ddd_backups:/backups", *args, "ddd:drill")
+    docker("dst", "run", "-d", "--name", "ddd", "-p", "8080:8080", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "ddd_backups:/backups", "-e", "DDD_AUTH=off", *args, "ddd:drill")
     wait("DDD", lambda: api("dst", "GET", "/api/health").get("ok"))
 
 

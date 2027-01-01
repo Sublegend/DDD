@@ -93,7 +93,7 @@ def start_ddd(extra_env=None, more=()):
     dind("rm", "-fv", "ddd", check=False)
     args = ["run", "-d", "--name", "ddd", "-p", "8080:8080",
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
-            "-v", "ddd_backups:/backups"]
+            "-v", "ddd_backups:/backups", "-e", "DDD_AUTH=off"]
     for k, v in (extra_env or {}).items():
         args += ["-e", f"{k}={v}"]
     args += [*more, IMAGE]

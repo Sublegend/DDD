@@ -990,7 +990,7 @@ fn data_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mut
     std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
         if !st.not_loaded { ddd.state.load_unread(mut st, ctx.dirs()); return "" }
         // Everyone else waits for the lock, so no backup has begun yet.
-        begin(ctx.sock_path, ctx.self_cfg, ctx.dirs(), mut st)
+        begin(ctx.sock_path, ctx.self_cfg, ctx.dirs(), ctx.auth, mut st)
     }
 }
 
@@ -1021,7 +1021,7 @@ pub fn make_folders(self_cfg: ddd.docker_api.SelfMountConfig) needs { std.sys.Fs
 
 /// What a start does with its folders, as soon as they are there. Returns why it could not. Then nothing was loaded, and
 /// nothing may be saved.
-fn begin(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.storage.Dirs, mut st: ddd.state.AppState) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
+fn begin(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.storage.Dirs, auth: ddd.auth.AuthConfig, mut st: ddd.state.AppState) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
     make_folders(self_cfg)
     let away = !ddd.mount_guard.problem(self_cfg).is_empty()
     let said = Vec.new<str>()
@@ -1032,6 +1032,7 @@ fn begin(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.sto
         let moved = ddd.storage.tidy_layout(dirs)
         if moved > 0u64 { said.push("${moved} archive(s) are now in ${dirs.backup}") }
     }
+    auth.settle(dirs.data)
     st.not_loaded = false
     st.backups_away = away
     recover(sock_path, self_cfg, dirs, mut st)
@@ -2032,7 +2033,7 @@ pub fn run_schedule_here(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfi
     let ctx = ServerContext {
         sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(),
         // Nobody can log in here.
-        auth: ddd.auth.AuthConfig { enabled: false, password_enabled: false, password: "", api_token: "", readonly_token: "", signing_key: [], session_ttl_secs: 0u64 },
+        auth: ddd.auth.AuthConfig.none(),
         zone: zone.clone(), zone_error: "", place: place.clone(),
     }
     let state = ddd.state.AppState.empty()
@@ -2179,12 +2180,14 @@ struct EventClient {
     full: bool, // may see results, which can hold passwords
     last_seq: u64,
     session: str, // of a browser; empty for a token
+    login: str, // the hash of the password that counted then
 }
 
 /// Who may keep listening to events.
 struct Listener {
     full: bool,
     session: str,
+    login: str,
 }
 
 /// Serves every open event stream from one task, so browser tabs do not use up the request workers.
@@ -2202,7 +2205,7 @@ fn event_stream_loop(
             let hdr: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
             // A browser opens its stream again by itself, so the oldest one makes room.
             if clients.len() >= MAX_EVENT_STREAMS {
-                let old = try { clients.remove(0u64)? } catch { _ => EventClient { raw_fd: -1i32, full: false, last_seq: 0u64, session: "" } }
+                let old = try { clients.remove(0u64)? } catch { _ => EventClient { raw_fd: -1i32, full: false, last_seq: 0u64, session: "", login: "" } }
                 if old.raw_fd >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(old.raw_fd)) }
             }
             let ready = try {
@@ -2213,7 +2216,7 @@ fn event_stream_loop(
                 std.sys.IoError { .. } => false
             }
             if ready {
-                clients.push(EventClient { raw_fd: std.os.into_raw(move fd), full: c.full, last_seq: state_latest_seq(st_shared), session: c.session.clone() })
+                clients.push(EventClient { raw_fd: std.os.into_raw(move fd), full: c.full, last_seq: state_latest_seq(st_shared), session: c.session.clone(), login: c.login.clone() })
             } else {
                 std.sys.Net.close_quiet(move fd)
             }
@@ -2223,11 +2226,11 @@ fn event_stream_loop(
         for c in clients { if c.last_seq < oldest { oldest = c.last_seq } }
         let events = if clients.is_empty() { Vec.new<ddd.state.SseEvent>() } else { state_poll_events_since(st_shared, oldest) }
         let kept = Vec.new<EventClient>()
-        let ended = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<str> => st.signed_out.clone() }
+        let (ended, login) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Vec<str>, str) => (st.signed_out.clone(), st.login.clone()) }
         let now_s = ddd.posix.now_epoch_secs()
         for c in clients {
-            // Signed out, or signed in too long ago
-            if !c.session.is_empty() && (ended.contains(c.session) || ddd.auth.session_expiry(c.session) < now_s) {
+            // Another password, signed out, or signed in too long ago
+            if c.login != login || !c.session.is_empty() && (ended.contains(c.session) || ddd.auth.session_expiry(c.session) < now_s) {
                 std.sys.Net.close_quiet(std.os.from_raw(c.raw_fd))
                 continue
             }
@@ -2249,7 +2252,7 @@ fn event_stream_loop(
             let fd = std.os.from_raw(c.raw_fd)
             let alive = out.is_empty() || try { std.sys.Net.send(fd, out.view_of())?; true } catch { _ => false }
             if alive {
-                kept.push(EventClient { raw_fd: std.os.into_raw(move fd), full: c.full, last_seq: seq, session: c.session.clone() })
+                kept.push(EventClient { raw_fd: std.os.into_raw(move fd), full: c.full, last_seq: seq, session: c.session.clone(), login: c.login.clone() })
             } else {
                 std.sys.Net.close_quiet(move fd)
             }
@@ -2353,6 +2356,84 @@ fn end_turn(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
     if mine { std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.looking = st.looking - 1u64 } }
 }
 
+/// Is this the password? `.None`: too many others are being compared. One at a time, for each takes 32 MiB.
+fn check_password(auth: ddd.auth.AuthConfig, candidate: str, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> Option<bool> needs { std.sys.Clock } {
+    if !auth.from_page { return .Some(ddd.auth.verify_password(auth, candidate)) }
+    for _ in 0u64..100u64 {
+        let mine = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+            if st.hashing { return false }
+            st.hashing = true
+            true
+        }
+        if mine {
+            let right = ddd.auth.verify_password(auth, candidate)
+            std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.hashing = false }
+            return .Some(right)
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+    .None
+}
+
+fn session_cookie(auth: ddd.auth.AuthConfig, req: HttpRequest, now_s: u64) -> str {
+    let https = came_over_https(try { req.headers.get_str("x-forwarded-proto")? } catch { _ => "" })
+    "Set-Cookie: ddd_session=${ddd.auth.mint_session_token(auth, now_s)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${if https { "; Secure" } else { "" }}\r\n"
+}
+
+fn refuse(fd: std.os.Fd, code: u64, reason: str, why: str) needs { std.sys.Net } { send_json(fd, code, reason, "{\"ok\":false,\"error\":${jstr(why)}}") }
+
+fn yes_no(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// Choose the first password, or another one. Whoever does is logged in with it, and everybody else is logged out.
+fn choose_password(
+    fd: std.os.Fd, ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, req: HttpRequest,
+    auth: ddd.auth.AuthConfig, role: ddd.auth.AuthRole, peer_ip: str, now_s: u64,
+) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.crypt.Keys } {
+    if !auth.unclaimed && role == ddd.auth.AuthRole.Denied { refuse(fd, 401u64, "Unauthorized", "Authentication required"); return }
+    if role == ddd.auth.AuthRole.ReadOnly { refuse(fd, 403u64, "Forbidden", "Read-only token cannot perform mutating operations"); return }
+    if !auth.from_page { refuse(fd, 409u64, "Conflict", if auth.off { "DDD_AUTH=off turns the login off. Remove it and restart DDD to choose a password here" } else { "The password is set by DDD_PASSWORD. Change it there and restart DDD" }); return }
+    let unmounted = data_problem(ctx, st_shared)
+    if !unmounted.is_empty() { refuse(fd, 503u64, "Service Unavailable", unmounted); return }
+    let val = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
+    let password = get_jstr(val, "password")
+    let bad = ddd.auth.password_error(password)
+    if !bad.is_empty() { refuse(fd, 400u64, "Bad Request", bad); return }
+    if auth.password_enabled {
+        // A session that was left open must not be enough to lock its owner out.
+        let (open, wait) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, u64) =>
+            let (open, wait) = st.rate_limiter.check(peer_ip, now_s)
+            if open { let _ = st.rate_limiter.record_failure(peer_ip, now_s) }
+            (open, wait)
+        }
+        if !open { refuse(fd, 429u64, "Too Many Requests", "Too many failed logins. Try again in ${wait}s."); return }
+        match check_password(auth, get_jstr(val, "current"), st_shared) {
+            .Some(true) => std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.rate_limiter.record_success(peer_ip) },
+            .Some(false) => {
+                state_record_audit(st_shared, ctx.data(), "login_failed", peer_ip, "auth", false, "Wrong current password", now_s)
+                refuse(fd, 403u64, "Forbidden", "The current password is wrong")
+                return
+            }
+            .None => { refuse(fd, 429u64, "Too Many Requests", "DDD is busy with other logins. Try again in a moment"); return }
+        }
+    }
+    let login = ddd.auth.SavedLogin { mode: "password", hash: ddd.auth.hash_password(password) }
+    if login.hash.is_empty() { refuse(fd, 500u64, "Internal Server Error", "No random numbers are available"); return }
+    // Of two who choose the first password at the same time, one is told that it is taken.
+    let saved: Option<bool> = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Option<bool> =>
+        if ctx.auth.now(ctx.data()).hash != auth.hash { return .None }
+        if !ddd.auth.save_login(ctx.data(), login) { return .Some(false) }
+        st.login = login.hash.clone()
+        .Some(true)
+    }
+    match saved {
+        .None => { refuse(fd, 409u64, "Conflict", "Somebody else has just chosen a password. Reload the page"); return }
+        .Some(false) => { refuse(fd, 500u64, "Internal Server Error", "The password could not be saved in ${ctx.data()}"); return }
+        .Some(true) => ()
+    }
+    state_record_audit(st_shared, ctx.data(), "password", peer_ip, "auth", true, if auth.password_enabled { "Password changed" } else { "Password chosen" }, now_s)
+    send_json_cookie(fd, 200u64, "OK", session_cookie(auth.with_login(.Ok(.Some(login))), req, now_s), "{\"ok\":true}")
+}
+
 fn handle_connection(
     raw_fd: i32,
     data: std.bytes.Bytes,
@@ -2373,10 +2454,12 @@ fn handle_connection(
     }
     let now_s = ddd.posix.now_epoch_secs()
 
+    let auth = ctx.auth.now(ctx.data())
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => if st.login != auth.hash { st.login = auth.hash.clone() } }
     let auth_hdr = try { req.headers.get_str("authorization")? } catch { _ => "" }
     let cookie_hdr = try { req.headers.get_str("cookie")? } catch { _ => "" }
-    let (role, used_bearer) = ddd.auth.authorize_request(ctx.auth, auth_hdr, cookie_hdr, now_s)
-    if used_bearer && ctx.auth.enabled {
+    let (role, used_bearer) = ddd.auth.authorize_request(auth, auth_hdr, cookie_hdr, now_s)
+    if used_bearer && auth.enabled {
         // A right token has to wait as well, or the answer would still tell which guess was right.
         let (open, wait, shut) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, u64, bool) =>
             let (open, wait) = st.token_limiter.check(peer_ip, now_s)
@@ -2395,9 +2478,9 @@ fn handle_connection(
         if ended { role = ddd.auth.AuthRole.Denied }
     }
     let host_hdr = try { req.headers.get_str("host")? } catch { _ => "" }
-    if !ctx.auth.enabled && !ddd.auth.is_local_host_name(host_hdr, ctx.auth.allowed_hosts) {
+    if (!auth.enabled || auth.unclaimed) && !ddd.auth.is_local_host_name(host_hdr, auth.allowed_hosts) {
         state_record_audit(st_shared, ctx.data(), "host_blocked", peer_ip, host_hdr, false, "Unknown host name", now_s)
-        send_json(fd, 403u64, "Forbidden", "{\"ok\":false,\"error\":\"DDD runs without a password and does not know this host name. Set DDD_PASSWORD, or list the name in DDD_ALLOWED_HOSTS.\"}")
+        send_json(fd, 403u64, "Forbidden", "{\"ok\":false,\"error\":\"DDD has no password and does not know this host name. Open it by its address to choose one, set DDD_PASSWORD, or list the name in DDD_ALLOWED_HOSTS.\"}")
         return .None
     }
 
@@ -2489,7 +2572,8 @@ fn handle_connection(
         b.push_str(",\"peak_rss_kb\":")
         b.push_u64(ddd.posix.read_peak_rss_kb())
         b.push_str(",\"auth_enabled\":")
-        b.push_str(if ctx.auth.enabled { "true" } else { "false" })
+        b.push_str(if auth.enabled { "true" } else { "false" })
+        b.push_str(",\"password_from\":${jstr(auth.password_from())}")
         b.push_str(",\"encryption\":${jstr(ddd.crypt.Keys.describe())}")
         let problems = current_problems(ctx, st_shared, now_s)
         b.push_str(",\"backups_ok\":${if problems.is_empty() { "true" } else { "false" }},\"problems\":${std.json.encode(problems)}}")
@@ -2500,7 +2584,9 @@ fn handle_connection(
 
     if req.method == "GET" && req.path == "/api/auth/status" {
         let authed = role != ddd.auth.AuthRole.Denied
-        let js = "{\"auth_enabled\":${if ctx.auth.password_enabled { "true" } else { "false" }},\"token_auth_enabled\":${if !ctx.auth.api_token.is_empty() || !ctx.auth.readonly_token.is_empty() { "true" } else { "false" }},\"authenticated\":${if authed { "true" } else { "false" }},\"read_only\":${if role == ddd.auth.AuthRole.ReadOnly { "true" } else { "false" }}}"
+        // Why nobody can choose a password now, or log in with the one that is set
+        let problem = if !auth.error.is_empty() { auth.error.clone() } else if auth.unclaimed { data_problem(ctx, st_shared) } else { "" }
+        let js = "{\"auth_enabled\":${yes_no(auth.password_enabled)},\"token_auth_enabled\":${yes_no(!auth.api_token.is_empty() || !auth.readonly_token.is_empty())},\"authenticated\":${yes_no(authed)},\"read_only\":${yes_no(role == ddd.auth.AuthRole.ReadOnly)},\"setup_needed\":${yes_no(auth.unclaimed)},\"password_from\":${jstr(auth.password_from())},\"problem\":${jstr(problem)}}"
         send_json(fd, 200u64, "OK", js)
         return .None
     }
@@ -2519,13 +2605,13 @@ fn handle_connection(
         }
         let val = try { std.json.Value.parse(req.body)? } catch { _ => std.json.Value.Null }
         let pw = get_jstr(val, "password")
-        if ddd.auth.verify_password(ctx.auth, pw) {
+        let right = check_password(auth, pw, st_shared)
+        if right is .None { send_json(fd, 429u64, "Too Many Requests", "{\"ok\":false,\"error\":\"DDD is busy with other logins. Try again in a moment\"}"); return .None }
+        if right is .Some(true) {
             std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () =>
                 st.rate_limiter.record_success(peer_ip)
             }
-            let tok = ddd.auth.mint_session_token(ctx.auth, now_s)
-            let https = came_over_https(try { req.headers.get_str("x-forwarded-proto")? } catch { _ => "" })
-            let hdr = "Set-Cookie: ddd_session=${tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${if https { "; Secure" } else { "" }}\r\n"
+            let hdr = session_cookie(auth, req, now_s)
             send_json_cookie(fd, 200u64, "OK", hdr, "{\"ok\":true}")
         } else {
             let (open, retry) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, u64) =>
@@ -2539,6 +2625,11 @@ fn handle_connection(
                 send_json(fd, 401u64, "Unauthorized", "{\"ok\":false,\"error\":\"Invalid password\"}")
             }
         }
+        return .None
+    }
+
+    if req.method == "POST" && req.path == "/api/auth/password" {
+        choose_password(fd, ctx, st_shared, req, auth, role, peer_ip, now_s)
         return .None
     }
 
@@ -2566,9 +2657,9 @@ fn handle_connection(
         return .None
     }
 
-    // Enforce auth gate (DDD_PASSWORD / DDD_API_TOKEN / DDD_READONLY_TOKEN) on all remaining routes
+    // Enforce auth gate (a password / DDD_API_TOKEN / DDD_READONLY_TOKEN) on all remaining routes
     if role == ddd.auth.AuthRole.Denied {
-        send_json(fd, 401u64, "Unauthorized", "{\"ok\":false,\"error\":\"Authentication required\"}")
+        send_json(fd, 401u64, "Unauthorized", if auth.unclaimed { "{\"ok\":false,\"error\":\"DDD has no password yet. Open the web page and choose one\",\"setup_needed\":true}" } else { "{\"ok\":false,\"error\":\"Authentication required\"}" })
         return .None
     }
     if role == ddd.auth.AuthRole.ReadOnly && !ddd.auth.is_readonly_allowed_route(req.method, req.path) {
@@ -2645,7 +2736,7 @@ fn handle_connection(
 
     // 2. Live SSE Event Stream
     if req.method == "GET" && req.path == "/api/events" {
-        return .Some(Listener { full: role != ddd.auth.AuthRole.ReadOnly, session: if used_bearer || !ctx.auth.enabled { "" } else { session.clone() } })
+        return .Some(Listener { full: role != ddd.auth.AuthRole.ReadOnly, session: if used_bearer || !auth.enabled { "" } else { session.clone() }, login: auth.hash.clone() })
     }
 
     // 3. Live Discovery
@@ -3445,7 +3536,7 @@ fn http_worker_loop(
         let raw_fd = arrived.raw_fd
         let keep = handle_connection(raw_fd, arrived.data, ctx, st_shared, jobs)
         let handed_over = match keep {
-            .Some(who) => match sse_ch.try_send(EventClient { raw_fd: raw_fd, full: who.full, last_seq: 0u64, session: who.session.clone() }) { .Ok(_) => true, .Err(_) => false },
+            .Some(who) => match sse_ch.try_send(EventClient { raw_fd: raw_fd, full: who.full, last_seq: 0u64, session: who.session.clone(), login: who.login.clone() }) { .Ok(_) => true, .Err(_) => false },
             .None => false,
         }
         if !handed_over { std.sys.Net.close_quiet(std.os.from_raw(raw_fd)) }
@@ -4155,7 +4246,7 @@ pub fn run_server(
     init_state.expect_marker = data_guard(self_cfg)
     init_state.not_loaded = true
     let unmounted = ddd.mount_guard.data_problem(self_cfg)
-    if unmounted.is_empty() { unmounted = begin(sock_path, self_cfg, dirs, mut init_state) }
+    if unmounted.is_empty() { unmounted = begin(sock_path, self_cfg, dirs, auth_cfg, mut init_state) }
     if unmounted.is_empty() { unmounted = ddd.mount_guard.problem(self_cfg) }
     if !unmounted.is_empty() {
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${unmounted}\n").view_of())? } catch { _ => () }
@@ -4193,7 +4284,9 @@ pub fn run_server(
     }
     defer std.sys.Net.close_quiet(move listener)
 
-    let banner = "DDD ${ddd.version.label()} listening on http://0.0.0.0:${port} | worker=${ctx.self_cfg.worker_image} | backup_mount=${ctx.self_cfg.backup_mount_source}${if dirs.is_split() || dirs.staging != dirs.backup { " | data=${dirs.data} staging=${dirs.staging} backups=${dirs.backup}" } else { "" }} | cleaned=${cleaned_c} workers | timezone=${ctx.zone.name} | encryption=${if ddd.crypt.Keys.is_on() { ddd.crypt.Keys.describe() } else { "off" }} | offsite=${if ctx.place.usable() { ctx.place.label() } else if ctx.place.is_set { ctx.place.error.clone() } else { "off" }} | auth=${if ctx.auth.enabled { "enabled" } else { "off" }}\n"
+    if !ctx.auth.error.is_empty() { let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${ctx.auth.error}. Nobody can log in with a password\n").view_of())? } catch { _ => () } }
+    let ready = ctx.auth.now(dirs.data)
+    let banner = "DDD ${ddd.version.label()} listening on http://0.0.0.0:${port} | worker=${ctx.self_cfg.worker_image} | backup_mount=${ctx.self_cfg.backup_mount_source}${if dirs.is_split() || dirs.staging != dirs.backup { " | data=${dirs.data} staging=${dirs.staging} backups=${dirs.backup}" } else { "" }} | cleaned=${cleaned_c} workers | timezone=${ctx.zone.name} | encryption=${if ddd.crypt.Keys.is_on() { ddd.crypt.Keys.describe() } else { "off" }} | offsite=${if ctx.place.usable() { ctx.place.label() } else if ctx.place.is_set { ctx.place.error.clone() } else { "off" }} | auth=${if ready.unclaimed { "waiting for a password: open the web page to choose one" } else if ready.enabled { "enabled" } else { "off" }}\n"
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of())? } catch { _ => () }
 
     let new_ch = std.sync.Channel.new<i32>(256u64)

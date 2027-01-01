@@ -23,13 +23,13 @@ Give each one a recommendation that fits what you found, and skip what the user 
 One decision per question. When an answer leaves something open, ask about that part instead of filling it in. Everything else you decide yourself and report at the end.
 
 ### 3. Passwords and Logins
-- Never make up a password that the user will have to type, such as `DDD_PASSWORD` for the web page. Let the user enter it: in a secure prompt if your tool has one, otherwise in `.env`, in single quotes.
+- Never make up a password that the user will have to type. The one for the web page is chosen there, at the first visit: ask the user to do that, and do not do it for them. Let the user enter any other, such as the login of a NAS: in a secure prompt if your tool has one, otherwise in `.env`, in single quotes.
 - Never take a login from the files of another app without asking, not even for the same NAS.
 - Never show a password or key in the chat. Write a new encryption key (`docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen`) straight into `.env` as `DDD_ENCRYPTION_KEY`, and ask the user to copy it into a password manager.
 
 ### 4. Set It Up
 1. Start from `https://github.com/Sublegend/DDD/blob/main/blood/docker-compose.yml`. Set `TZ`, and keep `ddd-data:/data` on a local disk.
-2. **Web page:** for a home network, publish `8080:8080` and set `DDD_PASSWORD: "${DDD_PASSWORD:?set it in .env}"`, so that DDD does not start without a password. Keep `127.0.0.1:8080:8080` on a server that the internet can reach.
+2. **Web page:** for a home network, publish `8080:8080`. Keep `127.0.0.1:8080:8080` on a server that the internet can reach. As soon as DDD runs, ask the user to open the page and choose a password; `docker exec ddd /ddd password` tells whether that is done. You need none for `docker exec`, so go on meanwhile. If the page asks for no password, this DDD is older: then let the user set `DDD_PASSWORD` in `.env`.
 3. **NAS:** mount it at `/backups` as a named CIFS or NFS volume, as at the end of that file. A mapped drive letter does not work with Docker Desktop. Such a volume needs no `DDD_REQUIRE_MOUNT_MARKER`: Docker does not start DDD while the share cannot be reached.
 4. **Another drive as a folder:** set `DDD_REQUIRE_MOUNT_MARKER: "1"` and create an empty file `.ddd-mount-ok` in every folder that is mounted, also in `/data` (`docker run --rm --volumes-from ddd alpine touch /data/.ddd-mount-ok`). Then `docker restart ddd`, or it saves new jobs without ever running them. Without the marker, a missing drive looks like an empty folder.
 5. **What to leave out:** `docker exec ddd /ddd containers --sizes`, then `ddd settings set` for media, downloads and caches. `[media]` goes by the path alone, so look at every other large mount and network share too, such as a photo library.
@@ -39,7 +39,7 @@ One decision per question. When an answer leaves something open, ask about that 
 1. Run the job once with `ddd schedule run <id>`, then `ddd verify --all`. A container that was paused for its backup can show as `unhealthy` until its next health check. With a `FailingStreak` of 0, nothing failed.
 2. Offer to test a restore: `ddd restore <archive>` makes a copy of an app beside the original, without its ports. Take a small app that sends and downloads nothing, and delete the copy and its volumes afterwards (their names contain `-restored`).
 3. Tell the user, in a few lines:
-   - the address of the web page, and where the password and the key are
+   - the address of the web page, whether its password is chosen, and where the key is
    - what is backed up, when, and how many backups are kept
    - what is left out. Name what cannot be replaced, such as photos: DDD does not protect it
    - whether a restore was tested

@@ -68,7 +68,7 @@ DDD aims to be transparent about what has been tested and where hard boundaries 
 
 ## Security & Concurrency
 
-- **Docker socket:** Grants root-equivalent host control. Protect DDD with `DDD_PASSWORD` / tokens and avoid exposing it to untrusted networks.
+- **Docker socket:** Grants root-equivalent host control. Protect DDD with a password / tokens and avoid exposing it to untrusted networks.
 - **Unencrypted archives & temp files:** Without encryption, archives contain container environment variables unless `--no-secrets` is used (which scrubs recognizable secrets best-effort). During a backup, temp dumps/images/settings briefly exist unencrypted in the work folder (`/staging`, `/data/staging`, or `/backups`), browse indexes in `.ddd/` are unencrypted, and archive/container filenames remain visible. Use disk encryption if the host disk is untrusted.
 - **Integrity vs authenticity:** Checksums detect corruption, not forgery by someone who can write to `/backups`. Encryption detects tampering, though anyone with the public key can craft new archives.
 - **Concurrency limits:** Restores run one at a time (restore drills do not block them). Up to 6 simultaneous uploads/downloads are allowed; stalled uploads delivering under 64 KiB/min are dropped.

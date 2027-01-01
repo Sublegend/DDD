@@ -40,7 +40,7 @@ Restore drills go beyond checksum verification (disabled by default; enable a sc
 
 `GET /metrics` exposes Prometheus text format (compatible with Prometheus, VictoriaMetrics, Grafana Alloy, Telegraf, etc.).
 
-When `DDD_PASSWORD` or tokens are configured, `/metrics` requires a Bearer token — `DDD_READONLY_TOKEN` is built for this:
+Unless the login is off, `/metrics` requires a Bearer token — `DDD_READONLY_TOKEN` is built for this:
 
 ```yaml
 scrape_configs:

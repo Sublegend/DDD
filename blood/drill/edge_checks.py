@@ -76,7 +76,7 @@ class Host:
         """DDD with exactly these mounts, besides the socket."""
         self.docker("rm", "-f", "ddd", check=False)
         self.docker("run", "-d", "--name", "ddd", "-p", "8080:8080", "-v", "/var/run/docker.sock:/var/run/docker.sock",
-                    *more, self.image)
+                    "-e", "DDD_AUTH=off", *more, self.image)
         self.up()
 
     def up(self):

@@ -2,13 +2,13 @@
 
     python blood/drill/attack_checks.py [image]        (default ddd:drill)
 
-Starts two containers from the image, one without a password and one with. They get no Docker socket, so nothing here can
-touch the containers on this machine. Both are removed at the end.
+Starts three containers from the image: one without a password, one with, and one where nobody has chosen one yet. They get no Docker socket, so nothing here can
+touch the containers on this machine. All are removed at the end.
 """
 import concurrent.futures, gzip, hashlib, io, json, os, re, socket, subprocess, sys, tarfile, tempfile, time, urllib.error, urllib.request
 
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "ddd:drill"
-OPEN, LOCKED = 18091, 18092
+OPEN, LOCKED, FRESH = 18091, 18092, 18090
 failed = []
 
 
@@ -94,10 +94,11 @@ def link(name, target):
 
 
 def main():
-    names = {OPEN: "ddd-attack-open", LOCKED: "ddd-attack-locked"}
+    names = {OPEN: "ddd-attack-open", LOCKED: "ddd-attack-locked", FRESH: "ddd-attack-fresh"}
     for n in names.values():
         docker("rm", "-f", "-v", n)
-    docker("run", "-d", "--name", names[OPEN], "-p", f"127.0.0.1:{OPEN}:8080", "-v", "/backups", IMAGE)
+    docker("run", "-d", "--name", names[OPEN], "-p", f"127.0.0.1:{OPEN}:8080", "-v", "/backups", "-e", "DDD_AUTH=off", IMAGE)
+    docker("run", "-d", "--name", names[FRESH], "-p", f"127.0.0.1:{FRESH}:8080", "-v", "/backups", IMAGE)
     docker("run", "-d", "--name", names[LOCKED], "-p", f"127.0.0.1:{LOCKED}:8080", "-v", "/backups",
            "-e", "DDD_PASSWORD=right-password", "-e", "DDD_API_TOKEN=full-token-123456", "-e", "DDD_READONLY_TOKEN=read-token-123456", "-e", "DDD_ENCRYPTION_PASSPHRASE=four random words here",
            "-e", "DDD_S3_ENDPOINT=http://127.0.0.1:1", "-e", "DDD_S3_BUCKET=b", "-e", "DDD_S3_ACCESS_KEY=topsecret5", "-e", "DDD_S3_SECRET_KEY=topsecret6", IMAGE)
@@ -108,6 +109,7 @@ def main():
                     break
                 time.sleep(0.2)
             check(f"{names[p]} starts", alive(p), docker("logs", names[p]).stdout)
+        first_visit(names[FRESH], names[LOCKED])
         run()
         for p, n in names.items():
             state = docker("inspect", "-f", "{{.State.Running}} {{.RestartCount}}", n).stdout.strip()
@@ -117,6 +119,68 @@ def main():
             docker("rm", "-f", "-v", n)
     print("\nall passed" if not failed else f"\n{len(failed)} failed: {failed}")
     sys.exit(bool(failed))
+
+
+def first_visit(fresh, locked):
+    """Until somebody has chosen a password, DDD does nothing for anybody. After that, only whoever knows it counts."""
+    status = lambda port=FRESH, **who: json.loads(call(port, "GET", "/api/auth/status", **who)[1])
+    choose = lambda password, port=FRESH, current=None, **who: call(port, "POST", "/api/auth/password", json.dumps({"password": password, **({"current": current} if current else {})}).encode(), **who)
+    login = lambda password: call(FRESH, "POST", "/api/auth/login", json.dumps({"password": password}).encode())
+    cookie = lambda s: {"Cookie": s[2].get("Set-Cookie", "").split(";")[0]}
+    listed = lambda who: call(FRESH, "GET", "/api/backups", **who)[0]
+
+    s = status()
+    check("a new DDD asks for a password", s["setup_needed"] and not s["authenticated"] and not s["auth_enabled"], s)
+    for method, path in (("GET", "/api/backups"), ("GET", "/api/containers"), ("GET", "/metrics"), ("GET", "/api/events"), ("POST", "/api/backup/container"), ("POST", "/mcp"), ("POST", "/api/settings")):
+        s = call(FRESH, method, path, None if method == "GET" else b"{}")
+        check(f"and does nothing until then: {method} {path}", s[0] == 401, s)
+    check("an empty password does not log in", (s := login(""))[0] == 401, s)
+    check("another web page cannot choose it", (s := choose("a stranger's password", Origin="https://evil.example"))[0] == 403, s)
+    check("nor can one under a name of its own", (s := choose("a stranger's password", Host="evil.example", Origin="http://evil.example"))[0] == 403, s)
+    for bad in ("", "short", "ééééééé", "x" * 2000):
+        check(f"a password of {len(bad)} letters is refused", (s := choose(bad))[0] == 400, s)
+    for body in (b"", b"[]", b'{"password":12345678}', b'{"password":null}', b"\xff\xfe"):
+        check(f"so is {body!r}", (s := call(FRESH, "POST", "/api/auth/password", body))[0] == 400, s)
+    check("nothing was chosen by that", status()["setup_needed"])
+
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        said = list(pool.map(lambda i: (f"password number {i}", choose(f"password number {i}")), range(6)))
+    won = [(p, s) for p, s in said if s[0] == 200]
+    check("of six at the same time, one chooses it", len(won) == 1 and all(s[0] in (200, 401, 409) for _, s in said), [s[:2] for _, s in said])
+    password, s = won[0]
+    first = cookie(s)
+    check("whoever did is logged in", "HttpOnly" in s[2]["Set-Cookie"] and "SameSite=Strict" in s[2]["Set-Cookie"] and listed(first) == 200, s)
+    check("nobody else is", listed({}) == 401 and not status()["setup_needed"] and status()["auth_enabled"], status())
+    check("the next stranger cannot choose another", (s := choose("a stranger's password"))[0] == 401, s)
+    s = [login(p)[0] for p in (password, password + "x", "")]
+    check("only that password logs in", s == [200, 401, 401], s)
+    kept = docker("exec", fresh, "/ddd", "config", "export").stdout
+    check("no copy of the settings holds it", kept and "scrypt" not in kept and password not in kept, kept)
+    check("nor does an answer of DDD", b"scrypt" not in call(FRESH, "GET", "/api/health", **first)[1] + call(FRESH, "GET", "/api/audit", **first)[1])
+
+    check("another one takes the current one", (s := choose("another password", **first))[0] == 403 and (s := choose("another password", current="wrong", **first))[0] == 403, s)
+    s = choose("another password", current=password, **first)
+    second = cookie(s)
+    check("with it, the password changes", s[0] == 200 and listed(second) == 200, s)
+    check("and all others are logged out", listed(first) == 401 and login(password)[0] == 401 and login("another password")[0] == 200)
+    docker("restart", "-t", "2", fresh)
+    for _ in range(50):
+        if alive(FRESH):
+            break
+        time.sleep(0.2)
+    check("a restart keeps the password", login("another password")[0] == 200 and not status()["setup_needed"])
+
+    s = docker("exec", fresh, "/ddd", "password", "reset")
+    check("whoever may use docker exec can reset it", s.returncode == 0 and status()["setup_needed"], (s.stdout, s.stderr))
+    check("which logs everybody out", listed(second) == 401 and login("another password")[0] == 401)
+    check("and somebody chooses the next one", (s := choose("the third password"))[0] == 200 and listed(cookie(s)) == 200, s)
+
+    s = choose("a stranger's password", LOCKED), choose("a stranger's password", LOCKED, Authorization="Bearer full-token-123456")
+    check("DDD_PASSWORD cannot be replaced from outside", s[0][0] == 401 and s[1][0] == 409, s)
+    s = docker("exec", locked, "/ddd", "password", "reset")
+    check("nor reset", s.returncode == 1 and "DDD_PASSWORD" in s.stderr, (s.stdout, s.stderr))
+    check("DDD_AUTH=off asks nobody", not (s := status(OPEN))["setup_needed"] and s["password_from"] == "off" and call(OPEN, "GET", "/api/backups")[0] == 200, s)
+    check("and takes no password", (s := choose("a stranger's password", OPEN))[0] == 409, s)
 
 
 def run():

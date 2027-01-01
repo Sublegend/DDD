@@ -437,6 +437,8 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
 }
 @keyframes login-out { to { opacity: 0; } }
 .login .btn { width: 100%; height: 36px; margin-top: 14px; }
+.login .field + .field { margin-top: 12px; }
+.login #loginNot { margin-top: 6px; }
 .login .input { height: 38px; background: var(--surface); }
 
 @media (max-width: 820px) {
@@ -763,12 +765,21 @@ fn ui_body_html() -> str {
   <form id="loginForm">
     <h1><svg class="logo" viewBox="0 0 272 72" role="img" aria-label="DDD"><use href="#logo-rest" width="272" height="72"/><rect class="logo-slot" x="49.75" y="2.75" width="17.5" height="15.5" rx="3.5"/><rect class="logo-block" x="49" y="2" width="19" height="17" rx="4" fill="var(--logo-block)"/></svg></h1>
     <p id="loginText">Sign in to manage Docker backups.</p>
+    <div class="field" id="loginNowField" hidden>
+      <label for="loginNow">Current password</label>
+      <input id="loginNow" type="password" class="input" autocomplete="current-password" />
+    </div>
     <div class="field" id="loginField">
       <label for="loginPassword">Password</label>
       <input id="loginPassword" type="password" class="input" autocomplete="current-password" required />
     </div>
+    <div class="field" id="loginAgainField" hidden>
+      <label for="loginAgain">Repeat password</label>
+      <input id="loginAgain" type="password" class="input" autocomplete="new-password" />
+    </div>
     <div id="loginErr" class="hint err" role="alert" hidden></div>
     <button type="submit" id="loginGo" class="btn primary">Sign in</button>
+    <button type="button" id="loginNot" class="btn quiet" data-act="keep-password" hidden>Not now</button>
   </form>
 </div>
 
@@ -795,7 +806,8 @@ fn ui_body_html() -> str {
   <div id="unlocked" class="notice" hidden>
     <div>
       <svg class="ic"><use href="#i-warn"/></svg>
-      <span>No password set. Add <span class="mono">DDD_PASSWORD</span> before exposing DDD on your network.</span>
+      <span>No password set. Everybody who can open this page can use DDD.</span>
+      <button class="btn sm" data-act="choose-password">Choose a password</button>
       <button class="icon-btn" data-act="dismiss-unlocked" title="Dismiss" aria-label="Dismiss"><svg class="ic"><use href="#i-x"/></svg></button>
     </div>
   </div>
@@ -1222,9 +1234,25 @@ function download(name, content) {
 
 /* ---------- auth ---------- */
 let loginGone = 0, landed = 0; // the timer that takes the login away, and when its logo is complete
-function showLogin(tokenOnly) {
-  $('loginField').hidden = $('loginGo').hidden = !!tokenOnly;
-  $('loginText').textContent = tokenOnly ? 'This DDD only takes access tokens, for programs. Set DDD_PASSWORD to sign in here.' : 'Sign in to manage Docker backups.';
+let loginMode = 'in'; // 'in', 'first' to choose the first password, or 'other' for another one
+/* `problem`: why nobody can sign in or choose a password now. `may`: there is a page to go back to. */
+function showLogin(tokenOnly, mode, problem, may) {
+  const was = loginMode;
+  loginMode = mode || 'in';
+  const fresh = loginMode !== 'in', off = !!tokenOnly || !!problem;
+  $('loginField').hidden = $('loginGo').hidden = off;
+  $('loginAgainField').hidden = off || !fresh;
+  $('loginNowField').hidden = off || loginMode !== 'other';
+  $('loginNot').hidden = !may;
+  $('loginAgain').required = fresh;
+  $('loginNow').required = loginMode === 'other';
+  $('loginPassword').autocomplete = fresh ? 'new-password' : 'current-password';
+  document.querySelector('label[for=loginPassword]').textContent = fresh ? 'New password' : 'Password';
+  $('loginGo').textContent = loginMode === 'first' ? 'Set password' : fresh ? 'Change password' : 'Sign in';
+  $('loginText').textContent = tokenOnly ? 'This DDD only takes access tokens, for programs. Set DDD_PASSWORD to sign in here.'
+    : loginMode === 'first' ? 'Choose a password for DDD.'
+    : fresh ? 'Choose another password. Everybody else is signed out.' : 'Sign in to manage Docker backups.';
+  if (problem || was !== loginMode) { $('loginErr').textContent = problem || ''; $('loginErr').hidden = !problem; }
   const leaving = $('login').classList.contains('in');
   clearTimeout(loginGone);
   $('login').classList.remove('in');
@@ -1235,7 +1263,7 @@ function showLogin(tokenOnly) {
   $('drawer').inert = true;
   if (sse) { sse.close(); sse = null; }
   state.jobs = {};
-  $('loginPassword').focus();
+  $(loginMode === 'other' ? 'loginNow' : 'loginPassword').focus();
 }
 function hideLogin() {
   clearTimeout(loginGone);
@@ -1250,7 +1278,8 @@ async function checkAuth() {
     const st = await fetch('/api/auth/status').then(r => r.json());
     $('signOut').hidden = !st.auth_enabled;
     state.readOnly = !!st.read_only;
-    if ((st.auth_enabled || st.token_auth_enabled) && !st.authenticated) { showLogin(!st.auth_enabled); return false; }
+    if (st.setup_needed) { showLogin(false, 'first', st.problem); return false; }
+    if ((st.auth_enabled || st.token_auth_enabled || st.problem) && !st.authenticated) { showLogin(!st.auth_enabled && !st.problem, 'in', st.problem); return false; }
   } catch { /* offline: let the views report it */ }
   hideLogin();
   return true;
@@ -1258,27 +1287,43 @@ async function checkAuth() {
 async function submitLogin(e) {
   e.preventDefault();
   $('loginErr').hidden = true;
+  const fresh = loginMode !== 'in';
+  if (fresh && $('loginPassword').value !== $('loginAgain').value) {
+    $('loginErr').textContent = 'The two passwords are not the same';
+    $('loginErr').hidden = false;
+    $('loginAgain').select();
+    return;
+  }
   let res;
   try {
-    res = await fetch('/api/auth/login', {
+    res = await fetch(fresh ? '/api/auth/password' : '/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: $('loginPassword').value })
+      body: JSON.stringify({ password: $('loginPassword').value, ...(loginMode === 'other' ? { current: $('loginNow').value } : {}) })
     }).then(r => r.json());
   } catch { res = { error: 'Could not reach DDD' }; }
   if (res.ok) {
-    $('loginPassword').value = '';
+    $('loginPassword').value = $('loginAgain').value = $('loginNow').value = '';
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       landed = performance.now() + 640;
       $('login').classList.add('in');
       $('login').inert = true;
     }
     initApp();
+    if (fresh) toast('Password saved', 'ok');
   } else {
     $('loginErr').textContent = res.error || 'Invalid password';
     $('loginErr').hidden = false;
-    $('loginPassword').select();
+    $(loginMode === 'other' ? 'loginNow' : 'loginPassword').select();
   }
+}
+/* Back to the page as it was, without another password. */
+function keepPassword() {
+  $('loginPassword').value = $('loginAgain').value = $('loginNow').value = '';
+  $('loginErr').hidden = true;
+  loginMode = 'in';
+  hideLogin();
+  connectSSE();
 }
 async function logout() {
   await fetch('/api/auth/logout', { method: 'POST' });
@@ -1294,7 +1339,7 @@ async function loadHealth() {
     $('memory').title = 'Memory used by DDD' + (h.peak_rss_kb ? ' (peak ' + (h.peak_rss_kb / 1024).toFixed(1) + ' MiB)' : '');
     renderProblems();
     renderStorage();
-    $('unlocked').hidden = h.auth_enabled !== false || sessionStorage.getItem('ddd-unlocked') === '1';
+    $('unlocked').hidden = h.auth_enabled !== false || h.password_from === 'off' || sessionStorage.getItem('ddd-unlocked') === '1';
   } catch { /* the connection indicator covers this */ }
 }
 function renderProblems() {
@@ -3953,7 +3998,8 @@ function renderSystem() {
     ? 'New backups are encrypted in standard age format. Pass multiple keys separated by commas or newlines to rotate keys while still decrypting older backups.'
     : `Run "docker run --rm ${img} keygen" to create an age key, then set DDD_ENCRYPTION_KEY (or DDD_ENCRYPTION_KEY_FILE / DDD_ENCRYPTION_PASSPHRASE) when starting DDD.\n\nKeep a copy of the key off-host — lost keys cannot be recovered.`;
   const offTip = 'Set S3 env vars (DDD_S3_ENDPOINT, DDD_S3_BUCKET, DDD_S3_ACCESS_KEY, DDD_S3_SECRET_KEY), WebDAV (DDD_WEBDAV_URL, DDD_WEBDAV_USER, DDD_WEBDAV_PASSWORD), or mount another drive at /offsite when starting DDD.';
-  const pwTip = 'Set DDD_PASSWORD when starting DDD to require login. Optionally set DDD_API_TOKEN or DDD_READONLY_TOKEN for scripts and monitoring.';
+  const pwTip = (h.password_from === 'config' ? 'Set by DDD_PASSWORD. Change it there and restart DDD. ' : h.password_from === 'off' ? 'Turned off by DDD_AUTH=off. ' : 'Forgot it? Run "docker exec ddd /ddd password reset". ') + 'Optionally set DDD_API_TOKEN or DDD_READONLY_TOKEN for scripts and monitoring.';
+  const pwGo = (text, act) => ` <button class="btn quiet sm" data-act="${act}">${text}</button>`;
   const limTip = 'Override in Compose env vars: DDD_THREADS (1–32 compress & I/O threads per worker), DDD_STACK_WORKERS (1–8 parallel services per stack), and DDD_WORKER_MEM_LIMIT (e.g. 512m, 2g).';
   const load = state.settings.backup_load || 'auto';
   const defStack = load === 'gentle' ? 1 : load === 'fast' ? 3 : 2;
@@ -3970,7 +4016,7 @@ function renderSystem() {
     ['Memory', `${((d.rss_kb || 0) / 1024).toFixed(1)} MiB, peak ${((d.peak_rss_kb || 0) / 1024).toFixed(1)} MiB`],
     ['Offsite copies', state.offsite.set ? mono(state.offsite.place || '') : 'Off' + tip(offTip)],
     ['Encryption', (h.encryption === 'passphrase' ? 'On, with a passphrase' : h.encryption ? 'On, for ' + mono(h.encryption) : 'Off') + tip(encTip)],
-    ['Password', h.auth_enabled ? 'On' : '<span class="warn">Not set</span>' + tip(pwTip)]
+    ['Password', (h.password_from === 'off' ? 'Off' : h.password_from === 'config' ? 'On, set by <span class="mono">DDD_PASSWORD</span>' : h.password_from === 'page' ? 'On' : h.auth_enabled ? 'Only access tokens' : '<span class="warn">Not set</span>') + tip(pwTip) + (state.readOnly ? '' : h.password_from === 'page' ? pwGo('Change', 'change-password') : h.password_from || h.auth_enabled ? '' : pwGo('Choose one', 'choose-password'))]
   ].map(([k, v]) => `<dt>${k}</dt><dd class="num">${v}</dd>`).join('');
 }
 function logTable(key, rows, head, line, none) {
@@ -3979,7 +4025,7 @@ function logTable(key, rows, head, line, none) {
   return `<div class="scroll-x"><table><thead><tr>${head}</tr></thead><tbody>${shown.map(line).join('')}</tbody></table></div>` +
     (rows.length > 6 ? `<div class="sec-foot"><button class="btn quiet sm" style="margin-left:-11px" data-act="show-all" data-key="${key}">${state.showAll[key] ? 'Show fewer' : 'Show all ' + rows.length}</button></div>` : '');
 }
-const JOBS = { offsite: 'Offsite copy', offsite_fetch: 'Bring back', unpack: 'Unpack', move_leftovers: 'Move backups', storage: 'Storage', backup: 'Backup', stack_backup: 'Stack backup', backup_job: 'Backup job', restore: 'Restore', drill: 'Restore test', stack_restore: 'Stack restore', files_restore: 'Files put back', remove_clone: 'Remove clone', verify: 'Verify', upload: 'Upload', delete: 'Delete', cancel: 'Cancelled backup', notify: 'Message', login_failed: 'Failed sign-in', login_locked: 'Sign-in locked', csrf_blocked: 'Blocked request' };
+const JOBS = { offsite: 'Offsite copy', offsite_fetch: 'Bring back', unpack: 'Unpack', move_leftovers: 'Move backups', storage: 'Storage', backup: 'Backup', stack_backup: 'Stack backup', backup_job: 'Backup job', restore: 'Restore', drill: 'Restore test', stack_restore: 'Stack restore', files_restore: 'Files put back', remove_clone: 'Remove clone', verify: 'Verify', upload: 'Upload', delete: 'Delete', cancel: 'Cancelled backup', notify: 'Message', password: 'Password', login_failed: 'Failed sign-in', login_locked: 'Sign-in locked', csrf_blocked: 'Blocked request' };
 function renderHistory() {
   $('history').innerHTML = logTable('history', state.history.slice().reverse().slice(0, 50),
     '<th>Job</th><th>Target</th><th class="r hide-sm">Size</th><th class="r hide-sm">Time</th><th class="r">When</th>',
@@ -4005,6 +4051,9 @@ const ACTIONS = {
   'refresh-backups': async (d, el) => { const b = $('bRefresh'); b.disabled = true; await Promise.all([loadBackups(true), loadHealth()]); b.disabled = false; },
   'move-leftovers': moveLeftovers,
   logout,
+  'choose-password': () => showLogin(false, 'first', '', true),
+  'change-password': () => showLogin(false, 'other', '', true),
+  'keep-password': keepPassword,
   'dismiss-unlocked': () => { sessionStorage.setItem('ddd-unlocked', '1'); $('unlocked').hidden = true; },
   filter: d => { setFilter(d.filter); renderDocker(); },
   backup: d => openBackup('container', d.name),

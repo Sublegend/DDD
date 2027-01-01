@@ -27,6 +27,7 @@ docker exec ddd /ddd schedule list                         # scheduled jobs and 
 docker exec ddd /ddd config export > ddd-config.json       # export jobs & settings
 docker exec -i ddd /ddd config import - < ddd-config.json  # import jobs & settings
 docker exec ddd /ddd config import --from-offsite          # import newest config from offsite
+docker exec ddd /ddd password                              # is the password of the web page chosen? `password reset` forgets it
 docker exec ddd /ddd health                                # server health check (used by Docker HEALTHCHECK)
 docker exec ddd /ddd llms                                  # print the guide for AI agents (same text as /llms.txt)
 docker exec ddd /ddd version                               # print version
@@ -91,11 +92,11 @@ docker exec ddd /ddd schedule run <id>
 - **`DDD_API_TOKEN`** — Full-access Bearer token for REST API and `/mcp`.
 - **`DDD_READONLY_TOKEN`** — Read-only Bearer token (`GET` endpoints, pre-flight checks, `/metrics`, and read-only MCP tools). Mutating calls and archive downloads return `403`, and Golden Records / Compose / `.env` payloads are withheld because they can contain secrets.
 - Valid `Authorization: Bearer ...` headers bypass browser Origin/Host CSRF checks.
-- **Self-describing agent docs:** `curl http://localhost:8080/llms.txt`, or `docker exec ddd /ddd llms` when the port isn't reachable. `GET /llms.txt` is public even when `DDD_PASSWORD` or a token is set: it is static documentation with no data about your containers. `/metrics`, `/mcp`, and every other API route except `/api/health` and `/api/auth/*` still require a login or token.
+- **Self-describing agent docs:** `curl http://localhost:8080/llms.txt`, or `docker exec ddd /ddd llms` when the port isn't reachable. `GET /llms.txt` is public: it is static documentation with no data about your containers. `/metrics`, `/mcp`, and every other API route except `/api/health` and `/api/auth/*` still require a login or token.
 
 ### Logging In with a Password
 
-Without a Bearer token, log in with `DDD_PASSWORD` and reuse the session cookie (valid for 24 hours). Send an `Origin` header matching DDD's own address: requests that change something get `403` if their `Origin` names another host or port (CSRF protection).
+Without a Bearer token, log in with the password of the web page and reuse the session cookie (valid for 24 hours). Send an `Origin` header matching DDD's own address: requests that change something get `403` if their `Origin` names another host or port (CSRF protection).
 
 ```bash
 curl -c cookies.txt -X POST http://localhost:8080/api/auth/login \
@@ -105,7 +106,7 @@ curl -c cookies.txt -X POST http://localhost:8080/api/auth/login \
 curl -b cookies.txt http://localhost:8080/api/containers
 ```
 
-`GET /api/auth/status` reports whether a login is needed, and `POST /api/auth/logout` ends the session.
+`GET /api/auth/status` reports whether a login is needed, or whether somebody still has to choose a password (`setup_needed`). `POST /api/auth/password` chooses the first one, or another one together with the `current` one, and `POST /api/auth/logout` ends the session.
 
 ### Recommended Setup Workflow
 

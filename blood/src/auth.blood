@@ -17,53 +17,35 @@ pub struct AuthConfig {
     signing_key: Vec<u8>,
     session_ttl_secs: u64,
     allowed_hosts: Vec<str> = [],
+    off: bool = false,       // DDD_AUTH=off: nobody has to log in, and nobody is asked for a password
+    error: str = "",         // why the password that was set cannot be used. Then nobody gets in with one
+    from_page: bool = false, // no password was set, so the one that somebody chose on the web page counts
+    hash: str = "",          // of that one
+    unclaimed: bool = false, // nobody has chosen one yet. Until then DDD does nothing for anybody
 }
 
-pub fn AuthConfig.from_env() -> AuthConfig needs { std.sys.Env, std.sys.Random } {
-    let pw = std.sys.Env.var("DDD_PASSWORD") ?? ""
+/// Does this value of DDD_AUTH turn the login off?
+pub fn is_off(value: str) -> bool { ["off", "none", "no", "false", "0", "disabled"].to_vec().contains(ddd.golden_record.ascii_lower(value.trim())) }
+
+pub fn AuthConfig.from_env() -> AuthConfig needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let (pw, error) = ddd.crypt.secret_setting("DDD_PASSWORD")
+    // An editor ends a file with a new line, which nobody types.
+    if !(std.sys.Env.var("DDD_PASSWORD_FILE") ?? "").trim().is_empty() { pw = pw.trim() }
     let api_tok = std.sys.Env.var("DDD_API_TOKEN") ?? ""
     let ro_tok = std.sys.Env.var("DDD_READONLY_TOKEN") ?? ""
     let hosts = Vec.new<str>()
     for h in (std.sys.Env.var("DDD_ALLOWED_HOSTS") ?? "").split(",") {
         if !h.trim().is_empty() { hosts.push(host_without_port(h)) }
     }
-    let any_enabled = !pw.is_empty() || !api_tok.is_empty() || !ro_tok.is_empty()
-    if !any_enabled {
-        return AuthConfig {
-            enabled: false,
-            password_enabled: false,
-            password: "",
-            api_token: "",
-            readonly_token: "",
-            signing_key: [],
-            session_ttl_secs: 86400u64,
-            allowed_hosts: move hosts,
-        }
-    }
     // Without random numbers there is no key, and without a key no session is ever valid.
     let key = try { std.sys.Random.bytes(32u64)? } catch { _ => Vec.new<u8>() }
-    AuthConfig {
-        enabled: true,
-        password_enabled: !pw.is_empty(),
-        password: pw,
-        api_token: api_tok,
-        readonly_token: ro_tok,
-        signing_key: move key,
-        session_ttl_secs: 86400u64,
-        allowed_hosts: move hosts,
-    }
+    AuthConfig.of(pw, error, api_tok, ro_tok, is_off(std.sys.Env.var("DDD_AUTH") ?? ""), move key, move hosts)
 }
 
-pub fn AuthConfig.for_test(password: str, key_str: str) -> AuthConfig {
-    AuthConfig.for_test_tokens(password, "", "", key_str)
-}
-
-pub fn AuthConfig.for_test_tokens(password: str, api_token: str, readonly_token: str, key_str: str) -> AuthConfig {
-    let kb: [u8] = key_str
-    let key = Vec.with_capacity<u8>(kb.len())
-    let i: u64 = 0u64
-    while i < kb.len() { key.push(kb[i]); i = i + 1u64 }
-    let any = !password.is_empty() || !api_token.is_empty() || !readonly_token.is_empty()
+/// `off` only counts when nothing else is set: of two settings that contradict each other, the safe one wins.
+pub fn AuthConfig.of(password: str, error: str, api_token: str, readonly_token: str, off: bool, move key: Vec<u8>, move hosts: Vec<str> = []) -> AuthConfig {
+    let set = !password.is_empty() || !error.is_empty()
+    let any = set || !api_token.is_empty() || !readonly_token.is_empty()
     AuthConfig {
         enabled: any,
         password_enabled: !password.is_empty(),
@@ -71,8 +53,130 @@ pub fn AuthConfig.for_test_tokens(password: str, api_token: str, readonly_token:
         api_token: api_token.clone(),
         readonly_token: readonly_token.clone(),
         signing_key: move key,
-        session_ttl_secs: 3600u64,
+        session_ttl_secs: 86400u64,
+        allowed_hosts: move hosts,
+        off: off && !any,
+        error: error.clone(),
+        from_page: !set && !(off && !any),
     }
+}
+
+/// Nobody can log in, because nobody is there to ask.
+pub fn AuthConfig.none() -> AuthConfig { AuthConfig.of("", "", "", "", true, Vec.new<u8>()) }
+
+pub fn AuthConfig.for_test(password: str, key_str: str) -> AuthConfig {
+    AuthConfig.for_test_tokens(password, "", "", key_str)
+}
+
+pub fn AuthConfig.for_test_tokens(password: str, api_token: str, readonly_token: str, key_str: str) -> AuthConfig {
+    let kb: [u8] = key_str
+    let c = AuthConfig.of(password, "", api_token, readonly_token, false, kb.to_vec())
+    c.session_ttl_secs = 3600u64
+    c
+}
+
+// ============================================================================
+// A password that somebody chose on the web page
+// ============================================================================
+
+/// The file in `.ddd` that says so. It is in no copy of the settings: whoever has one must not be able to guess at it.
+pub const LOGIN: str = "login.json"
+
+/// `mode` is "new" until somebody has chosen a password, then "password". "open" is for a DDD that ran without one
+/// before it asked for one: an update must not lock anybody out.
+@derive(std.Json)
+pub struct SavedLogin { mode: str = "new", hash: str = "" }
+
+/// The shortest password that somebody may choose here.
+pub const MIN_PASSWORD: u64 = 8u64
+const MAX_PASSWORD: u64 = 1024u64
+
+/// Why somebody may not choose this password; empty when they may.
+pub fn password_error(password: str) -> str {
+    if password.len() > MAX_PASSWORD { return "This password is too long" }
+    let letters: u64 = 0u64
+    for _ in password.chars() { letters = letters + 1u64 }
+    if letters < MIN_PASSWORD { "Use at least ${MIN_PASSWORD} characters" } else { "" }
+}
+
+/// 32 MiB for each guess, and about a tenth of a second.
+const HASH_LOG_N: u64 = 15u64
+
+fn hash_with(password: str, salt: str, log_n: u64) -> str {
+    let sb: [u8] = salt
+    "scrypt:${log_n}:${salt}:${ddd.posix.hex_encode_32(ddd.crypt.scrypt(password, sb, log_n))}"
+}
+
+/// Empty when there are no random numbers.
+pub fn hash_password(password: str, log_n: u64 = HASH_LOG_N) -> str needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(32u64)? } catch { _ => return "" }
+    let h = std.crypto.Sha256.new()
+    h.update(raw.view_of())
+    hash_with(password, ddd.posix.hex_encode_32(h.finish()), log_n)
+}
+
+fn is_password(hash: str, candidate: str) -> bool {
+    let p = hash.split(":")
+    if p.len() != 4u64 || p[0u64] != "scrypt" || candidate.len() > MAX_PASSWORD { return false }
+    let log_n = try { std.num.parse_u64(p[1u64])? } catch { _ => return false }
+    // Somebody changed the file. This much memory is not there.
+    if log_n < 1u64 || log_n > 20u64 { return false }
+    let made = hash_with(candidate, p[2u64], log_n)
+    let a: [u8] = made
+    let b: [u8] = hash
+    a.len() == b.len() && std.crypto.ct_eq(a, b)
+}
+
+/// What is saved, or why that is not known. `.None`: nothing is.
+pub fn read_login(data_dir: str) -> Result<Option<SavedLogin>, str> needs { std.sys.Fs } {
+    let text = match ddd.state.read_kept(data_dir, LOGIN) { .Ok(.Some(t)) => t.clone(), .Ok(.None) => return .Ok(.None), .Err(u) => return .Err(u.why.clone()) }
+    try { .Ok(.Some(std.json.decode<SavedLogin>(text)?)) } catch { _ => .Err("The file .ddd/${LOGIN} is damaged. To choose a new password, run: docker exec ddd /ddd password reset") }
+}
+
+pub fn save_login(data_dir: str, login: SavedLogin) -> bool needs { std.os.Libc, std.sys.Fs } {
+    ddd.state.atomic_write_text("${ddd.state.ensure_meta_dir(data_dir)}/${LOGIN}", std.json.encode(login))
+}
+
+/// At the first start with this version: does somebody already use this DDD without a password? Call it before anything
+/// else is saved in a new folder, or DDD would take that for an older one.
+pub fn AuthConfig.settle(c: AuthConfig, data_dir: str) needs { std.os.Libc, std.sys.Fs } {
+    if !(read_login(data_dir) is .Ok(.None)) { return }
+    let was_open = c.from_page && !c.enabled && ddd.storage.has_state(data_dir)
+    let _ = save_login(data_dir, SavedLogin { mode: if was_open { "open" } else { "new" } })
+}
+
+/// Who may use DDD now. Somebody can choose a password at any time, and `ddd password reset` is another process.
+pub fn AuthConfig.now(c: AuthConfig, data_dir: str) -> AuthConfig needs { std.sys.Fs } {
+    if !c.from_page { return c.clone() }
+    c.with_login(read_login(data_dir))
+}
+
+pub fn AuthConfig.with_login(c: AuthConfig, saved: Result<Option<SavedLogin>, str>) -> AuthConfig {
+    let out = c.clone()
+    if !c.from_page { return out }
+    let login = match saved {
+        .Ok(l) => l.clone() ?? SavedLogin {},
+        // Not known is not open.
+        .Err(why) => { out.enabled = true; out.error = why.clone(); return out }
+    }
+    if login.mode == "password" && !login.hash.is_empty() {
+        out.enabled = true
+        out.password_enabled = true
+        out.hash = login.hash.clone()
+        return out
+    }
+    // Whoever only lets programs in keeps it that way: no stranger may choose a password there.
+    if out.enabled || login.mode == "open" { return out }
+    out.enabled = true
+    out.unclaimed = true
+    out
+}
+
+/// Where the password comes from: "config", "page", "off" for none on purpose, or "" when there is none.
+pub fn AuthConfig.password_from(c: AuthConfig) -> str {
+    if c.off { return "off" }
+    if !c.from_page { return "config" }
+    if c.password_enabled { "page" } else { "" }
 }
 
 fn ct_secret_eq(expected: str, candidate: str) -> bool {
@@ -94,7 +198,7 @@ pub fn verify_password(cfg: AuthConfig, candidate: str) -> bool {
     if !cfg.password_enabled {
         return !cfg.enabled
     }
-    ct_secret_eq(cfg.password, candidate)
+    if cfg.from_page { is_password(cfg.hash, candidate) } else { ct_secret_eq(cfg.password, candidate) }
 }
 
 pub fn extract_bearer_token(auth_header: str) -> str {
@@ -171,7 +275,8 @@ pub fn mint_session_token(cfg: AuthConfig, now_epoch: u64) -> str {
 }
 
 fn session_signature(cfg: AuthConfig, head: str) -> str {
-    let payload = "ddd_v2:${head}"
+    // With another password, all sessions end.
+    let payload = "ddd_v3:${head}:${cfg.hash}"
     let pb: [u8] = payload
     ddd.posix.hex_encode_32(std.crypto.hmac_sha256(cfg.signing_key.view_of(), pb))
 }
