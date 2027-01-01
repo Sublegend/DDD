@@ -179,6 +179,13 @@ pub fn AuthConfig.password_from(c: AuthConfig) -> str {
     if c.password_enabled { "page" } else { "" }
 }
 
+/// The same for the list of what is left to do: also "unclaimed" while nobody has chosen one, "tokens" when only those
+/// are set, "none" when everybody gets in without one.
+pub fn AuthConfig.standing(c: AuthConfig) -> str {
+    let from = c.password_from()
+    if !from.is_empty() { from } else if c.unclaimed { "unclaimed" } else if c.enabled { "tokens" } else { "none" }
+}
+
 fn ct_secret_eq(expected: str, candidate: str) -> bool {
     if expected.is_empty() { return false }
     let h1 = std.crypto.Sha256.new()

@@ -4814,6 +4814,86 @@ fn arr_now() -> ddd.orchestrator.DiscoverySnapshot {
     ddd.orchestrator.DiscoverySnapshot { docker_version: "", host_os: "", host_arch: "", total_containers: 3u64, stacks: [ddd.orchestrator.DiscoveredStack { name: "arr", containers: [sonarr, radarr] }], standalone: [web] }
 }
 
+fn no_point() -> ddd.checkup.Point { ddd.checkup.Point { id: "", level: "", text: "" } }
+
+fn point_of(f: ddd.checkup.Facts, snap: Option<ddd.orchestrator.DiscoverySnapshot>, id: str) -> Option<ddd.checkup.Point> {
+    for p in ddd.checkup.look(f, snap) { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+test "the_checkup_names_what_is_open_and_nothing_else" {
+    let snap = arr_now()
+    snap.standalone.push(found("ddd", "", true))
+    let f = ddd.checkup.Facts { settings: ddd.state.AppSettings {}, scopes: Map.new<str, str>() }
+    let ids = Vec.new<str>()
+    for p in ddd.checkup.look(f, .Some(snap.clone())) { ids.push("${p.level}:${p.id}") }
+    assert ids == ["todo:jobs", "tip:alerts", "tip:encryption", "tip:second_copy"].to_vec()
+    assert (point_of(f, .None, "docker") ?? no_point()).level == "problem"
+    for (login, open) in [("unclaimed", true), ("none", true), ("page", false), ("config", false), ("off", false), ("tokens", false), ("", false)] { f.login = login.clone(); assert (point_of(f, .Some(snap.clone()), "password") is .Some(_)) == open }
+
+    // A job for one service leaves the rest of the stack open, and DDD itself never is
+    let job = ddd.state.ScheduleItem { id: "j", target_kind: "container", target_name: "sonarr", schedule: "24h", last_run_epoch: 5u64 }
+    f.jobs = [job.clone()].to_vec()
+    assert point_of(f, .Some(snap.clone()), "jobs") is .None && point_of(f, .Some(snap.clone()), "first_run") is .None
+    assert (point_of(f, .Some(snap.clone()), "not_covered") ?? no_point()).targets == ["container:radarr", "container:web"].to_vec()
+    assert (point_of(f, .Some(snap.clone()), "folders") ?? no_point()).targets == ["sonarr:/tv", "sonarr:/downloads"].to_vec()
+    // A job that is off covers nothing
+    f.jobs[0u64].enabled = false
+    assert point_of(f, .Some(snap.clone()), "jobs") is .Some(_)
+
+    // What a job for everything skips is left out on purpose
+    let every = ddd.state.ScheduleItem { id: "k", target_kind: "all", schedule: "24h", skip: ["stack:arr"].to_vec() }
+    f.jobs = [every.clone()].to_vec()
+    assert point_of(f, .Some(snap.clone()), "not_covered") is .None && (point_of(f, .Some(snap.clone()), "folders") ?? no_point()).targets == ["web:/music"].to_vec()
+    assert (point_of(f, .Some(snap.clone()), "first_run") ?? no_point()).command == "ddd schedule run k"
+    f.jobs = [ddd.state.ScheduleItem { id: "s", target_kind: "container", target_name: "web", schedule: "24h" }].to_vec()
+    assert (point_of(f, .Some(snap.clone()), "not_covered") ?? no_point()).targets == ["stack:arr"].to_vec()
+
+    // Skipped or wanted, by the settings of the container or the stack or by every job: nobody is asked again
+    every.skip = []
+    f.jobs = [every.clone()].to_vec()
+    f.own = [ddd.state.ContainerSettings { target: "stack:arr", exclude: ["sonarr:/tv", "/downloads"].to_vec() }, ddd.state.ContainerSettings { target: "container:web", media_ok: true }].to_vec()
+    assert (point_of(f, .Some(snap.clone()), "folders") ?? no_point()).targets == ["radarr:/movies"].to_vec()
+    f.jobs[0u64].exclude = ["/movies"].to_vec()
+    assert point_of(f, .Some(snap.clone()), "folders") is .None
+
+    // A monitor counts as an alert, a passed test or regular ones as a test, and the smallest whole backup is suggested
+    f.jobs[0u64].ping_url = "https://hc-ping.com/secret"
+    assert point_of(f, .Some(snap.clone()), "alerts") is .None
+    let (big, small, part) = (kept_backup("stack_arr_1.tar.gz", "stack", "arr", 1u64), kept_backup("container_web_1.tar.gz", "container", "web", 1u64), kept_backup("container_x_1.tar.gz", "container", "x", 1u64))
+    big.size_bytes = 900u64
+    small.size_bytes = 20u64
+    f.items = [big, small, part].to_vec()
+    f.scopes.insert("container_x_1.tar.gz", "data_only")
+    assert (point_of(f, .Some(snap.clone()), "restore_test") ?? no_point()).command == "ddd drill run container:web"
+    f.drills = [ddd.state.DrillRecord { kind: "container", target: "web", archive_name: "a", ok: true, message: "", at_epoch: 1u64 }].to_vec()
+    assert point_of(f, .Some(snap.clone()), "restore_test") is .None
+
+    f.encrypted = true
+    f.copied = true
+    f.problems = ["The disk is gone"].to_vec()
+    let all = ddd.checkup.look(f, .Some(snap.clone()))
+    assert all[0u64].level == "problem" && ddd.checkup.count(all, "tip") == 0u64 && !ddd.checkup.to_json(all).contains("secret")
+    assert ddd.checkup.to_json(all).starts_with("{\"ok\":true,\"problems\":1,")
+}
+
+test "the_checkup_is_a_command_and_a_tool" {
+    for (name, word) in [("stack:my-app_1.x", "stack:my-app_1.x"), ("stack:a b", "'stack:a b'"), ("stack:$(reboot);`id`", "'stack:$(reboot);`id`'"), ("stack:it's", "'stack:it'\\''s'"), ("", "''")] { assert ddd.checkup.shell_word(name) == word }
+    assert test_args("checkup").error == "" && test_args("checkup --json").json && test_args("checkup now").error != "" && test_args("checkup --sizes").error != ""
+    assert ddd.cli.help_text("checkup").contains("exit code") && ddd.cli.help_text("").contains("ddd checkup ")
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_checkup")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let ro = ddd.mcp.McpContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.ReadOnly, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "test" }
+        let (failed, text) = tool_said(ro, "ddd_checkup", "{}")
+        assert !failed && text.contains("Docker does not answer") && text.contains("\"id\":\"jobs\"") && ddd.mcp.tools_list_json().contains("{\"name\":\"ddd_checkup\"") && ddd.mcp.llms_txt().contains("`ddd_checkup`: ")
+        // The drive is gone: that comes first
+        ro.self_cfg.expect_marker = true
+        assert tool_said(ro, "ddd_checkup", "{}").1.contains("not mounted")
+    }
+}
+
 test "the_list_of_containers_can_be_narrowed_and_measured" {
     let snap = arr_now()
     let stack = ddd.cli.only_target(snap, "stack:arr") ?? snap

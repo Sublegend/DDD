@@ -979,6 +979,12 @@ async function main() {
     const left = await browser.evalJs(`api('/api/backups').then(r => ({ mine: r.archives.filter(a => a.target_name === 'app-one').length, all: r.archives.length }))`);
     check('Delete all removes this group and nothing else', left.mine === 0 && left.all === others && others > 0, JSON.stringify({ left, others }));
 
+    // What is still open after setting DDD up, for the command line and agents
+    await browser.evalJs(`post('/api/settings', { notify_url: '' }).then(() => post('/api/schedules', { id: 'only-one', target_kind: 'container', target_name: 'app-one', schedule: '0 3 1 1 *' }))`);
+    const checkupSays = dind('exec', 'ddd', '/ddd', 'checkup');
+    check('ddd checkup lists what is still to set up', /Nobody gets a message when a backup fails/.test(checkupSays) && /ddd alerts set/.test(checkupSays), checkupSays);
+    check('and names what no job covers, but not DDD itself or what one covers', /No backup job covers/.test(checkupSays) && !/container:(ddd|app-one)\b/.test(checkupSays), checkupSays);
+
     // 9. Nobody has chosen a password yet: the first visit asks for one, and Settings changes it
     await env.restartDdd('');
     dind('exec', 'ddd', '/ddd', 'password', 'reset');

@@ -1,0 +1,195 @@
+namespace ddd.checkup;
+
+// What is wrong, and what is still open after setting DDD up. The web page, the API, the MCP tools and the command line
+// all show this one list.
+
+@derive(std.Json)
+pub struct Point {
+    id: str,
+    level: str, // "problem": backups are in danger | "todo": something is still to decide | "tip": worth a thought
+    text: str,
+    targets: Vec<str> = [], // "stack:<name>" | "container:<name>", or mounts as "<container>:/path"
+    command: str = "",      // what to do about it, as `ddd …`
+}
+
+/// Everything the list is made from.
+pub struct Facts {
+    problems: Vec<str> = [],
+    login: str = "",     // see `AuthConfig.standing`
+    encrypted: bool = false,
+    copied: bool = false, // offsite
+    settings: ddd.state.AppSettings,
+    jobs: Vec<ddd.state.ScheduleItem> = [],
+    own: Vec<ddd.state.ContainerSettings> = [],
+    drills: Vec<ddd.state.DrillRecord> = [],
+    items: Vec<ddd.orchestrator.BackupArchiveItem> = [],
+    scopes: Map<str, str>,
+}
+
+/// Whether `problems` has to know which archives there are. Looking can wake a drive.
+pub fn needs_archives(checks: Map<str, str>, s: ddd.state.AppSettings, drills: Vec<ddd.state.DrillRecord>) -> bool {
+    if s.drill_every_days > 0u64 { for d in drills { if !d.ok { return true } } }
+    !noted_bad(checks).is_empty()
+}
+
+fn noted_bad(checks: Map<str, str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    checks.for_each { (name: str, note: str) -> () => if note.starts_with("bad ") { out.push(name.clone()) } }
+    out
+}
+
+/// What is wrong with the backups, one sentence each, while their folder is there. Empty means all is well.
+pub fn problems(dirs: ddd.storage.Dirs, place: ddd.offsite.Place, copies: ddd.offsite.Memory, checks: Map<str, str>, s: ddd.state.AppSettings, jobs: Vec<ddd.state.ScheduleItem>, drills: Vec<ddd.state.DrillRecord>, items: Vec<ddd.orchestrator.BackupArchiveItem>, now_s: u64) -> Vec<str> needs { std.sys.Fs } {
+    let all = job_problems(place, copies, jobs, now_s)
+    let bad = ddd.care.damaged(dirs.backup, noted_bad(checks), checks)
+    if !bad.is_empty() {
+        let away = Vec.new<str>()
+        if place.usable() { for it in items { if bad.contains(it.filename) && copies.has(it.filename, it.size_bytes) { away.push(it.filename.clone()) } } }
+        all.push(ddd.care.damage_problem(bad, away))
+    }
+    for p in ddd.state.unread_problems(dirs.data) { all.push(p.clone()) }
+    if s.drill_every_days > 0u64 {
+        let there = Vec.new<str>()
+        for it in items { there.push("${it.kind}:${it.target_name}") }
+        for p in ddd.care.drill_problems(drills, s.drill_skip, there) { all.push(p.clone()) }
+    }
+    all
+}
+
+/// The part of it that needs no backup folder.
+pub fn job_problems(place: ddd.offsite.Place, copies: ddd.offsite.Memory, jobs: Vec<ddd.state.ScheduleItem>, now_s: u64) -> Vec<str> {
+    let all = ddd.state.schedule_problems(jobs, now_s)
+    let away = ddd.offsite.problem(place, copies)
+    if !away.is_empty() { all.push(away) }
+    all
+}
+
+/// Whether one of these jobs backs up this container, and which of them do.
+fn jobs_of(c: ddd.orchestrator.DiscoveredContainer, jobs: Vec<(ddd.state.ScheduleItem, Vec<ddd.server.BackupItem>)>) -> Vec<ddd.state.ScheduleItem> {
+    let out = Vec.new<ddd.state.ScheduleItem>()
+    for (job, items) in jobs {
+        for it in items {
+            if (it.kind == "container" && it.name == c.name) || (it.kind == "stack" && it.name == c.stack_name && (it.containers.is_empty() || it.containers.contains(c.name))) { out.push(job.clone()); break }
+        }
+    }
+    out
+}
+
+/// Left out of a job for everything, so on purpose.
+fn is_skipped(c: ddd.orchestrator.DiscoveredContainer, jobs: Vec<ddd.state.ScheduleItem>) -> bool {
+    for j in jobs { if j.enabled && j.target_kind == "all" && (j.skip.contains("container:${c.name}") || (!c.stack_name.is_empty() && j.skip.contains("stack:${c.stack_name}"))) { return true } }
+    false
+}
+
+fn plural(n: u64, one: str, many: str) -> str { if n == 1u64 { one.clone() } else { many.clone() } }
+
+/// A name as one word of a shell. Whoever makes a container chooses its names, and somebody may paste the command.
+pub fn shell_word(s: str) -> str {
+    let plain = !s.is_empty()
+    for b in std.bytes.of_str(s) { if !((b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 58u8 || b == 95u8) { plain = false } }
+    if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+/// The list, the most urgent first. `snap` is None while Docker does not answer.
+pub fn look(f: Facts, snap: Option<ddd.orchestrator.DiscoverySnapshot>) -> Vec<Point> {
+    let out = Vec.new<Point>()
+    for p in f.problems { out.push(Point { id: "problem", level: "problem", text: p.clone() }) }
+    if snap is .None { out.push(Point { id: "docker", level: "problem", text: "Docker does not answer. Is /var/run/docker.sock mounted?" }) }
+
+    if f.login == "unclaimed" { out.push(Point { id: "password", level: "todo", text: "Nobody has chosen the password of the web page yet. Open the page and choose one" }) }
+    if f.login == "none" { out.push(Point { id: "password", level: "todo", text: "The web page has no password: everybody who reaches it can use DDD", command: "ddd password reset" }) }
+
+    let running = Vec.new<ddd.state.ScheduleItem>()
+    for j in f.jobs { if j.enabled { running.push(j.clone()) } }
+    if running.is_empty() {
+        out.push(Point { id: "jobs", level: "todo", text: "Nothing is backed up by itself: there is no ${if f.jobs.is_empty() { "" } else { "enabled " }}backup job", command: "ddd schedule add --all --cron '0 3 * * *'" })
+    } else if snap is .Some(now) {
+        let covers = Vec.new<(ddd.state.ScheduleItem, Vec<ddd.server.BackupItem>)>()
+        for j in running { covers.push((j.clone(), ddd.server.items_of(j, now))) }
+        let open = Vec.new<str>()
+        let bulk = Vec.new<str>()
+        for st in now.stacks {
+            let (missing, there) = (Vec.new<str>(), 0u64)
+            for c in st.containers {
+                if c.is_self || !c.sandbox_id.is_empty() { continue }
+                there = there + 1u64
+                let by = jobs_of(c, covers)
+                if !by.is_empty() { for m in undecided(c, by, f.own) { bulk.push(m.clone()) } } else if !is_skipped(c, running) { missing.push("container:${c.name}") }
+            }
+            if missing.len() == there && there > 0u64 { open.push("stack:${st.name}") } else { for m in missing { open.push(m.clone()) } }
+        }
+        for c in now.standalone {
+            if c.is_self || !c.sandbox_id.is_empty() { continue }
+            let by = jobs_of(c, covers)
+            if !by.is_empty() { for m in undecided(c, by, f.own) { bulk.push(m.clone()) } } else if !is_skipped(c, running) { open.push("container:${c.name}") }
+        }
+        let words = Vec.new<str>()
+        for t in open { words.push(shell_word(t)) }
+        if !open.is_empty() { out.push(Point { id: "not_covered", level: "todo", text: "No backup job covers ${plural(open.len(), "this one", "these")}", targets: open.clone(), command: "ddd schedule add --cron '0 3 * * *' ${std.text.join(words, " ")}" }) }
+        if !bulk.is_empty() { out.push(Point { id: "folders", level: "todo", text: "${plural(bulk.len(), "This folder looks", "These folders look")} like media, downloads or a cache, or ${plural(bulk.len(), "is", "are")} on a network drive. Should the backups hold ${plural(bulk.len(), "it", "them")}?", targets: bulk, command: "ddd settings set <target> --skip-media --skip-caches, --exclude <path>, or --keep-media" }) }
+    }
+    for j in running { if j.last_run_epoch == 0u64 { out.push(Point { id: "first_run", level: "todo", text: "The backup job '${ddd.state.job_title(j)}' has not run yet", targets: [j.id.clone()].to_vec(), command: "ddd schedule run ${shell_word(j.id)}" }) } }
+
+    let watched = !f.settings.notify_url.is_empty()
+    for j in running { if !j.ping_url.is_empty() { watched = true } }
+    if !watched { out.push(Point { id: "alerts", level: "tip", text: "Nobody gets a message when a backup fails", command: "ddd alerts set --url <address>" }) }
+    let tested = false
+    for d in f.drills { if d.ok { tested = true } }
+    if !tested && f.settings.drill_every_days == 0u64 {
+        // The smallest is the quickest to try.
+        let (best, size) = ("", 0u64)
+        for it in f.items { if ddd.care.can_drill(f.scopes.get_str(it.filename) ?? "") && (best.is_empty() || it.size_bytes < size) { best = "${it.kind}:${it.target_name}"; size = it.size_bytes } }
+        if !best.is_empty() { out.push(Point { id: "restore_test", level: "tip", text: "No restore was tested yet", targets: [best.clone()].to_vec(), command: "ddd drill run ${shell_word(best)}" }) }
+    }
+    if !f.encrypted { out.push(Point { id: "encryption", level: "tip", text: "The backups are not encrypted: whoever can read them can read the passwords of your apps" }) }
+    if !f.copied { out.push(Point { id: "second_copy", level: "tip", text: "The backups are in one place only. DDD can copy them to S3, WebDAV or a second drive" }) }
+    out
+}
+
+/// The mounts of a container that are probably large and could be had again, as "<container>:/path", while nobody has said
+/// whether its backups should hold them.
+fn undecided(c: ddd.orchestrator.DiscoveredContainer, jobs: Vec<ddd.state.ScheduleItem>, own: Vec<ddd.state.ContainerSettings>) -> Vec<str> {
+    let off = Vec.new<str>()
+    for t in ["container:${c.name}", "stack:${c.stack_name}"] {
+        let s = ddd.state.settings_of(own, t)
+        if s.media_ok { return [] }
+        for x in s.exclude { off.push(x.clone()) }
+    }
+    let out = Vec.new<str>()
+    for m in c.mount_details {
+        if ddd.golden_record.mount_tags(m).is_empty() || ddd.orchestrator.is_excluded(off, c.name, m.destination) { continue }
+        let wanted = false
+        for j in jobs { if !ddd.orchestrator.is_excluded(j.exclude, c.name, m.destination) { wanted = true } }
+        if wanted { out.push("${c.name}:${m.destination}") }
+    }
+    out
+}
+
+pub fn count(points: Vec<Point>, level: str) -> u64 {
+    let n: u64 = 0u64
+    for p in points { if p.level == level { n = n + 1u64 } }
+    n
+}
+
+pub fn to_json(points: Vec<Point>) -> str {
+    "{\"ok\":true,\"problems\":${count(points, "problem")},\"todo\":${count(points, "todo")},\"tips\":${count(points, "tip")},\"points\":${std.json.encode(points)}}"
+}
+
+/// The list from what is on disk, for whoever is not the server.
+pub fn here(ctx: ddd.mcp.McpContext, login: str) -> Vec<Point> needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, ddd.crypt.Keys } {
+    let lost = ddd.mount_guard.data_problem(ctx.self_cfg)
+    if !lost.is_empty() { return [Point { id: "problem", level: "problem", text: lost }].to_vec() }
+    let (data, now_s) = (ctx.data(), ddd.posix.now_epoch_secs())
+    let away = ddd.mount_guard.problem(ctx.self_cfg)
+    let (jobs, settings, drills) = (ddd.state.load_schedules(data), ddd.state.load_settings(data), ddd.state.load_drills(data))
+    let copies = ddd.offsite.load_memory(data, ctx.place)
+    let items = if away.is_empty() { ddd.orchestrator.list_backup_archives(ctx.backup_dir) } else { [] }
+    let wrong = Vec.new<str>()
+    let no_key = ddd.crypt.Keys.problem()
+    if !away.is_empty() {
+        wrong.push(away)
+        for p in job_problems(ctx.place, copies, jobs, now_s) { wrong.push(p.clone()) }
+    } else if !no_key.is_empty() { wrong.push("No backups are made: ${no_key}") }
+    else { wrong = problems(ctx.dirs(), ctx.place, copies, ddd.state.load_checks(data), settings, jobs, drills, items, now_s) }
+    look(Facts { problems: wrong, login: login.clone(), encrypted: ddd.crypt.Keys.is_on(), copied: ctx.place.is_set, settings: settings, jobs: jobs, own: ddd.state.load_container_settings(data), drills: drills, items: items, scopes: ddd.state.load_scopes(data) }, ddd.cli.look_at_docker(ctx))
+}

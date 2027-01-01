@@ -92,6 +92,7 @@ fn knows(cmd: str, flag: str) -> bool {
         else if cmd == "config" { "--json --secrets --dry-run --from-offsite" }
         else if cmd == "password" { "--json" }
         else if cmd == "containers" { "--json --sizes" }
+        else if cmd == "checkup" { "--json" }
         else if cmd == "alerts" { "--json ${ALERTS_SET}" }
         else if cmd == "drill" { "--json --no-wait ${DRILL_SET}" }
         else if cmd == "settings" { "--json ${SETTINGS_SET}" }
@@ -253,7 +254,7 @@ pub fn parse(args: Vec<str>) -> Args {
     }
     if a.help { return a }
     let n = a.pos.len()
-    if (a.cmd == "serve" || a.cmd == "mcp" || a.cmd == "health" || a.cmd == "llms") && n > 0u64 { a.error = "ddd ${a.cmd} does not know what to do with '${a.pos[0u64]}'" }
+    if (a.cmd == "serve" || a.cmd == "mcp" || a.cmd == "health" || a.cmd == "llms" || a.cmd == "checkup") && n > 0u64 { a.error = "ddd ${a.cmd} does not know what to do with '${a.pos[0u64]}'" }
     if a.cmd == "password" && !(n == 0u64 || n == 1u64 && a.pos[0u64] == "reset") { a.error = "Use 'ddd password' or 'ddd password reset'" }
     if a.cmd == "backup" && n != 1u64 { a.error = "Name one container" }
     if a.cmd == "stack" && n == 0u64 { a.error = "Name a stack" }
@@ -477,6 +478,9 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "schedule" {
         return "ddd schedule list [--json]\nddd schedule add | set [options] [<target>...] [--json]\nddd schedule rm <id> [--json]\nddd schedule run <id> [--no-wait] [--json]\n\nScheduled backup jobs. A running DDD takes over a change within seconds; without one it waits for the next start.\n<target> is stack:<name> or container:<name>. `add` and `set` do the same: with the id of a job they change what they\nname, else they make a new job.\n\n  --id <id>              the job to change, or the id of a new one\n  --name <name>          what to call it\n  --cron <expr>          when: 5 fields such as '0 3 * * *', in the time zone of TZ\n  --every <interval>     when: 6h, 30m, daily. The first run begins at once\n  --schedule <expr>      when: either of these\n  --all                  everything, also what is added later\n  --skip <target>        except this one (can be repeated)\n  --keep <n>             the newest n backups of each target (default 7)\n  --keep-daily <n>       also the newest of each of the last n days; the same with --keep-weekly, --keep-monthly, --keep-yearly\n  --changes | --full     only what changed since the last full backup, or all of it (default)\n  --retries <0-5>        how often what failed is tried again (default 2)\n  --quiesce <how>        auto, live, pause or stop; default for that of each container\n  --image <when>         auto, always or never; default for that of each container\n  --no-offsite | --offsite   keep the backups here, or copy them to the offsite storage (default)\n  --ping-url <url>       tell a monitor how each run went; empty for none\n  --disabled | --enabled\n\nThere is no --exclude here: what to leave out of a stack or container belongs into `ddd settings`, so that every backup\nof it, scheduled or not, leaves it out.\n\n`run` starts a job now and waits for its result, also when no DDD server is running.\n  --no-wait              only start it; needs a running server\n\nExamples:\n  ddd schedule add --name Nightly --cron '0 3 * * *' --all --skip stack:media --keep 7 --keep-weekly 4\n  ddd schedule set --id <id> --keep 14\n\nThe address of a monitor is shown as ********.${shared}"
     }
+    if cmd == "checkup" {
+        return "ddd checkup [--json]\n\nWhat is wrong with the backups, and what is still open after setting DDD up: apps that no job covers, large folders that\nnobody decided about, no alerts, no tested restore, and so on, each with the command that helps. It changes nothing.\n\nThe exit code is 1 when something is wrong, and 0 when there are only things left to do or to think about.${shared}"
+    }
     if cmd == "alerts" {
         return "ddd alerts [--json]\nddd alerts set [--url <address>] [--login <login>] [--on problems|all] [--json]\nddd alerts test [--json]\nddd alerts off [--json]\n\nWho hears of it when a backup fails, or when one that is kept turns out to be damaged.\n\n  --url <address>  ntfy, Gotify, Apprise, Home Assistant, Discord, Slack, Mattermost or Telegram, such as https://ntfy.sh/<topic>\n  --login <login>  'Bearer <token>', a token alone or user:password, if the address needs one\n  --on <when>      problems (default), or all for a message after every run\n\nEither can be - to read it from the standard input, a line for each, because others may read a command line:\n  echo 'https://discord.com/api/webhooks/...' | docker exec -i ddd /ddd alerts set --url -\n\n`test` sends a message now. The address itself is never shown, as it can hold a token.${shared}"
     }
@@ -495,7 +499,7 @@ pub fn help_text(cmd: str) -> str {
     if cmd == "restore" {
         return "ddd restore <archive> [options]\n\n  --mode <how>       sandbox: a copy beside the original, without its ports (default)\n                     direct:  in place, under the original names. The old container has to be gone\n                     compose: only the data, and docker-compose.yml and .env on the screen. Under the original\n                              names, the old container has to be gone and its volumes empty\n  --name <name>      name of the copy; for a stack, what is added to each name\n  --service <name>   only this service of a stack (can be repeated)\n  --db <from>        auto, files or dump: where a database comes from\n  --image <which>    auto or backup: insist on the exact image of the backup\n  --folders <where>  auto, original or volumes: where host folders go\n  --app-folder <new> in place: where the folder of the app goes, with its compose files and all else in it\n  --app-from <old>   where it was, if the backup does not say so\n  --bind </old=/new> put one host folder somewhere else, or in a Docker volume (/old=volume; can be repeated)\n  --replace-folders  host folders that hold files may be replaced\n  --replace-volumes  with --mode compose: volumes that hold files may be replaced\n  --allow-incomplete  restore in place although files are known to be missing from the backup. What this\n                     computer still has of them is deleted\n  --if-one-fails <what>  undo: put the whole stack back; keep: one service after the other, and what worked stays.\n                     auto (default): undo when the restore replaces something, else keep\n  --no-start         create the container but do not start it\n\nSingle files instead of the whole container:\n  --file <path>      a file or folder, as `ddd list <archive>` shows it (can be repeated)\n  --to <folder>      a folder on this computer; otherwise where it came from\n  --overwrite        replace files that are there\n\n  --json             the whole result as JSON${shared}"
     }
-    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd download <archive>           copy a backup out, with the full backup it needs\n  ddd unpack <file>                bring the backups of such a file back\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd alerts [set | test | off]    who hears of a failed backup\n  ddd drill [list | run | set]     test whether backups can be restored\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd password [reset]             where the password of the web page comes from; forget it
+    "DDD ${ddd.version.label()} — backup and disaster recovery for Docker\n\n  ddd serve [--port 8080]          the web page, the API and the scheduled jobs\n  ddd list [archive [folder]]      archives, or the files in one\n  ddd backup <container>           back up a container\n  ddd stack <stack> [container...] back up a Compose stack\n  ddd verify <archive>... | --all  check every checksum\n  ddd download <archive>           copy a backup out, with the full backup it needs\n  ddd unpack <file>                bring the backups of such a file back\n  ddd restore <archive>            restore, as a copy unless told otherwise\n  ddd containers [<target>] [--sizes]   what Docker has now, with mounts, their sizes and backup settings\n  ddd settings [get | set | reset] what every backup of a stack or container leaves out, and how it is made\n  ddd schedule list | add | set | rm | run   scheduled backup jobs\n  ddd checkup                      what is wrong, and what is still to set up\n  ddd alerts [set | test | off]    who hears of a failed backup\n  ddd drill [list | run | set]     test whether backups can be restored\n  ddd config export | import       the jobs and settings as a file\n  ddd mcp                          MCP server on standard input and output\n  ddd llms                         the guide for AI agents: setup, REST API and MCP tools\n  ddd health                       does the server in this container answer?\n  ddd password [reset]             where the password of the web page comes from; forget it
   ddd keygen                       a new key for DDD_ENCRYPTION_KEY\n  ddd version\n\n`ddd <command> --help` says more. In a running container: docker exec ddd /ddd list${shared}"
 }
 
@@ -1099,6 +1103,25 @@ fn schedule(a: Args, ctx: ddd.mcp.McpContext, wanted: ddd.storage.Wanted) -> u8 
     0u8
 }
 
+/// What is wrong and what is still open, the most urgent first.
+fn checkup(a: Args, ctx: ddd.mcp.McpContext, auth: ddd.auth.AuthConfig) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ddd.crypt.Keys } {
+    let points = ddd.checkup.here(ctx, auth.now(ctx.data()).standing())
+    if a.json { say(ddd.checkup.to_json(points)) } else {
+        for (level, title) in [("problem", "Problems"), ("todo", "Still to do"), ("tip", "Worth a thought")] {
+            if ddd.checkup.count(points, level) == 0u64 { continue }
+            say("${title}:")
+            for p in points {
+                if p.level != level { continue }
+                say("  - ${printable(p.text)}")
+                if p.id == "not_covered" || p.id == "folders" { say("      ${printable(std.text.join(p.targets, ", "))}") }
+                if !p.command.is_empty() { say("      ${printable(p.command)}") }
+            }
+        }
+        if ddd.checkup.count(points, "problem") + ddd.checkup.count(points, "todo") == 0u64 { say("Everything that should be backed up is") }
+    }
+    if ddd.checkup.count(points, "problem") > 0u64 { 1u8 } else { 0u8 }
+}
+
 /// Hand the server, or the file, the settings that `parts` names. Returns an error text.
 fn save_app_settings(ctx: ddd.mcp.McpContext, parts: Vec<str>, what: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let bad = ddd.state.ask_for_settings(ctx.data(), "{${std.text.join(parts, ",")}}", ddd.state.PATIENCE)
@@ -1240,7 +1263,7 @@ pub fn run(a: Args, sock_path: str, wanted: ddd.storage.Wanted) -> u8 needs { st
     let backup_dir = self_cfg.backup_dir.clone()
     let ctx = ddd.mcp.McpContext { sock_path: sock_path.clone(), backup_dir: backup_dir.clone(), self_cfg: self_cfg.clone(), role: ddd.auth.AuthRole.Full, place: ddd.offsite.Place.from_env(self_cfg), actor: "cli" }
     // The jobs and settings are there also while the drive with the backups is not.
-    let unmounted = if ["containers", "settings", "schedule", "config", "password", "alerts", "drill"].to_vec().contains(a.cmd) { ddd.mount_guard.data_problem(self_cfg) } else { ddd.mount_guard.problem(self_cfg) }
+    let unmounted = if ["containers", "settings", "schedule", "config", "password", "alerts", "drill", "checkup"].to_vec().contains(a.cmd) { ddd.mount_guard.data_problem(self_cfg) } else { ddd.mount_guard.problem(self_cfg) }
     if unmounted.is_empty() { unmounted = take_over(self_cfg) }
     if !unmounted.is_empty() { complain(unmounted); return 1u8 }
     // A command can come before the first start.
@@ -1251,6 +1274,7 @@ pub fn run(a: Args, sock_path: str, wanted: ddd.storage.Wanted) -> u8 needs { st
     if a.cmd == "settings" { return settings(a, ctx) }
     if a.cmd == "schedule" { return schedule(a, ctx, wanted) }
     if a.cmd == "alerts" { return alerts(a, ctx) }
+    if a.cmd == "checkup" { return checkup(a, ctx, auth) }
     if a.cmd == "drill" { return drill(a, ctx, wanted) }
     // So that a DDD that starts now leaves alone what this command makes.
     let work = ddd.restore.begin_work(ctx.data())
