@@ -57,11 +57,11 @@ pub fn not_tried(items: Vec<ddd.orchestrator.BackupArchiveItem>, tried: Map<str,
 }
 
 /// A stack archive is unpacked in the staging folder to restore it. Without room for that nothing can be said about it.
-fn room_error(staging_dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem) -> str needs { ddd.posix.PosixPerm } {
+fn room_error(staging_dir: str, items: Vec<ddd.orchestrator.BackupArchiveItem>, it: ddd.orchestrator.BackupArchiveItem) -> str needs { std.sys.Fs, ddd.posix.PosixPerm } {
     if it.kind != "stack" { return "" }
     let need = it.size_bytes
     for b in items { if b.filename == it.base { need = need + b.size_bytes } }
-    match ddd.posix.free_bytes(staging_dir) {
+    match ddd.room.free(staging_dir) {
         .Some(free) => if free < need + 67108864u64 { "There is not enough free space in ${staging_dir} to test '${it.filename}'" } else { "" },
         .None => "",
     }
@@ -230,7 +230,8 @@ pub fn how_it_went(parts: Vec<(str, str)>) -> str {
 /// access to the host, and no way out of its own network unless `internet` is set: a second copy of an app must not
 /// send the same mails or fetch the same jobs as the first. Only one drill may run at a time.
 pub fn run_drill(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, it: ddd.orchestrator.BackupArchiveItem, internet: bool, on_step: (u64, str) -> ()) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
-    let no_room = room_error(self_cfg.staging(), ddd.orchestrator.list_backup_archives(self_cfg.backup_dir), it)
+    let no_room = ddd.room.problem_now(sock_path, self_cfg, ["/"].to_vec())
+    if no_room.is_empty() { no_room = room_error(self_cfg.staging(), ddd.orchestrator.list_backup_archives(self_cfg.backup_dir), it) }
     if !no_room.is_empty() { return (false, no_room) }
     let stuck = clear_drill(sock_path, self_cfg.self_container_id)
     if !stuck.is_empty() { return (false, "What an earlier restore test made cannot be removed: ${std.text.join(stuck, ", ")}") }

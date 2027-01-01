@@ -773,7 +773,7 @@ pub struct Older {
 
 /// End what earlier restores left before a new one begins: ended later, it would undo the new one. What still has to wait
 /// is returned, and may not be touched. Needs the lock of the restores.
-pub fn end_older(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, lock: i32, mut said: Vec<str>) -> Vec<Older> needs { std.os.Libc, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+pub fn end_older(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, lock: i32, mut said: Vec<str>) -> Vec<Older> needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let left = Vec.new<Older>()
     let dir = "${self_cfg.data()}/.ddd/restoring"
     // Without a lock, one of them may be under way at this moment.
@@ -1039,7 +1039,7 @@ fn belong_together(a: HalfDone, b: HalfDone) -> bool { a.target == b.target || (
 /// Undo or finish the restores that were cut off together with DDD. Call when no other restore runs. One is only undone
 /// when nobody used its volumes and folders since then.
 /// Returns for each one whether that worked, the container and what to say.
-pub fn end_interrupted(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<(bool, str, str)> needs { std.os.Libc, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+pub fn end_interrupted(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<(bool, str, str)> needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let out = Vec.new<(bool, str, str)>()
     let dir = "${self_cfg.data()}/.ddd/restoring"
     let names = Vec.new<str>()
@@ -1147,7 +1147,7 @@ fn Busy.stands_in_the_way(b: Busy, n: HalfDone) -> str {
 }
 
 /// Returns an error text, or what was done.
-fn end_one(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDone, id: str, busy: Busy, stage: str) -> (str, str) needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+fn end_one(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, n: HalfDone, id: str, busy: Busy, stage: str) -> (str, str) needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     let (binds, folders, _) = binds_to_end(n, busy.existing, busy.running, busy.binds)
     if n.is_untouched() { binds = []; folders = [] }
 
@@ -1225,6 +1225,8 @@ pub fn restore_archive(
         failed.error = "Archive not found: ${req.archive_filename}"
         return failed
     }
+    failed.error = ddd.room.problem_now(sock_path, self_cfg, ["/"].to_vec())
+    if !failed.error.is_empty() { return failed }
     let work = begin_work(self_cfg.data())
     defer end_turn(work)
     let lock = wait_for_turn(self_cfg.data(), if req.drill.is_empty() { "restore" } else { "drill" })
@@ -2447,7 +2449,8 @@ fn run_unpacker(
     binds: Vec<str>,
     stage: str,
 ) -> WorkerEnd needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
-    run_worker(sock_path, self_cfg, "restore", std.json.encode(job), [ddd.crypt.header_of(job.archive_path), ddd.crypt.header_of(job.base_path)].to_vec(), target, binds, stage)
+    // One that unpacks can be stopped at any time, and the others must not be, see `room`.
+    run_worker(sock_path, self_cfg, if job.archive_path.is_empty() { "restore" } else { "unpack" }, std.json.encode(job), [ddd.crypt.header_of(job.archive_path), ddd.crypt.header_of(job.base_path)].to_vec(), target, binds, stage)
 }
 
 /// The same for any job that writes into volumes. `headers`: of the encrypted archives it reads.
@@ -2540,7 +2543,7 @@ fn give_back(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Un
 /// Everything new is in place, and the note says so. Some of the old contents may be gone after this even when it fails, so
 /// the way is only forward: what is left of them waits for the next restore or start. Old files that nobody needs are no
 /// reason to stop. Files that the backup left out are: `shared` then says so for [held_back].
-fn delete_old(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, mut shared: Vec<Prepared>) needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+fn delete_old(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, mut shared: Vec<Prepared>) needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     u.committed = true
     let err = finish_held(sock_path, self_cfg, mut u)
     if err.is_empty() && u.kept.is_empty() { drop_note(u.note_file); return }
@@ -2561,7 +2564,7 @@ fn keep_down(sock_path: str, mut u: Underway, why: str) -> str needs { std.sys.N
 }
 
 /// Delete the old contents. `only_move`: not yet, but put everything new where it belongs. Returns an error text.
-fn finish_held(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, only_move: bool = false) -> str needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+fn finish_held(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway, only_move: bool = false) -> str needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     if u.held.folders.is_empty() { return "" }
     let job = ddd.worker.RestoreJobSpec { archive_path: "", targets: [], finish: u.held.folders.clone(), only_move: only_move, note: if is_noted(u.note_file) { u.note_file.clone() } else { "" } }
     let w = run_unpacker(sock_path, self_cfg, job, u.target, u.plan.worker_binds, u.stage)
@@ -2594,7 +2597,7 @@ pub fn after_worker(w: WorkerEnd, said: Option<(bool, bool)>, untouched: bool) -
 }
 
 /// Run the worker that unpacks and checks the archive. Returns an error text.
-fn unpack(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway) -> str needs { std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
+fn unpack(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, mut u: Underway) -> str needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, ddd.crypt.Keys } {
     if u.plan.targets.is_empty() { return "" }
     let hold = Vec.new<str>()
     for t in u.plan.targets { if keeps_old(t) && (u.plan.can_wait || t.dest_dir != u.plan.dump_fills) { hold.push(t.dest_dir.clone()) } }
@@ -3725,6 +3728,8 @@ pub fn restore_stack_and_tell(
     if !ddd.posix.is_archive_name(req.archive_filename) {
         return stack_failure(req, "", "Invalid stack archive filename")
     }
+    let full = ddd.room.problem_now(sock_path, self_cfg, ["/"].to_vec())
+    if !full.is_empty() { return stack_failure(req, "", full) }
     let stage = "${self_cfg.staging()}/.stack_rs_${std.perf.now_ns()}"
     let work = begin_work(self_cfg.data())
     defer end_turn(work)

@@ -1541,7 +1541,7 @@ fn process_header(mut m: TarStreamMachine) needs { std.os.Libc, std.sys.Fs, ddd.
             let on_host = false
             for t in m.targets { if t.on_host && t.dest_dir == root { on_host = true } }
             m.cur_on_host = on_host
-            let full = if m.check_room { no_room(ddd.posix.free_bytes(if rel.is_empty() { ddd.posix.parent_dir(root) } else { root.clone() }), size) } else { "" }
+            let full = if m.check_room { no_room(ddd.room.free(if rel.is_empty() { ddd.posix.parent_dir(root) } else { root.clone() }), size) } else { "" }
             if full.is_empty() { open_output(mut m, root, rel) } else { set_error(mut m, full) }
         }
     }
@@ -1881,7 +1881,7 @@ pub fn no_room(free: Option<u64>, need: u64) -> str {
 
 /// Unpack the service archives of a stack bundle. They are opened again right after, so none of them may be a link.
 pub fn unpack_stack_bundle(archive_path: str, dest_dir: str, collect_entries: bool) -> TarScanResult needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
-    let full = no_room(ddd.posix.free_bytes(dest_dir), try { std.sys.Fs.stat(archive_path)?.len } catch { _ => 0u64 })
+    let full = no_room(ddd.room.free(dest_dir), try { std.sys.Fs.stat(archive_path)?.len } catch { _ => 0u64 })
     if !full.is_empty() { return scan_failure(full) }
     let r = read_archive(whole(archive_path), [ExtractTarget { arc_prefix: "containers", dest_dir: dest_dir.clone() }], [], ReadHow { collect_entries: collect_entries, no_links: true }).0
     if !r.ok || !archive_path.ends_with(".age.tar") { return r }

@@ -444,8 +444,8 @@ pub fn unpack(dirs: ddd.storage.Dirs, name: str, tell: |u64, u64| -> bool) -> Re
         if a.size_bytes > all || need > all - a.size_bytes { return .Err(BROKEN.clone()) }
         need = need + a.size_bytes
     }
-    let full = ddd.tar_gzip.no_room(ddd.posix.free_bytes(dir), need)
-    if full.is_empty() && dirs.staging != dir { full = ddd.tar_gzip.no_room(ddd.posix.free_bytes(dirs.staging), need) }
+    let full = ddd.tar_gzip.no_room(ddd.room.free(dir), need)
+    if full.is_empty() && dirs.staging != dir { full = ddd.tar_gzip.no_room(ddd.room.free(dirs.staging), need) }
     if !full.is_empty() { return .Err(full) }
     let raw = try { std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { _ => return .Err("'${name}' cannot be read") }
     let fd = std.os.from_raw(raw)

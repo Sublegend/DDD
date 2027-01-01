@@ -35,6 +35,7 @@ const REMOTE: [str; 10] = ["cifs", "smb3", "smbfs", "nfs", "nfs4", "ceph", "glus
 const ON_DISK: [str; 13] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "exfat", "vfat", "ntfs", "ntfs3", "fuseblk", "fuse.mergerfs"]
 
 pub fn is_remote_kind(kind: str) -> bool { REMOTE.to_vec().contains(kind) }
+pub fn is_on_disk(kind: str) -> bool { ON_DISK.to_vec().contains(kind) }
 
 /// The mount that a folder is in.
 struct Holder { at: str = "", disk: str = "", root: str = "", kind: str = "" }
@@ -52,6 +53,12 @@ fn holder_of(mountinfo: str, dir: str) -> Holder {
         best = Holder { at: at, disk: f[2u64].clone(), root: f[3u64].clone(), kind: if after.len() < 2u64 { "" } else { after[after.len() - 1u64].split(" ")[0u64].clone() } }
     }
     best
+}
+
+/// The kind of file system that a folder is on, and the number of its disk.
+pub fn disk_of(mountinfo: str, dir: str) -> (str, str) {
+    let h = holder_of(mountinfo, dir)
+    (h.kind.clone(), h.disk.clone())
 }
 
 /// Is this folder on another computer? `mountinfo` is that of a process that sees it.

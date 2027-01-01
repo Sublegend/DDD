@@ -1384,6 +1384,7 @@ pub fn backup_container_with_options(
 ) -> ContainerBackupResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     let unmounted = ddd.mount_guard.problem(self_cfg)
     if unmounted.is_empty() { unmounted = ddd.crypt.Keys.problem() }
+    if unmounted.is_empty() { unmounted = ddd.room.problem_now(sock_path, self_cfg, ddd.room.of_backup(self_cfg)) }
     if !unmounted.is_empty() { return backup_failed(container_ref, asked.scope, [], std.perf.now_ns(), unmounted) }
     let work = ddd.restore.begin_work(self_cfg.data())
     defer ddd.restore.end_turn(work)
@@ -2091,6 +2092,7 @@ pub fn backup_stack_with_service_options(
     let eff_scope = if opts.scope.is_empty() { "full" } else { opts.scope.clone() }
     let unmounted = ddd.mount_guard.problem(self_cfg)
     if unmounted.is_empty() { unmounted = ddd.crypt.Keys.problem() }
+    if unmounted.is_empty() { unmounted = ddd.room.problem_now(sock_path, self_cfg, ddd.room.of_backup(self_cfg)) }
     if !unmounted.is_empty() {
         return StackBackupResult { ok: false, stack_name: stack_name.clone(), backup_scope: eff_scope, error: unmounted, containers: [], status: "failed" }
     }

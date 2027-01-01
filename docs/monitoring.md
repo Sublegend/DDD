@@ -67,7 +67,7 @@ scrape_configs:
 | `ddd_last_backup_timestamp_seconds`, `ddd_last_backup_size_bytes`, `ddd_last_backup_success` | Per container and stack (`kind`, `target`) |
 | `ddd_job_ok`, `ddd_job_enabled`, `ddd_job_last_run_timestamp_seconds`, `ddd_job_last_success_timestamp_seconds`, `ddd_job_next_run_timestamp_seconds` | Per scheduled job (`id`, `job`) |
 | `ddd_archives`, `ddd_archives_bytes`, `ddd_backup_folder_free_bytes`, `ddd_backup_folder_mounted` | Backup folder inventory and mount status |
-| `ddd_folder_mounted{folder}`, `ddd_disk_free_bytes{folders}` | Mount status of each DDD folder (`data`, `staging`, `backups`, `offsite`), and free space once per disk |
+| `ddd_folder_mounted{folder}`, `ddd_disk_free_bytes{folders}` | Mount status of each DDD folder (`data`, `staging`, `backups`, `offsite`), and free space once per disk. Left out where DDD [cannot find it out](known-limits.md#filesystem-mounts--platforms) |
 | `ddd_archive_checks{result}`, `ddd_oldest_check_timestamp_seconds` | Regular SHA-256 check counts (`good`, `damaged`, `unknown`) |
 | `ddd_drill_ok`, `ddd_drill_timestamp_seconds` | Last restore drill result per container and stack |
 | `ddd_offsite_enabled`, `ddd_offsite_ok`, `ddd_offsite_copied_archives`, `ddd_offsite_waiting_archives`, `ddd_offsite_waiting_bytes` | Offsite replication status |

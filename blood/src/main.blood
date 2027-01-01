@@ -45,7 +45,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.N
             let res = ddd.worker.run_backup_job(target)
             write_line(std.json.encode(res))
             return if res.ok { 0u8 } else { 1u8 }
-        } else if sub == "restore" {
+        } else if sub == "restore" || sub == "unpack" {
             let res = ddd.worker.run_restore_job(target)
             write_line(std.json.encode(res))
             return if res.ok { 0u8 } else { 1u8 }
@@ -58,6 +58,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Signals, std.sys.Process, std.sys.N
             return 0u8
         } else if sub == "sizes" {
             write_line(std.json.encode(ddd.worker.run_sizes_job(target)))
+            return 0u8
+        } else if sub == "room" {
+            write_line(std.json.encode(ddd.room.run_job(target)))
             return 0u8
         } else if sub == "verify" {
             let res = ddd.worker.run_verify_job(target)

@@ -340,7 +340,7 @@ For a single run with other options use `POST /api/backup/container` or `POST /a
 
 ## REST API Endpoints
 - `GET  /llms.txt` — This document, also without a login. The same as `docker exec ddd /ddd llms`.
-- `GET  /api/health` — Server & Docker health + RSS memory. `backups_ok` is false while a scheduled backup is failed or incomplete (also visible without a login), and `problems` says why. `encryption`: empty, `passphrase`, or the public `age` key that new archives are encrypted to. Encrypted archives end in `.tar.gz.age` or `.age.tar`; DDD reads and restores them like any other as long as it has the key. It is also false, and requests that change anything get `503`, while the backup folder is not mounted (its file `.ddd-mount-ok` is missing); jobs and settings can still be changed if the data folder is there. With a login it also has `data_dir`, `staging_dir`, `backup_dir` and `offsite_dir`, each with `…_mount_source`, `…_ok` and `…_problem` (such as `data_ok`), `disks` (`[{"folders":[…],"free_bytes":…}]`, one for each disk), `split` (archives have a folder of their own) and `leftovers` (`count`, `bytes`: archives still under `/data` although `/backups` is mounted). `GET /api/status` is the same.
+- `GET  /api/health` — Server & Docker health + RSS memory. `backups_ok` is false while a scheduled backup is failed or incomplete (also visible without a login), and `problems` says why. `encryption`: empty, `passphrase`, or the public `age` key that new archives are encrypted to. Encrypted archives end in `.tar.gz.age` or `.age.tar`; DDD reads and restores them like any other as long as it has the key. It is also false, and requests that change anything get `503`, while the backup folder is not mounted (its file `.ddd-mount-ok` is missing); jobs and settings can still be changed if the data folder is there. With a login it also has `data_dir`, `staging_dir`, `backup_dir` and `offsite_dir`, each with `…_mount_source`, `…_ok` and `…_problem` (such as `data_ok`), `disks` (`[{"folders":[…],"free_bytes":…,"drive":""}]`, one for each disk; on Docker Desktop for Windows `drive` names the drive that holds Docker's disk, and `free_bytes` is what that drive has; `null` when DDD cannot find out), `split` (archives have a folder of their own) and `leftovers` (`count`, `bytes`: archives still under `/data` although `/backups` is mounted). `GET /api/status` is the same.
 - `POST /api/storage/move-leftovers` — Job that moves those archives into the backup folder. Returns `{job_id}`. It never replaces a file, and one that is cut off or cancelled can be started again.
 - `GET  /metrics` — For Prometheus: `ddd_backups_ok`, `ddd_backups_total`, `ddd_last_backup_timestamp_seconds`, `ddd_job_ok`, `ddd_archive_checks`, `ddd_drill_ok`, `ddd_offsite_ok`, disk and memory. Only numbers and names; a read-only token is enough.
 - `GET  /api/containers` — Grouped stacks + standalone containers with mount_details & auto-detected DBs. `looks_like_media` of a mount: its path in the container looks like media or downloads (`/movies`, `/data/tv`, `/downloads`, …; never below a `config` folder). `looks_like_cache`: the same for caches and temporary files (`/cache`, `/config/cache`, `/transcode`, `/tmp`). `on_network`: the volume is on another computer, such as a NAS. Nothing is left out because of it; that is up to the backup settings.
@@ -689,6 +689,10 @@ pub fn handle_mcp_request(
                 push_jstr(mut b, m.source)
             }
         }
+        ddd.room.refresh(ctx.sock_path, ctx.self_cfg, 60u64)
+        let places = Vec.new<(str, str)>()
+        for m in ctx.self_cfg.own_mounts() { places.push((m.what.clone(), m.dir.clone())) }
+        b.push_str(",\"disks\":${ddd.storage.disks_json(ddd.storage.disks(places))}")
         b.push_str(",\"rss_kb\":")
         b.push_u64(ddd.posix.read_current_rss_kb())
         b.push_str(",\"peak_rss_kb\":")
