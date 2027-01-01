@@ -938,6 +938,11 @@ async function main() {
       await browser.setViewport(w, 720, true);
       wide.push(await browser.evalJs(`(() => { const r = document.getElementById('signOut').getBoundingClientRect(), t = [...document.querySelectorAll('.tab')].pop().getBoundingClientRect(), b = document.getElementById('bloodToggle').getBoundingClientRect(); return { w: ${w}, right: Math.round(r.right), over: document.querySelector('.bar').scrollWidth - innerWidth, gap: Math.round(b.left - t.right) }; })()`));
     }
+    await browser.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    const fields = `[...document.querySelectorAll('input, select, textarea')].filter(e => !/checkbox|radio|file/.test(e.type)).map(e => [e.id, parseFloat(getComputedStyle(e).fontSize)])`;
+    const touch = await browser.evalJs(`({ coarse: matchMedia('(pointer: coarse)').matches, all: ${fields}.length, small: ${fields}.filter(x => x[1] < 16) })`);
+    check('no field makes an iPhone zoom in', touch.coarse && touch.all > 20 && !touch.small.length, JSON.stringify(touch));
+    await browser.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     check('on a phone everything in the header is in reach', wide.every(x => x.right <= x.w && x.over <= 0 && x.gap >= 4), JSON.stringify(wide));
     await browser.setViewport(1280, 800, false);
 
