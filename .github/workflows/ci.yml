@@ -47,7 +47,7 @@ jobs:
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
-      - name: Embedded Web UI JavaScript, and links between the docs
+      - name: Embedded Web UI JavaScript, links between the docs, and the setup guide for agents
         run: |
           node -e '
             const fs = require("fs");
@@ -64,6 +64,10 @@ jobs:
               for m in re.finditer(r"\]\((?!https?:|mailto:|#)([^)#\s]+)", open(f, encoding="utf8").read()):
                   if not os.path.exists(os.path.join(os.path.dirname(f), m[1])):
                       bad.append(f"{f}: {m[1]}")
+          # Agents read the setup guide in the repository, or in /llms.txt when DDD runs already.
+          guide = open("docs/ai-setup.md", encoding="utf8").read().partition("## Setting DDD Up for Someone\n")[2].strip()
+          if not guide or guide not in open("blood/src/mcp.blood", encoding="utf8").read():
+              bad.append("docs/ai-setup.md: not the same text as in llms_txt() of blood/src/mcp.blood")
           print(*bad, sep="\n")
           sys.exit(bool(bad))
           PY
