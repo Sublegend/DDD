@@ -622,8 +622,12 @@ async function main() {
     await browser.setViewport(390, 738, true);
     await browser.send('Emulation.setSafeAreaInsetsOverride', { insets: { bottom: 34 } });
     // This browser does not always draw, so a panel is where it belongs when it is there, and not after some time.
+    // DDD has to know the made-up job too, or the page takes it for one that ended with a restart.
     await browser.evalJs(`(() => {
-      onJob({ id: 'job_bar', kind: 'backup', target: 'a-container-with-a-long-name', status: 'running', started_epoch: Math.floor(Date.now() / 1000) - 4000 });
+      const job = { id: 'job_bar', kind: 'backup', target: 'a-container-with-a-long-name', status: 'running', started_epoch: Math.floor(Date.now() / 1000) - 4000 };
+      const real = window.__api = api;
+      api = (path, ...more) => path === '/api/jobs' ? Promise.resolve({ jobs: [job] }) : real(path, ...more);
+      onJob(job);
       openBackup('container', 'app-one');
       bk.phase = 'running'; bk.jobId = 'job_bar';
       renderBackup(); tickSince();
@@ -635,6 +639,7 @@ async function main() {
       const out = { foot: parts(document.getElementById('dFoot'), '.progress span') };
       bk = null; closeDrawer(); tickSince();
       out.bar = parts(document.getElementById('jobbar'), '.trunc');
+      api = window.__api;
       delete state.jobs.job_bar; renderJobbar();
       return out;
     })()`);
