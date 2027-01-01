@@ -942,7 +942,33 @@ async function main() {
     const fields = `[...document.querySelectorAll('input, select, textarea')].filter(e => !/checkbox|radio|file/.test(e.type)).map(e => [e.id, parseFloat(getComputedStyle(e).fontSize)])`;
     const touch = await browser.evalJs(`({ coarse: matchMedia('(pointer: coarse)').matches, all: ${fields}.length, small: ${fields}.filter(x => x[1] < 16) })`);
     check('no field makes an iPhone zoom in', touch.coarse && touch.all > 20 && !touch.small.length, JSON.stringify(touch));
+    await browser.setViewport(390, 738, true);
+    const snap = `(async () => {
+      const out = [], wait = ms => new Promise(r => setTimeout(r, ms));
+      for (const [view, form] of [['settings', null], ['jobs', 'schForm']]) {
+        switchView(view);
+        if (form) { toggleScheduleForm(true); document.querySelectorAll('#schForm details').forEach(d => d.open = true); }
+        await wait(300);
+        for (const e of document.querySelectorAll('#page input.input, #page textarea')) {
+          if (!e.offsetParent) continue;
+          document.activeElement.blur();
+          document.getElementById('page').scrollTop = 0;
+          e.focus({ preventScroll: true });
+          await wait(30);
+          const r = e.getBoundingClientRect();
+          out.push([e.id, Math.round(r.top), Math.round(r.bottom)]);
+        }
+      }
+      document.activeElement.blur();
+      await wait(600);
+      return { out, typing: document.documentElement.classList.contains('typing') };
+    })()`;
+    const up = await browser.evalJs(snap);
+    check('a field moves above the keyboard of a phone, also the last one', up.out.length > 5 && up.out.every(x => x[1] >= 70 && x[2] < 370) && !up.typing, JSON.stringify(up));
     await browser.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    const still = await browser.evalJs(snap);
+    check('and stays where it is with a mouse', still.out.some(x => x[2] > 738), JSON.stringify(still));
+    await browser.evalJs(`toggleScheduleForm(false)`);
     check('on a phone everything in the header is in reach', wide.every(x => x.right <= x.w && x.over <= 0 && x.gap >= 4), JSON.stringify(wide));
     await browser.setViewport(1280, 800, false);
 
@@ -1001,6 +1027,10 @@ async function main() {
     await browser.setViewport(390, 844, true);
     const fits = await browser.evalJs(`(() => { const r = document.getElementById('loginForm').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()`);
     check('its form fits on a phone', fits);
+    await browser.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    const low = await browser.evalJs(`document.getElementById('loginAgain').getBoundingClientRect().bottom`);
+    check('and the keyboard does not cover its fields', low > 0 && low < 370, String(low));
+    await browser.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await browser.setViewport(1280, 800, false);
     await fill('first password', 'frist password');
     check('two different ones are not taken', /not the same/.test((await form()).err));
