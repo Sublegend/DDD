@@ -2,6 +2,50 @@
 
 Release notes for DDD. [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes each `## vX.Y.Z` section directly to GitHub Releases when its tag is pushed.
 
+## v0.1.5
+
+### Easier and safer to set up
+
+This release makes DDD easier to set up, by hand or with an AI agent. It also shows the space that is really free on Docker Desktop, and the web page now works well on a phone.
+
+> [!NOTE]
+> **A new DDD now asks for a password at the first visit.** Until somebody has chosen one, it does nothing over the network; `docker exec` commands work.
+>
+> - **Existing setups keep working.** With `DDD_PASSWORD` nothing changes. Without one, DDD stays open as before and shows a reminder.
+> - **Open the page soon after installing.** Whoever opens it first can choose the password.
+> - **Scripts that install a new DDD and call its API** need `DDD_PASSWORD`, `DDD_API_TOKEN` or `DDD_AUTH=off`.
+
+### New
+
+- **Choose the password on the web page.** It can be changed under **Settings**. Forgot it? `ddd password reset` forgets it and signs everybody out. `DDD_PASSWORD` still works and takes precedence. (#26)
+- **A setup guide for AI agents.** Ask an agent to "help me set this up" and point it to this repository. [The guide](https://github.com/Sublegend/DDD/blob/v0.1.5/docs/ai-setup.md) tells it to look first, ask only three questions, and never make up a password for you. (#23)
+- **`ddd checkup` tells what is still open:** containers that no job covers, jobs that never ran, missing alerts or untested restores, mostly with the command that helps. Also as `GET /api/checkup` and the MCP tool `ddd_checkup`. (#30)
+- **Alerts and restore tests without the web page:** `ddd alerts` and `ddd drill` set them up from the command line, and new MCP tools do the same. (#29)
+- **Caches and network drives are marked** in the list of containers, as media folders already were. `--skip-caches` leaves caches out of a backup, and the web page asks about all three. Nothing is left out by itself. (#28)
+
+### Fixed
+
+- **Free space on Docker Desktop for Windows:** DDD showed what Docker's disk *may* grow to, often about 1 TB, instead of what is left on your drive. Now it shows the real number and the drive, such as "288.8 GiB free on C:". With less than 512 MB left, backups and restores are not started, and running ones are stopped and cleaned up. Where DDD cannot find out, such as on a Mac, it says "free space unknown". (#32)
+- **The web page on a phone:**
+  - Every list can be scrolled to its end. (#31)
+  - An iPhone no longer stays zoomed in after signing in, and the keyboard no longer covers the field you type in. (#33)
+  - Running backups show their whole name and time, and buttons keep clear of the round corners. (#34)
+- **Jobs added right after a drive appeared are kept.** With `DDD_REQUIRE_MOUNT_MARKER`, such a job could be lost. DDD now also places the marker file itself in Docker volumes, on network drives and in the top folder of a drive. (#27)
+
+### For monitoring and scripts
+
+- `free_bytes` in `/api/health` is `null` when the free space is unknown, and `ddd_disk_free_bytes` is left out of the metrics then. (#32)
+
+### Toolchain
+
+- Upgraded the Blood compiler and TLS packages from `0.0.28` to **Blood `0.0.30`**. DDD still uses Blood's own TLS 1.3, which is unaudited. (#24, #36)
+
+### How to update
+
+With Compose: `docker compose pull && docker compose up -d`. With `docker run`, see [Updating DDD](https://github.com/Sublegend/DDD/blob/v0.1.5/docs/getting-started.md#updating-ddd). Backups, jobs and settings stay as long as you keep your existing volumes mounted.
+
+DDD is written in Blood, an early pre-alpha language. See the [known limits](https://github.com/Sublegend/DDD/blob/v0.1.5/docs/known-limits.md).
+
 ## v0.1.4
 
 ### DDD's home is now `/data`

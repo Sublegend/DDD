@@ -1,9 +1,9 @@
 namespace ddd.version;
 
 /// The version of DDD, in this one place. Everything else derives from it, and `build.sh` can stamp it from `DDD_VERSION`.
-pub const VERSION: str = "0.1.4"
+pub const VERSION: str = "0.1.5"
 
-/// Full release label (`v0.1.4`) derived from `VERSION`.
+/// Full release label (`v0.1.5`) derived from `VERSION`.
 pub fn label() -> str { "v${VERSION}" }
 
 /// Short major.minor image tag (`v0.1`) derived from `VERSION`, matching `ddd:v0.1`.
