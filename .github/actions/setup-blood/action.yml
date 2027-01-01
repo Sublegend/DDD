@@ -22,8 +22,8 @@ runs:
     - name: Install Blood
       shell: bash
       env:
-        BLOOD_VERSION: "0.0.29"
-        BLOOD_SHA256: "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083"
+        BLOOD_VERSION: "0.0.30"
+        BLOOD_SHA256: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
       run: |
         set -euo pipefail
         dir="$HOME/.blood/toolchains/v$BLOOD_VERSION"
@@ -39,5 +39,5 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/blood
-        key: blood-0.0.29-ubuntu26-${{ inputs.cache-name }}-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
-        restore-keys: blood-0.0.29-ubuntu26-${{ inputs.cache-name }}-
+        key: blood-0.0.30-ubuntu26-${{ inputs.cache-name }}-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
+        restore-keys: blood-0.0.30-ubuntu26-${{ inputs.cache-name }}-
