@@ -619,6 +619,32 @@ async function main() {
     check('the moving bar does not start over with every message', bar.same, JSON.stringify(bar));
     check('the bar stands still while the connection is gone', /Reconnecting/.test(bar.lost) && bar.held === 'paused' && /2 min/.test(bar.back), JSON.stringify(bar));
     check('bringing a copy back shows its real percentage', /42%/.test(bar.fetch) && bar.width === '42%', JSON.stringify(bar));
+    await browser.setViewport(390, 738, true);
+    await browser.send('Emulation.setSafeAreaInsetsOverride', { insets: { bottom: 34 } });
+    // This browser does not always draw, so a panel is where it belongs when it is there, and not after some time.
+    await browser.evalJs(`(() => {
+      onJob({ id: 'job_bar', kind: 'backup', target: 'a-container-with-a-long-name', status: 'running', started_epoch: Math.floor(Date.now() / 1000) - 4000 });
+      openBackup('container', 'app-one');
+      bk.phase = 'running'; bk.jobId = 'job_bar';
+      renderBackup(); tickSince();
+    })()`);
+    await waitFor('the panel', () => browser.evalJs(`document.getElementById('drawer').getBoundingClientRect().left === 0`));
+    const narrow = await browser.evalJs(`(() => {
+      const at = e => { const r = e.getBoundingClientRect(); return { l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom) }; };
+      const parts = (el, name) => ({ name: at(el.querySelector(name)), time: at(el.querySelector('.num')), track: at(el.querySelector('.track')), buttons: [...el.querySelectorAll('button')].map(at), cut: el.querySelector(name).scrollHeight > el.querySelector(name).clientHeight + 1 });
+      const out = { foot: parts(document.getElementById('dFoot'), '.progress span') };
+      bk = null; closeDrawer(); tickSince();
+      out.bar = parts(document.getElementById('jobbar'), '.trunc');
+      delete state.jobs.job_bar; renderJobbar();
+      return out;
+    })()`);
+    await waitFor('the panel is gone', () => browser.evalJs(`getComputedStyle(document.getElementById('drawer')).visibility === 'hidden'`));
+    const oneLine = x => x.time.b - x.time.t < 26 && !x.cut && x.track.t >= x.name.b && x.track.t >= x.time.b && x.track.r - x.track.l > 340;
+    check('on a phone the bar shows the whole name, the time in one line and the track below', oneLine(narrow.bar), JSON.stringify(narrow.bar));
+    check('so does the panel, with its buttons below', oneLine(narrow.foot) && narrow.foot.buttons.length === 2 && narrow.foot.buttons.every(x => x.t > narrow.foot.track.b && x.l >= 0 && x.r <= 390), JSON.stringify(narrow.foot));
+    check('its buttons keep clear of the round corners of a phone', narrow.foot.buttons.every(x => x.b <= 738 - 34), JSON.stringify(narrow.foot));
+    await browser.send('Emulation.setSafeAreaInsetsOverride', { insets: {} });
+    await browser.setViewport(1280, 800, false);
 
     const locked = await browser.evalJs(`(() => {
       const kept = state.jobs;
