@@ -14,7 +14,7 @@ Configure notifications under **Settings**, or with `ddd alerts set --url <addre
 
 ### What Is Still to Set Up
 
-`docker exec ddd /ddd checkup` (also `GET /api/checkup` and the MCP tool `ddd_checkup`) lists what is wrong and what is still open: apps that no job covers, large folders nobody decided about, jobs that never ran, no alerts, no tested restore, no encryption, and no second copy. The **Docker** tab shows what is open as **Finish setup**, where a line can be hidden for that browser. Only real problems change `"backups_ok"` and the exit code.
+`docker exec ddd /ddd checkup` (also `GET /api/checkup` and the MCP tool `ddd_checkup`) lists what is wrong and what is still open: apps that no job covers, large folders nobody decided about, jobs that never ran, no alerts, no tested restore, no encryption, and no second copy. Only real problems change `"backups_ok"` and the exit code.
 
 ---
 
