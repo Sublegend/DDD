@@ -122,7 +122,7 @@ volumes:
 > [!WARNING]
 > - **S3:** Full upload + bring-back has been tested end-to-end with **MinIO**. AWS S3, Backblaze B2, and Wasabi accepted DDD's TLS connection, but full backup/restore cycles have not yet been verified on them. Cloudflare R2 is untested. **Always run a test upload and bring-back before relying on any provider.**
 > - **WebDAV:** Tested with **Apache 2.4** (over `https://`) and **Nextcloud 35** (over `http://`). Hetzner Storage Box, Synology, and others are untested. Only HTTP Basic auth is supported (not Digest).
-> - **TLS:** Outbound `https://` requires **TLS 1.3** and uses Blood `0.0.29`'s early pre-alpha, unaudited `tls` package. Redirects are not followed. See [Known Limits & Caveats](known-limits.md) for the full list of boundaries.
+> - **TLS:** Outbound `https://` requires **TLS 1.3** and uses Blood `0.0.30`'s early pre-alpha, unaudited `tls` package. Redirects are not followed. See [Known Limits & Caveats](known-limits.md) for the full list of boundaries.
 > - **No SFTP:** DDD ships as a single `FROM scratch` binary and Blood does not yet have an audited SSH library. Use WebDAV or S3 instead (for example, Hetzner Storage Box supports WebDAV).
 
 ---

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-DDD is a self-contained backup and disaster-recovery container for Docker written in pure **Blood (`0.0.29`)**, compiled to a single static musl binary (`/ddd`) inside a `FROM scratch` image with an embedded Web UI (zero Node build, zero CDN dependencies).
+DDD is a self-contained backup and disaster-recovery container for Docker written in pure **Blood (`0.0.30`)**, compiled to a single static musl binary (`/ddd`) inside a `FROM scratch` image with an embedded Web UI (zero Node build, zero CDN dependencies).
 
 ## Route & References
 

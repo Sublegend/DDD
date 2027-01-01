@@ -105,13 +105,13 @@ jobs:
           if-no-files-found: error
       - name: Keep the compiler cache small
         if: github.ref == 'refs/heads/main'
-        run: ~/.blood/toolchains/v0.0.29/blood cache prune --max-gb 1
+        run: ~/.blood/toolchains/v0.0.30/blood cache prune --max-gb 1
       - name: Save the compiler cache
         if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/blood
-          key: blood-0.0.29-ubuntu26-amd64-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
+          key: blood-0.0.30-ubuntu26-amd64-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
 
   arm64:
     needs: lint
@@ -133,13 +133,13 @@ jobs:
           if-no-files-found: error
       - name: Keep the compiler cache small
         if: github.ref == 'refs/heads/main'
-        run: ~/.blood/toolchains/v0.0.29/blood cache prune --max-gb 1
+        run: ~/.blood/toolchains/v0.0.30/blood cache prune --max-gb 1
       - name: Save the compiler cache
         if: github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/blood
-          key: blood-0.0.29-ubuntu26-arm64-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
+          key: blood-0.0.30-ubuntu26-arm64-${{ hashFiles('blood/src/**', 'blood/package.*', 'blood/build.sh') }}
 
   attack-checks:
     needs: amd64
