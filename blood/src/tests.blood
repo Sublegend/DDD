@@ -4674,6 +4674,36 @@ test "media_is_told_by_where_it_is_mounted" {
     assert !old.looks_like_media
 }
 
+test "caches_and_network_drives_are_pointed_out" {
+    for p in ["/cache", "/config/cache", "/var/cache/nginx", "/Transcode", "/tmp", "/app/.cache/"] { assert ddd.golden_record.is_cache_mount(p) }
+    for p in ["/config", "/cached", "/data", "/", "", "cache", "/var/lib/template"] { assert !ddd.golden_record.is_cache_mount(p) }
+    let m = mount_at("/downloads/tmp")
+    m.looks_like_media = true
+    m.looks_like_cache = true
+    assert ddd.golden_record.mount_tags(m) == ["media", "cache"].to_vec() && ddd.golden_record.mount_tags(mount_at("/x"), true) == ["network"].to_vec()
+
+    for (volume, far) in [
+        ("{\"Name\":\"a\",\"Driver\":\"local\",\"Options\":null}", false),
+        ("{\"Name\":\"a\",\"Driver\":\"local\",\"Options\":{\"type\":\"none\",\"o\":\"bind\",\"device\":\"/srv\"}}", false),
+        ("{\"Name\":\"a\",\"Driver\":\"local\",\"Options\":{\"type\":\"cifs\",\"device\":\"//nas/a\"}}", true),
+        ("{\"Name\":\"a\",\"Driver\":\"local\",\"Options\":{\"type\":\"NFS4\",\"device\":\":/a\"}}", true),
+        ("{\"Name\":\"a\",\"Driver\":\"vieux/sshfs:latest\"}", true),
+        ("{\"Name\":\"a\",\"Driver\":\"some/disk\"}", false),
+    ] {
+        assert ddd.netdrives.is_remote(std.json.Value.parse(volume)?) == far
+    }
+    // A folder of the host, as the worker that measures it sees it
+    assert ddd.mount_guard.is_remote("9 1 0:58 /photos /m/m0 ro - nfs4 nas:/a rw", "/m/m0") && !ddd.mount_guard.is_remote("9 1 0:58 / /m/m1 ro - cifs //nas/a rw", "/m/m0")
+
+    let snap = arr_now()
+    let c = mount_at("/cache")
+    c.looks_like_cache = true
+    snap.standalone[0u64].mount_details.push(c)
+    assert (ddd.cli.bulk_mounts(snap, "container:web", [], false, true) ?? []) == ["/cache"].to_vec()
+    assert (ddd.cli.bulk_mounts(snap, "container:web", [], true, true) ?? []) == ["/music", "/cache"].to_vec()
+    assert (ddd.cli.bulk_mounts(snap, "container:web", ["/cache"].to_vec(), false, true) ?? []).is_empty()
+}
+
 test "the_commands_for_settings_and_jobs_are_taken_apart" {
     assert test_args("containers --json").json && test_args("containers").error == ""
     let one = test_args("containers stack:immich --sizes --json")
@@ -4682,7 +4712,7 @@ test "the_commands_for_settings_and_jobs_are_taken_apart" {
     assert test_args("containers --sizes=1").error == "--sizes takes no value" && test_args("containers stack:a stack:b").error.starts_with("Name at most one target")
     assert test_args("containers web").error.contains(ddd.cli.TARGET_HELP) && ddd.cli.help_text("containers").contains("--sizes") && test_args("containers --sizes --help").help
     for good in ["containers --sizes", "containers container:web", "settings", "settings --json", "settings get", "settings stack:arr", "settings get container:web --json", "settings reset stack:arr", "settings set stack:arr --skip-media",
-                 "settings set container:web --exclude /cache --exclude web:/tmp/ --include /x --leave-out *.log --clear-leave-out --quiesce default --image never", "settings set container:web --keep-media --json",
+                 "settings set container:web --exclude /cache --exclude web:/tmp/ --include /x --leave-out *.log --clear-leave-out --quiesce default --image never", "settings set container:web --keep-media --json", "settings set stack:arr --skip-media --skip-caches", "settings set stack:arr --skip-caches",
                  "schedule list", "schedule list --json", "schedule add stack:blog --every 6h", "schedule add --all --skip stack:arr --skip container:x --every=daily --keep 3 --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --keep-yearly 1",
                  "schedule set --id a --keep 0", "schedule set --id a --disabled --no-offsite --retries 5 --changes --quiesce stop --image always", "schedule add container:web --schedule @monthly --ping-url https://hc-ping.com/x",
                  "schedule rm a", "schedule run a --no-wait --json"] {
@@ -4690,7 +4720,7 @@ test "the_commands_for_settings_and_jobs_are_taken_apart" {
     }
     for bad in ["containers web", "containers --all", "containers --nope", "containers --sizes=1", "containers stack:a stack:b", "containers stack:", "settings --sizes", "settings change", "settings web", "settings get a:b", "settings get stack:a stack:b", "settings get --skip-media", "settings reset", "settings reset stack:a --quiesce stop", "settings set", "settings set stack:a",
                 "settings set stack:a --skip-media --keep-media", "settings set stack:a --skipmedia", "settings set stack:a --exclude tv", "settings set stack:a --exclude /", "settings set stack:a --exclude C:/Program", "settings set stack:a --exclude /x --include /x",
-                "settings set stack:a --quiesce nap", "settings set stack:a --image backup", "settings set stack:a --leave-out !x", "settings set stack:a --leave-out", "settings set stack:a --skip-media=yes", "settings set stack: --skip-media",
+                "settings set stack:a --quiesce nap", "settings set stack:a --image backup", "settings set stack:a --leave-out !x", "settings set stack:a --leave-out", "settings set stack:a --skip-media=yes", "settings set stack:a --skip-caches=yes", "settings get --skip-caches", "settings set stack: --skip-media",
                 "schedule", "schedule show", "schedule list a", "schedule list --keep 3", "schedule rm", "schedule rm a b", "schedule run", "schedule run a --keep 3", "schedule add blog --every 6h", "schedule add --all stack:x --every 6h",
                 "schedule add stack:x --skip stack:y --every 6h", "schedule add --all --skip y --every 6h", "schedule add stack:x --cron 6h", "schedule add stack:x --every soon", "schedule add stack:x --schedule soon", "schedule add stack:x --every 6h --every 7h",
                 "schedule add stack:x --every 6h --retries 6", "schedule add stack:x --every 6h --retries x", "schedule add stack:x --every 6h --keep many", "schedule add stack:x --every 6h --keep 999999999", "schedule add stack:x --every 6h --ping-url nowhere",
@@ -4750,11 +4780,11 @@ test "the_list_of_containers_can_be_narrowed_and_measured" {
 test "the_command_line_changes_only_the_settings_it_names" {
     let snap = arr_now()
     // As the web page writes them: with the container for a stack, without it for a container
-    assert (ddd.cli.media_mounts(snap, "stack:arr", []) ?? []) == ["sonarr:/tv", "sonarr:/downloads", "radarr:/movies"].to_vec()
-    assert (ddd.cli.media_mounts(snap, "stack:arr", ["/tv", "radarr:/movies"].to_vec()) ?? []) == ["sonarr:/downloads"].to_vec()
-    assert (ddd.cli.media_mounts(snap, "container:web", []) ?? []) == ["/music"].to_vec()
-    assert (ddd.cli.media_mounts(snap, "container:sonarr", []) ?? []) == ["/tv", "/downloads"].to_vec()
-    assert ddd.cli.media_mounts(snap, "stack:web", []) is .None && ddd.cli.media_mounts(snap, "container:arr", []) is .None
+    assert (ddd.cli.bulk_mounts(snap, "stack:arr", [], true, false) ?? []) == ["sonarr:/tv", "sonarr:/downloads", "radarr:/movies"].to_vec()
+    assert (ddd.cli.bulk_mounts(snap, "stack:arr", ["/tv", "radarr:/movies"].to_vec(), true, false) ?? []) == ["sonarr:/downloads"].to_vec()
+    assert (ddd.cli.bulk_mounts(snap, "container:web", [], true, false) ?? []) == ["/music"].to_vec()
+    assert (ddd.cli.bulk_mounts(snap, "container:sonarr", [], true, false) ?? []) == ["/tv", "/downloads"].to_vec()
+    assert ddd.cli.bulk_mounts(snap, "stack:web", [], true, false) is .None && ddd.cli.bulk_mounts(snap, "container:arr", [], true, false) is .None
 
     let old = ddd.state.ContainerSettings { target: "container:web", quiesce_mode: "stop", exclude: ["/a", "web:/b"], leave_out: ["*.log"], pre_exec: "php on", post_exec: "php off", exec_timeout_s: 90u64, media_ok: true }
     let s = ddd.cli.changed_settings(old, test_args("settings set container:web --skip-media --exclude /c/ --exclude /a --leave-out cache/"), ["/music"].to_vec())

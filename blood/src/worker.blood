@@ -1734,6 +1734,7 @@ pub struct SizeResult {
     bytes: u64 = 0u64,
     files: u64 = 0u64,
     capped: bool = false,
+    on_network: bool = false,
 }
 
 /// Measure one mount root iteratively using bounded parallel `lstat` (never follows symlinks).
@@ -1816,8 +1817,10 @@ pub fn run_sizes_job(job_path: str) -> Vec<SizeResult> needs { std.sys.Fs, std.s
     let raw = try { std.sys.Fs.read_text(job_path)? } catch { _ => return out }
     let specs = try { std.json.decode<Vec<SizeTarget>>(raw)? } catch { _ => return out }
     let wt = worker_threads_env()
+    let mounts = try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { _ => "" }
     for s in specs {
         let r = measure_path_with_threads(s.path, 1500000000u64, 100000u64, wt)
+        r.on_network = ddd.mount_guard.is_remote(mounts, s.path)
         r.key = s.key.clone()
         out.push(r)
     }

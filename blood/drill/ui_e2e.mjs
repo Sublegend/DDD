@@ -443,6 +443,15 @@ async function main() {
     await browser.evalJs(withMedia);
     await browser.click('[data-act="media-keep"][data-target="container:player"]');
     await waitFor('the answer for player', () => browser.evalJs(`!!ownOf('container:player')`));
+    const tagged = await browser.evalJs(`(() => {
+      const before = state.discovery, m = (destination, more) => ({ mount_type: 'volume', source: 'v' + destination, destination, ...more });
+      state.discovery = { stacks: [], standalone: [{ name: 'photos', stack_name: '', image: 'x', state: 'running', db_type: '', volumes: [], binds: [], ports: [], mount_details: [m('/cache', { looks_like_cache: true }), m('/library', { on_network: true }), m('/data')] }] };
+      renderTargets();
+      const out = { asks: [...document.querySelectorAll('.ask')].map(a => a.innerText.replace(/\\s+/g, ' ')), tags: before && state.discovery.standalone[0].mount_details.map(mountTags) };
+      state.discovery = before; renderTargets();
+      return out;
+    })()`);
+    check('Caches and network drives are pointed out too', tagged.asks.length === 1 && tagged.asks[0].includes('/cache, /library') && !tagged.asks[0].includes('/data') && tagged.tags.join('|') === 'cache|network drive|', JSON.stringify(tagged));
     const told = await browser.evalJs(`(() => { const r = ${withMedia}; return { ...r, arr: ownOf('stack:arr').exclude, keep: ownOf('container:player') }; })()`);
     check('The answers are kept and not asked for again', told.asks.length === 0 && told.arr.join() === 'sonarr:/tv,radarr:/movies' && told.keep.media_ok && !told.keep.exclude.length && told.rows.includes('skips 2 folders'), JSON.stringify(told));
     if (process.env.DDD_SHOTS) fs.writeFileSync(path.join(process.env.DDD_SHOTS, 'job2.png'), Buffer.from((await browser.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));

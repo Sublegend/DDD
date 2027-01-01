@@ -57,7 +57,7 @@ pub struct Args {
 
 pub fn Args.has(a: Args, flag: str) -> bool { a.given.contains(flag) }
 
-const SETTINGS_SET: str = "--skip-media --keep-media --exclude --include --leave-out --clear-leave-out --quiesce --image"
+const SETTINGS_SET: str = "--skip-media --skip-caches --keep-media --exclude --include --leave-out --clear-leave-out --quiesce --image"
 const SCHEDULE_SET: str = "--id --name --cron --every --schedule --all --skip --keep --keep-daily --keep-weekly --keep-monthly --keep-yearly --changes --full --retries --quiesce --image --offsite --no-offsite --ping-url --enabled --disabled"
 
 /// The options that only one of the forms of a command takes: `ddd settings reset` knows less than `ddd settings set`.
@@ -136,12 +136,12 @@ pub fn parse(args: Vec<str>) -> Args {
         }
         if !knows(a.cmd, flag) {
             a.error = "ddd ${a.cmd} has no option ${flag}"
-            if a.cmd == "schedule" && ["--exclude", "--leave-out", "--skip-media"].to_vec().contains(flag) { a.error = "${a.error}. What to leave out of a stack or container belongs into 'ddd settings set', so that every backup leaves it out" }
+            if a.cmd == "schedule" && ["--exclude", "--leave-out", "--skip-media", "--skip-caches"].to_vec().contains(flag) { a.error = "${a.error}. What to leave out of a stack or container belongs into 'ddd settings set', so that every backup leaves it out" }
             return a
         }
         a.given.push(flag.clone())
         let is_switch = ["--help", "-h", "--json", "--all", "--no-secrets", "--changes", "--no-start", "--replace-folders", "--replace-volumes", "--allow-incomplete", "--overwrite", "--secrets", "--dry-run", "--from-offsite",
-            "--skip-media", "--keep-media", "--clear-leave-out", "--no-wait", "--full", "--offsite", "--no-offsite", "--enabled", "--disabled", "--sizes"].to_vec().contains(flag)
+            "--skip-media", "--skip-caches", "--keep-media", "--clear-leave-out", "--no-wait", "--full", "--offsite", "--no-offsite", "--enabled", "--disabled", "--sizes"].to_vec().contains(flag)
         if is_switch && has_value { a.error = "${flag} takes no value"; return a }
         if !is_switch && !has_value {
             if i >= args.len() { a.error = "${flag} needs a value"; return a }
@@ -299,12 +299,12 @@ fn schedule_mistake(a: Args) -> str {
 
 fn or_none(choice: str) -> str { if choice == "default" { "" } else { choice.clone() } }
 
-/// The settings of a container or stack after `ddd settings set`. `media` are the media mounts that were found on it.
+/// The settings of a container or stack after `ddd settings set`. `found` are the media and cache mounts to leave out.
 /// What the command does not name stays as it is.
-pub fn changed_settings(old: ddd.state.ContainerSettings, a: Args, media: Vec<str>) -> ddd.state.ContainerSettings {
+pub fn changed_settings(old: ddd.state.ContainerSettings, a: Args, found: Vec<str>) -> ddd.state.ContainerSettings {
     let s = old.clone()
     for m in a.include { s.exclude.retain { (x: str) -> bool => !brings_back(s.target, m, x) } }
-    for list in [media.clone(), a.exclude.clone()] { for m in list { if !s.exclude.contains(m) { s.exclude.push(m.clone()) } } }
+    for list in [found.clone(), a.exclude.clone()] { for m in list { if !s.exclude.contains(m) { s.exclude.push(m.clone()) } } }
     if a.has("--clear-leave-out") { s.leave_out = [] }
     for p in a.leave_out { if !s.leave_out.contains(p) { s.leave_out.push(p.clone()) } }
     if a.has("--keep-media") { s.media_ok = true }
@@ -322,20 +322,24 @@ fn brings_back(target: str, asked: str, excluded: str) -> bool {
     kind == "container" && asked == "${name}:${excluded}"
 }
 
-/// The mounts of a target that hold media and are not left out yet, as the settings name them. None when it is not there.
-pub fn media_mounts(snap: ddd.orchestrator.DiscoverySnapshot, target: str, excluded: Vec<str>) -> Option<Vec<str>> {
+/// The mounts of a target that hold media, or caches, and are not left out yet, as the settings name them. None when it
+/// is not there.
+pub fn bulk_mounts(snap: ddd.orchestrator.DiscoverySnapshot, target: str, excluded: Vec<str>, media: bool, caches: bool) -> Option<Vec<str>> {
     let there = containers_of(snap, target)
     if there.is_empty() { return .None }
     let out = Vec.new<str>()
     for c in there {
         for m in c.mount_details {
-            if !m.looks_like_media || ddd.orchestrator.is_excluded(excluded, c.name, m.destination) { continue }
+            if !(media && m.looks_like_media || caches && m.looks_like_cache) || ddd.orchestrator.is_excluded(excluded, c.name, m.destination) { continue }
             let name = if target.starts_with("stack:") { "${c.name}:${m.destination}" } else { m.destination.clone() }
             if !out.contains(name) { out.push(name) }
         }
     }
     .Some(out)
 }
+
+/// What `--skip-media` and `--skip-caches` look for, in words.
+pub fn bulk_words(media: bool, caches: bool) -> str { if media && caches { "media, downloads or caches" } else if media { "media or downloads" } else { "caches" } }
 
 /// A note for each of these mounts that no container of the target has.
 pub fn unknown_mounts(snap: ddd.orchestrator.DiscoverySnapshot, target: str, mounts: Vec<str>) -> Vec<str> {
@@ -417,7 +421,7 @@ pub fn help_text(cmd: str) -> str {
         return "ddd containers [<target>] [--sizes] [--json]\n\nThe stacks and containers that Docker has now, with their state, database, mounts and saved backup settings.\n<target> is stack:<name> or container:<name>, to see only that one.\n\n  --sizes  measure how much each volume and folder holds. Takes a few seconds for each stack or container; a\n           helper container only reads. >= means there is more: counting stopped at a limit\n\n[media] marks a mount that looks like media or downloads, [left out] one that the settings leave out.\nCommands around a backup are shown as ********.${shared}"
     }
     if cmd == "settings" {
-        return "ddd settings [get] [<target>] [--json]\nddd settings set <target> [options] [--json]\nddd settings reset <target> [--json]\n\nHow a stack or container is backed up. Every backup of it follows these settings: jobs, and those started by hand.\n<target> is stack:<name> or container:<name>. `set` changes only what it names; `reset` forgets everything.\n\n  --skip-media           leave out the mounts that look like media or downloads, as `ddd containers` marks them\n  --keep-media           the media is wanted in the backup; the web page stops asking\n  --exclude <mount>      leave out a mount: /path, or container:/path in a stack (can be repeated)\n  --include <mount>      no longer leave it out (can be repeated)\n  --leave-out <pattern>  leave out files and folders in the mounts, as in a .gitignore: cache/, *.log (can be repeated)\n  --clear-leave-out      forget all patterns, before those of this command are added\n  --quiesce <how>        auto, live, pause or stop; default for no wish\n  --image <when>         save the image itself: auto, always or never; default for no wish\n\nExamples:\n  ddd settings set stack:media --skip-media --leave-out cache/\n  ddd settings set container:web --exclude /cache --quiesce stop\n\nCommands around a backup are shown as ********. They are set in the web page or with POST /api/container-settings.${shared}"
+        return "ddd settings [get] [<target>] [--json]\nddd settings set <target> [options] [--json]\nddd settings reset <target> [--json]\n\nHow a stack or container is backed up. Every backup of it follows these settings: jobs, and those started by hand.\n<target> is stack:<name> or container:<name>. `set` changes only what it names; `reset` forgets everything.\n\n  --skip-media           leave out the mounts that look like media or downloads, as `ddd containers` marks them\n  --skip-caches          the same for those that look like caches and temporary files\n  --keep-media           what is there is wanted in the backup; the web page stops asking\n  --exclude <mount>      leave out a mount: /path, or container:/path in a stack (can be repeated)\n  --include <mount>      no longer leave it out (can be repeated)\n  --leave-out <pattern>  leave out files and folders in the mounts, as in a .gitignore: cache/, *.log (can be repeated)\n  --clear-leave-out      forget all patterns, before those of this command are added\n  --quiesce <how>        auto, live, pause or stop; default for no wish\n  --image <when>         save the image itself: auto, always or never; default for no wish\n\nExamples:\n  ddd settings set stack:media --skip-media --leave-out cache/\n  ddd settings set container:web --exclude /cache --quiesce stop\n\nCommands around a backup are shown as ********. They are set in the web page or with POST /api/container-settings.${shared}"
     }
     if cmd == "schedule" {
         return "ddd schedule list [--json]\nddd schedule add | set [options] [<target>...] [--json]\nddd schedule rm <id> [--json]\nddd schedule run <id> [--no-wait] [--json]\n\nScheduled backup jobs. A running DDD takes over a change within seconds; without one it waits for the next start.\n<target> is stack:<name> or container:<name>. `add` and `set` do the same: with the id of a job they change what they\nname, else they make a new job.\n\n  --id <id>              the job to change, or the id of a new one\n  --name <name>          what to call it\n  --cron <expr>          when: 5 fields such as '0 3 * * *', in the time zone of TZ\n  --every <interval>     when: 6h, 30m, daily. The first run begins at once\n  --schedule <expr>      when: either of these\n  --all                  everything, also what is added later\n  --skip <target>        except this one (can be repeated)\n  --keep <n>             the newest n backups of each target (default 7)\n  --keep-daily <n>       also the newest of each of the last n days; the same with --keep-weekly, --keep-monthly, --keep-yearly\n  --changes | --full     only what changed since the last full backup, or all of it (default)\n  --retries <0-5>        how often what failed is tried again (default 2)\n  --quiesce <how>        auto, live, pause or stop; default for that of each container\n  --image <when>         auto, always or never; default for that of each container\n  --no-offsite | --offsite   keep the backups here, or copy them to the offsite storage (default)\n  --ping-url <url>       tell a monitor how each run went; empty for none\n  --disabled | --enabled\n\nThere is no --exclude here: what to leave out of a stack or container belongs into `ddd settings`, so that every backup\nof it, scheduled or not, leaves it out.\n\n`run` starts a job now and waits for its result, also when no DDD server is running.\n  --no-wait              only start it; needs a running server\n\nExamples:\n  ddd schedule add --name Nightly --cron '0 3 * * *' --all --skip stack:media --keep 7 --keep-weekly 4\n  ddd schedule set --id <id> --keep 14\n\nThe address of a monitor is shown as ********.${shared}"
@@ -800,7 +804,11 @@ fn show_container(c: ddd.orchestrator.DiscoveredContainer, all: Vec<ddd.state.Co
     if !c.stack_name.is_empty() { for x in ddd.state.settings_of(all, "stack:${c.stack_name}").exclude { off.push(x.clone()) } }
     for m in c.mount_details {
         let size = size_note(sizes, c.name, m.destination)
-        say("${indent}  ${m.mount_type}  ${printable(m.source)} -> ${printable(m.destination)}${if size.is_empty() { "" } else { "  ${size}" }}${if m.read_only { "  [read-only]" } else { "" }}${if m.looks_like_media { "  [media]" } else { "" }}${if ddd.orchestrator.is_excluded(off, c.name, m.destination) { "  [left out]" } else { "" }}")
+        let far = false
+        for s in sizes { if s.key == "${c.name}:${m.destination}" && s.on_network { far = true } }
+        let tags = ""
+        for t in ddd.golden_record.mount_tags(m, far) { tags = "${tags}  [${t}]" }
+        say("${indent}  ${m.mount_type}  ${printable(m.source)} -> ${printable(m.destination)}${if size.is_empty() { "" } else { "  ${size}" }}${if m.read_only { "  [read-only]" } else { "" }}${tags}${if ddd.orchestrator.is_excluded(off, c.name, m.destination) { "  [left out]" } else { "" }}")
     }
 }
 
@@ -859,24 +867,25 @@ fn settings(a: Args, ctx: ddd.mcp.McpContext) -> u8 needs { std.os.Libc, std.sys
         let before = ddd.state.settings_of(ddd.state.load_container_settings(dir), target)
         let next = ddd.state.ContainerSettings { target: target.clone() }
         if form == "set" {
-            let media: Vec<str> = []
+            let bulk: Vec<str> = []
+            let (media, caches) = (a.has("--skip-media"), a.has("--skip-caches"))
             match look_at_docker(ctx) {
                 .Some(snap) => {
                     let left_out = changed_settings(before, a, []).exclude
-                    match media_mounts(snap, target, left_out) {
+                    match bulk_mounts(snap, target, left_out, media, caches) {
                         .Some(found) => {
-                            if a.has("--skip-media") { if found.is_empty() { notes.push("${target} has no other mounts that look like media or downloads") } else { media = found } }
+                            if media || caches { if found.is_empty() { notes.push("${target} has no other mounts that look like ${bulk_words(media, caches)}") } else { bulk = found } }
                             for n in unknown_mounts(snap, target, a.exclude) { notes.push(n.clone()) }
                         }
                         .None => {
-                            if a.has("--skip-media") { return refuse(a, "There is no ${target} right now, so its media cannot be found. Name the mounts with --exclude") }
+                            if media || caches { return refuse(a, "There is no ${target} right now, so its mounts cannot be found. Name them with --exclude") }
                             notes.push("There is no ${target} right now")
                         }
                     }
                 }
-                .None => { if a.has("--skip-media") { return refuse(a, NO_DOCKER) } }
+                .None => { if media || caches { return refuse(a, NO_DOCKER) } }
             }
-            next = changed_settings(before, a, media)
+            next = changed_settings(before, a, bulk)
             for m in a.include {
                 let ended = false
                 for x in before.exclude { if brings_back(target, m, x) { ended = true } }
