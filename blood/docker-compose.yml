@@ -28,7 +28,8 @@ services:
       # DDD_WEBDAV_USER: "user"
       # DDD_WEBDAV_PASSWORD: "..."
       # Or to another drive, such as a USB disk: mount it at /offsite below. Only one of the three can be used.
-      # Backups on a NAS (see the volume at the end): write nothing unless the drive holds a file .ddd-mount-ok, which you create once:
+      # Backups on a NAS (see the volume at the end) or another drive: write nothing while it is not mounted, also right after an update.
+      # DDD asks for a file .ddd-mount-ok where it cannot tell whether the drive is there:
       # DDD_REQUIRE_MOUNT_MARKER: "1"
       # The web page asks for a password at the first visit. On a server that the internet can reach, set it here instead:
       # DDD_PASSWORD: "..."

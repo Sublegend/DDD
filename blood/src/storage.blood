@@ -145,13 +145,13 @@ pub fn guarded(d: Dirs, off: str, mountinfo: str, strict: bool) -> ddd.docker_ap
         staging_apart: staging_with.is_empty(),
         staging_in_data: staging_with == "data",
         backup_in_data: d.is_split() && !backup_apart,
-        expect_marker: backup_guard && ddd.mount_guard.expects_marker(d.backup, ddd.mount_guard.MEMORY, strict),
+        expect_marker: backup_guard && ddd.mount_guard.expects_marker(d.backup, ddd.mount_guard.MEMORY, strict && !ddd.mount_guard.is_surely_there(mountinfo, d.backup)),
         no_mount: backup_guard && ddd.mount_guard.is_inside_container(mountinfo, d.backup),
-        expect_data_marker: d.is_split() && ddd.mount_guard.expects_marker(d.data, ddd.mount_guard.DATA_MEMORY, strict),
+        expect_data_marker: d.is_split() && ddd.mount_guard.expects_marker(d.data, ddd.mount_guard.DATA_MEMORY, strict && !ddd.mount_guard.is_surely_there(mountinfo, d.data)),
         no_data_mount: d.is_split() && ddd.mount_guard.is_inside_container(mountinfo, d.data),
-        expect_staging_marker: staging_with.is_empty() && ddd.mount_guard.expects_marker(d.staging, ddd.mount_guard.STAGING_MEMORY, strict),
+        expect_staging_marker: staging_with.is_empty() && ddd.mount_guard.expects_marker(d.staging, ddd.mount_guard.STAGING_MEMORY, strict && !ddd.mount_guard.is_surely_there(mountinfo, d.staging)),
         no_staging_mount: staging_with.is_empty() && ddd.mount_guard.is_inside_container(mountinfo, d.staging),
-        expect_offsite_marker: !off.is_empty() && ddd.mount_guard.expects_marker(off, ddd.mount_guard.OFFSITE_MEMORY, strict),
+        expect_offsite_marker: !off.is_empty() && ddd.mount_guard.expects_marker(off, ddd.mount_guard.OFFSITE_MEMORY, strict && !ddd.mount_guard.is_surely_there(mountinfo, off)),
         no_offsite_mount: !off.is_empty() && ddd.mount_guard.is_inside_container(mountinfo, off),
     }
 }

@@ -132,7 +132,7 @@ To go back to an older version after the settings moved, stop DDD, rename `.ddd.
 If `/backups` (or `/data`, `/staging`, `/offsite`) is a bind mount to a NAS or external drive, a missing mount can otherwise silently fill the host's root disk:
 
 - DDD creates a marker file `.ddd-mount-ok` in each mounted folder and refuses to write to a folder whose marker disappears. The dashboard and `/api/health` (`backups_ok: false`) report the missing mount immediately.
-- **Fresh container protection:** A brand-new container does not remember the previous container's folders. Set `DDD_REQUIRE_MOUNT_MARKER=1` and create the marker once on each mounted drive (`touch /mnt/nas/backups/.ddd-mount-ok`) so even a newly created DDD container refuses to write if the drive is unmounted at startup.
+- **Fresh container protection:** A brand-new container does not remember the previous container's folders. Set `DDD_REQUIRE_MOUNT_MARKER=1` so even a newly created DDD container refuses to write if the drive is unmounted at startup. DDD then only marks a folder itself when it can see that it is the right one: a Docker volume, a mounted network drive, or the top folder of a drive. For any other folder, such as `/mnt/usb/ddd`, create the marker once while the drive is mounted (`touch /mnt/usb/ddd/.ddd-mount-ok`). DDD goes on without a restart.
 - If a drive is unmounted *while* DDD is running, DDD itself still sees the old mount namespace while worker backups fail with an explanation — remount the drive and restart DDD.
 
 ### Windows Docker Desktop + NAS (SMB/CIFS)
@@ -159,8 +159,7 @@ volumes:
       o: "username=ddd,password=change-me,vers=3.0,uid=0,gid=0"
 ```
 
-- `DDD_REQUIRE_MOUNT_MARKER` asks for the marker in every mounted folder. Create it once in `ddd-data`: `docker run --rm --volumes-from ddd alpine touch /data/.ddd-mount-ok`.
-- Create the marker once in that NAS folder, e.g. in PowerShell: `New-Item \\192.168.1.10\backups\ddd\.ddd-mount-ok`. Until it exists, DDD writes no backups and reports the missing mount.
+- DDD places its markers in both volumes itself. Docker does not start DDD while the NAS cannot be reached.
 - DDD auto-discovers the volume mounted at `/backups` and passes it to its sister workers, so `DDD_BACKUP_SOURCE` isn't needed.
 - Docker keeps a volume's options once it is created. To change the address or password, remove the DDD container and the volume (`docker volume rm`), then start again; files on the NAS are not touched.
 
@@ -194,7 +193,7 @@ Zero Node/npm build pipeline and zero external CDN assets — embedded directly 
 | `DDD_API_TOKEN` | *(unset)* | Optional full-access Bearer token for REST API and `/mcp` |
 | `DDD_READONLY_TOKEN` | *(unset)* | Optional read-only Bearer token (`403` on mutating REST/MCP calls; also ideal for `/metrics`) |
 | `DDD_ALLOWED_HOSTS` | *(unset)* | Comma-separated hostnames allowed while there is no password |
-| `DDD_REQUIRE_MOUNT_MARKER` | *(unset)* | Set to `1` on network drives so DDD only writes while `.ddd-mount-ok` exists in each mounted folder |
+| `DDD_REQUIRE_MOUNT_MARKER` | *(unset)* | Set to `1` on network drives so a new container does not take the empty folder below an unmounted drive for the right one: DDD only writes while `.ddd-mount-ok` exists in each mounted folder |
 | `DDD_ENCRYPTION_KEY` | *(unset)* | `age` secret key (`AGE-SECRET-KEY-1…`) from `docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen` or `age-keygen`. Multi-line: first key encrypts, all keys decrypt |
 | `DDD_ENCRYPTION_PASSPHRASE` | *(unset)* | Encrypt/decrypt with a passphrase when no key is set; alongside a key it only decrypts |
 | `DDD_ENCRYPTION_KEY_FILE`, `DDD_ENCRYPTION_PASSPHRASE_FILE` | *(unset)* | Read the key or passphrase from a file (e.g., a Docker secret) |

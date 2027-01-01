@@ -29,7 +29,43 @@ fn has_marker(backup_dir: str) -> bool needs { std.sys.Fs } {
 /// Is DDD_REQUIRE_MOUNT_MARKER on?
 pub fn is_on(value: str) -> bool { ["1", "true", "yes", "on"].to_vec().contains(ddd.golden_record.ascii_lower(value.trim())) }
 
-/// Must this folder have the marker? Yes if this container saw it there before, or if the user wants to place it.
+/// File systems that are only seen where a server or a drive is mounted. `9p` and `virtiofs` are not among them: Docker
+/// Desktop shows the computer's own disk that way.
+const REMOTE: [str; 10] = ["cifs", "smb3", "smbfs", "nfs", "nfs4", "ceph", "glusterfs", "fuse.glusterfs", "fuse.sshfs", "fuse.rclone"]
+const ON_DISK: [str; 13] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "exfat", "vfat", "ntfs", "ntfs3", "fuseblk", "fuse.mergerfs"]
+
+/// Can DDD see for itself that this is the right folder, so that nobody has to place the marker? That is so for a network
+/// drive, for the top folder of a drive, and for one of Docker's own volumes, which no drive can be missing from. For a
+/// folder further down, only the user knows. `mountinfo` is that of the own process.
+pub fn is_surely_there(mountinfo: str, dir: str) -> bool {
+    let id = ddd.docker_api.own_id(mountinfo)
+    if id.is_empty() { return false }
+    let want = ddd.posix.plain_path(dir)
+    let (best, disk, root, kind) = ("", "", "", "")
+    let (docker_disk, docker_root) = ("", "")
+    for line in mountinfo.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 5u64 { continue }
+        if f[4u64] == "/etc/hosts" {
+            let parts = f[3u64].split("/containers/${id}/")
+            if parts.len() == 2u64 { docker_disk = f[2u64].clone(); docker_root = parts[0u64].clone() }
+        }
+        let at = ddd.posix.plain_path(std.text.replace(f[4u64], r#"\040"#, " "))
+        // Of two in the same place, the later one covers the other.
+        if !ddd.posix.is_within(want, at) || at.len() < best.len() { continue }
+        let after = line.split(" - ")
+        best = at
+        disk = f[2u64].clone()
+        root = f[3u64].clone()
+        kind = if after.len() < 2u64 { "" } else { after[after.len() - 1u64].split(" ")[0u64].clone() }
+    }
+    if best.is_empty() || best == "/" { return false }
+    if !docker_disk.is_empty() && disk == docker_disk { return root.starts_with("${docker_root}/volumes/") && root.ends_with("/_data") }
+    REMOTE.to_vec().contains(kind) || (root == "/" && ON_DISK.to_vec().contains(kind))
+}
+
+/// Must this folder have the marker? Yes if this container saw it there before, or if a new container must not
+/// take just any folder for the right one.
 pub fn expects_marker(backup_dir: str, memory: str, strict: bool) -> bool needs { std.sys.Fs } {
     if strict { return true }
     (try { std.sys.Fs.read_text(memory)? } catch { _ => "" }) == backup_dir

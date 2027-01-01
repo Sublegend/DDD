@@ -624,6 +624,47 @@ def job(h, r, secs=90):
     return now()
 
 
+def case_marker(h):
+    """With DDD_REQUIRE_MOUNT_MARKER, a new container takes no folder on trust. It marks those that it can tell itself."""
+    strict = ["-e", "DDD_REQUIRE_MOUNT_MARKER=1"]
+    marked = lambda path: h.on(f"test -f {path}/.ddd-mount-ok && echo yes || echo no")
+    cli = lambda *words: h.docker("exec", "ddd", "/ddd", *words, check=False)
+    h.app("note", "note")
+
+    # The folder below a drive that is not mounted
+    h.on("mkdir -p /srv/nas")
+    h.start("-v", "ddd_data:/data", "-v", "/srv/nas:/backups", *strict)
+    r = h.back_up("note")
+    h.check("without the drive there is no backup", not r.get("ok") and "not mounted" in r.get("error", ""), r)
+    h.expect("and nothing is written there", h.on("ls -A /srv/nas"), "")
+    h.expect("a volume of Docker is marked without help", h.docker("run", "--rm", "-v", "ddd_data:/d", "alpine:3.19", "ls", "/d/.ddd-mount-ok"), "/d/.ddd-mount-ok")
+    h.docker("rm", "-fv", "ddd")
+
+    # The same with the drive: its top folder is there, so DDD marks it.
+    h.on("dd if=/dev/zero of=/srv/disk bs=1M count=64 2>/dev/null; mkfs.vfat /srv/disk; mount -t vfat -o loop /srv/disk /srv/nas")
+    h.start("-v", "ddd_data:/data", "-v", "/srv/nas:/backups", *strict)
+    r = h.back_up("note")
+    h.check("with the drive there is one", r.get("ok") and marked("/srv/nas") == "yes", r)
+    h.docker("rm", "-fv", "ddd")
+    h.on("umount /srv/nas")
+    h.start("-v", "ddd_data:/data", "-v", "/srv/nas:/backups", *strict)
+    r = h.back_up("note")
+    h.check("a new container without it notices", not r.get("ok") and h.on("ls -A /srv/nas") == "", r)
+
+    # Everything in one folder that only the user can vouch for. DDD goes on as soon as somebody does.
+    h.on("mkdir -p /srv/all")
+    h.start("-v", "/srv/all:/backups", *strict)
+    h.check("a folder that can be the wrong one waits", not h.back_up("note").get("ok") and h.on("ls -A /srv/all") == "")
+    h.on("touch /srv/all/.ddd-mount-ok")
+    h.api("GET", "/api/containers")  # which loads the jobs
+    said = json.loads(cli("schedule", "add", "--name", "Late", "--cron", "0 3 1 1 *", "--all", "--json"))
+    names = lambda: [s["name"] for s in h.api("GET", "/api/schedules")["schedules"]]
+    h.expect("a job that is added right after that is known", names(), ["Late"])
+    ran = cli("schedule", "run", said.get("id", "") or said.get("schedule", {}).get("id", ""))
+    h.check("and runs without a restart", "not found" not in ran and h.api("GET", "/api/backups")["archives"], ran)
+    h.helpers_gone()
+
+
 def case_split(h):
     """/data, /staging, /backups and /offsite, each on a disk of its own, and what happens when one of them goes away."""
     offsite = lambda: h.api("GET", "/api/offsite")["offsite"]
@@ -780,6 +821,7 @@ CASES = {
     "standalone_mongo": (case_standalone_mongo, ["mongo:7"]),
     "locked_tables": (case_locked_tables, ["mariadb:11"]),
     "split": (case_split, []),
+    "marker": (case_marker, []),
     "upgrade": (case_upgrade, []),
 }
 

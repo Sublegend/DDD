@@ -4010,18 +4010,20 @@ fn scheduler_loop(
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, ddd.crypt.Keys } {
     // What a start catches up on is known only once the folder is there.
     let first_pass = true
-    let (begun, mounted) = (false, false)
+    let begun = false
     while true {
         if begun {
             for _ in 0u64..30u64 {
                 std.sys.Clock.sleep(std.time.seconds(1i64))
-                if mounted { take_handed_over(ctx, st_shared, scheduled) }
+                // Asked each time: any request can have loaded the jobs meanwhile, and a command that nobody answers
+                // changes them on disk, where memory would soon write over it.
+                if data_problem(ctx, st_shared).is_empty() { take_handed_over(ctx, st_shared, scheduled) }
             }
         }
         begun = true
         if is_stopping(st_shared) { return }
         let now_s = ddd.posix.now_epoch_secs()
-        mounted = data_problem(ctx, st_shared).is_empty()
+        let mounted = data_problem(ctx, st_shared).is_empty()
         let (due_items, comp_level) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Vec<ddd.state.ScheduleItem>, u8) =>
             let due = ddd.state.take_due(mut st.schedules, now_s, ctx.zone, first_pass)
             if !due.is_empty() { let _ = st.may_save(ctx.data(), ddd.state.SCHEDULES) && ddd.state.save_schedules(ctx.data(), st.schedules) }
