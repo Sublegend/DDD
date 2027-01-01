@@ -8817,3 +8817,60 @@ test "a_copy_belongs_on_another_drive" {
         assert !ddd.folder_offsite.place_of(c).is_set
     }
 }
+
+test "what Docker Desktop's disk claims is not what the drive has" {
+    let gb: u64 = 1073741824u64
+    let info = "1 0 0:50 / / rw - overlay overlay rw\n2 1 8:64 /data/docker/volumes/v/_data /data rw - ext4 /dev/sde rw\n3 1 8:64 /data/docker/containers/x/hostname /etc/hostname rw - ext4 /dev/sde rw\n4 1 0:60 /b /backups rw - 9p C:\\134 rw\n5 1 0:61 / /nas rw - cifs //nas/b rw\n6 1 8:96 /home/me /wsl rw - ext4 /dev/sdg rw\n"
+    let n = ddd.room.Note { at: 1000u64, drive: "C:", over: 625u64 * gb }
+    for dir in ["/", "/data", "/data/staging"] {
+        let r = ddd.room.judge(917u64 * gb, info, dir, true, n, 1030u64)
+        assert r.sure && r.bytes == 292u64 * gb && r.drive == "C:"
+    }
+    // These say themselves what they have.
+    for dir in ["/backups", "/nas"] { let r = ddd.room.judge(5u64 * gb, info, dir, true, n, 1030u64); assert r.sure && r.bytes == 5u64 * gb && r.drive.is_empty() }
+    // Never a guess: another Linux on Windows, nothing noted, a note that is too old, one from before a restart
+    assert !ddd.room.judge(917u64 * gb, info, "/wsl", true, n, 1030u64).sure
+    assert !ddd.room.judge(917u64 * gb, info, "/data", true, ddd.room.Note {}, 1030u64).sure
+    assert !ddd.room.judge(917u64 * gb, info, "/data", true, n, 9000u64).sure && !ddd.room.judge(917u64 * gb, info, "/data", true, n, 900u64).sure
+    // The drive is the larger one, or has nothing left.
+    assert ddd.room.judge(3u64 * gb, info, "/data", true, ddd.room.Note { at: 1000u64, drive: "C:", over: 0u64 }, 1030u64).bytes == 3u64 * gb
+    assert ddd.room.judge(600u64 * gb, info, "/data", true, n, 1030u64).bytes == 0u64
+    // A computer with Linux has real disks.
+    assert ddd.room.judge(917u64 * gb, info, "/data", false, ddd.room.Note {}, 1030u64).sure
+    assert ddd.room.is_machine("6.18.33.2-microsoft-standard-WSL2") && ddd.room.is_machine("6.10.14-linuxkit") && !ddd.room.is_machine("6.8.0-51-generic")
+    assert ddd.room.too_little(ddd.room.Room { bytes: 209715200u64, sure: true, drive: "C:" }).contains("Drive C: of this computer has only 200 MB left")
+}
+
+test "only helpers that fill a disk are stopped" {
+    assert ddd.room.fills("/ddd worker backup /data/staging/j.json") && ddd.room.fills("/ddd worker unpack /data/staging/j.json")
+    for c in ["/ddd worker restore /data/staging/j.json", "/ddd worker files /j", "/ddd worker verify /j", "/ddd worker room /drives", "/ddd serve"] { assert !ddd.room.fills(c) }
+}
+
+test "the file with Docker Desktop's disk is found, also after somebody moved it" {
+    provide { std.sys.Host, ddd.posix.PosixPerm } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_room")?
+        defer std.r#test.TempDir.close(move dir)?
+        let d = dir.path().clone()
+        let me = "${d}/c/Users/me/AppData"
+        for p in ["${d}/a", "${d}/wsl", "${d}/c/Users/Public", "${me}/Local/Docker/wsl", "${me}/Roaming/Docker"] { std.sys.Fs.make_dir_all(p)? }
+        assert ddd.room.disk_folder(d).is_empty() && ddd.room.run_job(d).drive.is_empty()
+        // An older Docker Desktop, then a newer one
+        std.sys.Fs.make_dir_all("${me}/Local/Docker/wsl/data")?
+        assert ddd.orchestrator.write_file("${me}/Local/Docker/wsl/data/ext4.vhdx", "x")
+        assert ddd.room.disk_folder(d) == "${me}/Local/Docker/wsl/data"
+        std.sys.Fs.make_dir_all("${me}/Local/Docker/wsl/disk")?
+        assert ddd.orchestrator.write_file("${me}/Local/Docker/wsl/disk/docker_data.vhdx", "x")
+        assert ddd.orchestrator.write_file("${me}/Roaming/Docker/settings-store.json", "{\"AutoStart\":true}")
+        assert ddd.room.disk_folder(d) == "${me}/Local/Docker/wsl/disk"
+        let found = ddd.room.run_job(d)
+        assert found.drive == "C:" && found.free > 0u64
+        // Moved: what is left in the usual place does not count, not even while the new one is missing.
+        assert ddd.orchestrator.write_file("${me}/Roaming/Docker/settings-store.json", "{\"CustomWslDistroDir\":\"D:\\\\Big\\\\Docker\"}")
+        assert ddd.room.disk_folder(d).is_empty()
+        std.sys.Fs.make_dir_all("${d}/d/Big/Docker/DockerDesktopWSL/disk")?
+        assert ddd.orchestrator.write_file("${d}/d/Big/Docker/DockerDesktopWSL/disk/docker_data.vhdx", "x")
+        assert ddd.room.disk_folder(d) == "${d}/d/Big/Docker/DockerDesktopWSL/disk" && ddd.room.run_job(d).drive == "D:"
+        assert ddd.orchestrator.write_file("${me}/Roaming/Docker/settings-store.json", "{\"CustomWslDistroDir\":\"\\\\\\\\nas\\\\docker\"}")
+        assert ddd.room.disk_folder(d).is_empty()
+    }
+}

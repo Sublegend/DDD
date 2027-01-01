@@ -314,7 +314,7 @@ vol=$(docker volume inspect -f '{{.Mountpoint}}' rollback_vol)
 n=0
 while [ $n -lt 1000 ]; do
   if ls -d "$vol"/.ddd-previous-* >/dev/null 2>&1 && [ -e "$vol/pack.bin" ]; then
-    pkill -STOP -f '[d]dd worker restore'; w=$(worker_ids) && docker kill -s KILL $w >/dev/null && echo killed
+    pkill -STOP -f '[d]dd worker (restore|unpack)'; w=$(worker_ids) && docker kill -s KILL $w >/dev/null && echo killed
     exit 0
   fi
   n=$((n+1)); sleep 0.01
@@ -349,7 +349,7 @@ vol=$(docker volume inspect -f '{{.Mountpoint}}' cut_vol)
 n=0
 while [ $n -lt 1000 ]; do
   if ls -d "$vol"/.ddd-previous-* >/dev/null 2>&1 && [ -e "$vol/pack.bin" ]; then
-    pkill -STOP -f '[d]dd worker restore'; w=$(worker_ids) && docker kill -s KILL ddd $w >/dev/null && echo killed
+    pkill -STOP -f '[d]dd worker (restore|unpack)'; w=$(worker_ids) && docker kill -s KILL ddd $w >/dev/null && echo killed
     exit 0
   fi
   n=$((n+1)); sleep 0.01
@@ -420,7 +420,7 @@ echo never-unpacking
 vol=$(docker volume inspect -f '{{.Mountpoint}}' cut_vol)
 n=0
 while [ $n -lt 2000 ]; do
-  if ls -d "$vol"/.ddd-trash-* >/dev/null 2>&1; then pkill -STOP -f '[d]dd worker restore'; w=$(worker_ids) && docker kill -s KILL $w >/dev/null && echo killed; exit 0; fi
+  if ls -d "$vol"/.ddd-trash-* >/dev/null 2>&1; then pkill -STOP -f '[d]dd worker (restore|unpack)'; w=$(worker_ids) && docker kill -s KILL $w >/dev/null && echo killed; exit 0; fi
   n=$((n+1)); sleep 0.01
 done
 echo never
@@ -464,7 +464,7 @@ def chaos_single_file():
 n=0
 while [ $n -lt 1000 ]; do
   w=$(docker ps -q -f name=ddd-worker-rs-)
-  if [ -n "$w" ] && [ "$(cat /srv/one/app.conf 2>/dev/null)" = v1 ]; then pkill -STOP -f '[d]dd worker restore'; docker kill -s KILL WHO $w >/dev/null && echo killed; exit 0; fi
+  if [ -n "$w" ] && [ "$(cat /srv/one/app.conf 2>/dev/null)" = v1 ]; then pkill -STOP -f '[d]dd worker (restore|unpack)'; docker kill -s KILL WHO $w >/dev/null && echo killed; exit 0; fi
   n=$((n+1)); sleep 0.01
 done
 echo never
@@ -549,7 +549,7 @@ echo never
     dind("load", "-i", "/tmp/own.tar")
 
     jid = begin()
-    hit = unpacking("pkill -STOP -f '[d]dd worker restore'; w=$(worker_ids) && docker kill -s KILL $w >/dev/null")
+    hit = unpacking("pkill -STOP -f '[d]dd worker (restore|unpack)'; w=$(worker_ids) && docker kill -s KILL $w >/dev/null")
     r = result(jid)
     check("a service that cannot be unpacked puts the whole stack back", hit == "hit" and r["undone"] and "duo-web" in r["error"] and as_before(), (hit, r.get("error"), files(), here()))
     check("also the database that was loaded before it", rows() == "v2")
@@ -561,7 +561,7 @@ echo never
     check("so does a container that cannot be created", hit == "hit" and r["undone"] and "duo-tail" in r["error"] and as_before(), (hit, r.get("error"), files(), here()))
 
     begin()
-    hit = unpacking("pkill -STOP -f '[d]dd worker restore'; w=$(worker_ids) && docker kill -s KILL ddd $w >/dev/null")
+    hit = unpacking("pkill -STOP -f '[d]dd worker (restore|unpack)'; w=$(worker_ids) && docker kill -s KILL ddd $w >/dev/null")
     dind("start", "ddd")
     healthy()
     check("when DDD dies, its next start puts the whole stack back", hit == "hit" and as_before(), (hit, files(), here()))
@@ -670,7 +670,7 @@ def chaos_nested_undone():
 vol=$(docker volume inspect -f '{{.Mountpoint}}' fold_tail); n=0
 while [ $n -lt 4000 ]; do
   if [ -e "$vol/big" ] && ls -d "$vol"/.ddd-previous-* >/dev/null 2>&1; then
-    pkill -STOP -f '[d]dd worker restore'; BEFORE w=$(worker_ids) && docker kill -s KILL $w >/dev/null && echo hit; exit 0
+    pkill -STOP -f '[d]dd worker (restore|unpack)'; BEFORE w=$(worker_ids) && docker kill -s KILL $w >/dev/null && echo hit; exit 0
   fi
   n=$((n+1)); sleep 0.01
 done
@@ -737,9 +737,9 @@ echo never
     dind("rm", "-f", "side-app")
     half_way = """vol=$(docker volume inspect -f '{{.Mountpoint}}' side_vol); [ -e "$vol/big" ] && ls -d "$vol"/.ddd-previous-* >/dev/null 2>&1"""
     beside("restore", made["archive_name"], "--mode", "direct")
-    hit = restart_while("restore", half_way)
+    hit = restart_while("(restore|unpack)", half_way)
     check("neither does it stop a restore", hit == "hit" and dind("ps", "-q", "-f", "name=ddd-worker-rs-"), hit)
-    on_host("pkill", "-CONT", "-f", "[d]dd worker restore")
+    on_host("pkill", "-CONT", "-f", "[d]dd worker (restore|unpack)")
     code = dind("wait", "side-ddd")
     check("which brings everything back", code == "0" and dind("exec", "side-app", "sh", "-c", "cat /data/v; ls -A /data").split() == ["v1", "big", "v"], (code, dind("logs", "side-ddd")))
 
@@ -747,7 +747,7 @@ echo never
     dind("exec", "side-app", "sh", "-c", "echo v2 > /data/v; rm /data/big")
     dind("rm", "-f", "side-app")
     beside("restore", made["archive_name"], "--mode", "direct")
-    hit = restart_while("restore", half_way)
+    hit = restart_while("(restore|unpack)", half_way)
     # Not with a container: DDD puts nothing back into a volume that one uses.
     look = lambda: on_host("sh", "-c", "cd $(docker volume inspect -f '{{.Mountpoint}}' side_vol); cat v; ls -A", check=False).split()
     check("the restore is cut off half way", hit == "hit" and "big" in look(), (hit, look()))

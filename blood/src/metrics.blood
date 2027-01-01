@@ -70,7 +70,7 @@ pub fn page(f: Facts) -> str {
     }
     if !f.disks.is_empty() {
         family(mut b, "ddd_disk_free_bytes", "gauge", "Free space on each disk that DDD uses, and which of its folders are there.")
-        for d in f.disks { line(mut b, "ddd_disk_free_bytes", [("folders", std.text.join(d.folders, ","))], d.free_bytes) }
+        for d in f.disks { if d.room.sure { line(mut b, "ddd_disk_free_bytes", [("folders", std.text.join(d.folders, ","))], d.room.bytes) } }
     }
     one(mut b, "ddd_encryption_enabled", "1 when new backups are encrypted.", bit(f.encrypted))
 

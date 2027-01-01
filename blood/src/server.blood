@@ -581,9 +581,10 @@ fn handle_archive_upload(
         send_json(fd, 409u64, "Conflict", "{\"ok\":false,\"error\":\"An archive with this name is already here. Delete it first, or rename the file.\"}")
         return false
     }
-    let full = upload_room(ddd.posix.free_bytes(ctx.backup_dir), content_len)
+    ddd.room.refresh(ctx.sock_path, ctx.self_cfg, 10u64)
+    let full = upload_room(ddd.room.free(ctx.backup_dir), content_len)
     let staging = ctx.dirs().staging
-    if full.is_empty() && staging != ctx.backup_dir { full = upload_room(ddd.posix.free_bytes(staging), content_len) }
+    if full.is_empty() && staging != ctx.backup_dir { full = upload_room(ddd.room.free(staging), content_len) }
     if !full.is_empty() {
         send_json(fd, 507u64, "Insufficient Storage", "{\"ok\":false,\"error\":\"${full}\"}")
         return false
@@ -984,7 +985,7 @@ fn outbox_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mute
 
 /// Why nothing that DDD knows can be saved now; empty when it can. Once the folder is there after a start without it, what
 /// is kept in it is loaded first, so that nothing of it is overwritten, and what was cut off is put right.
-fn data_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> str needs { std.os.Libc, ddd.crypt.Keys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+fn data_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> str needs { ddd.posix.PosixPerm, std.os.Libc, ddd.crypt.Keys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let bad = ddd.mount_guard.data_problem(ctx.self_cfg)
     if !bad.is_empty() { return bad }
     std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str =>
@@ -995,7 +996,7 @@ fn data_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mut
 }
 
 /// Why no backup can be made or restored now; empty when it can.
-fn folder_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> str needs { std.os.Libc, ddd.crypt.Keys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+fn folder_problem(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) -> str needs { ddd.posix.PosixPerm, std.os.Libc, ddd.crypt.Keys, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let bad = data_problem(ctx, st_shared)
     if bad.is_empty() { bad = ddd.mount_guard.problem(ctx.self_cfg) }
     if !bad.is_empty() { return bad }
@@ -1021,7 +1022,7 @@ pub fn make_folders(self_cfg: ddd.docker_api.SelfMountConfig) needs { std.sys.Fs
 
 /// What a start does with its folders, as soon as they are there. Returns why it could not. Then nothing was loaded, and
 /// nothing may be saved.
-fn begin(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.storage.Dirs, auth: ddd.auth.AuthConfig, mut st: ddd.state.AppState) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
+fn begin(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.storage.Dirs, auth: ddd.auth.AuthConfig, mut st: ddd.state.AppState) -> str needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
     make_folders(self_cfg)
     let away = !ddd.mount_guard.problem(self_cfg).is_empty()
     let said = Vec.new<str>()
@@ -1047,7 +1048,7 @@ fn begin(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.sto
 
 /// Load what DDD knows, and put right what was cut off. A command in another container, or another DDD, can be at work.
 /// Then what looks cut off may be theirs, and `make_up_for` puts it right when they are done.
-fn recover(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.storage.Dirs, mut st: ddd.state.AppState) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
+fn recover(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: ddd.storage.Dirs, mut st: ddd.state.AppState) needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
     let old = ddd.docker_api.unfinished_in(dirs)
     let (alone, work) = ddd.restore.turn_if_free(dirs.data, "work")
     let done: Option<Vec<(str, bool, str, str)>> = if alone { put_right(sock_path, self_cfg, dirs.data, old) } else { .None }
@@ -1115,15 +1116,9 @@ pub fn storage_json(ctx: ServerContext) -> str needs { std.sys.Fs, ddd.posix.Pos
         b.push_str("\"${name}_dir\":${jstr(dir)},\"${name}_mount_source\":${jstr(source)},\"${name}_ok\":${if bad.is_empty() { "true" } else { "false" }},\"${name}_problem\":${jstr(bad)},")
     }
     if folders.len() < 4u64 { b.push_str("\"offsite_dir\":\"\",\"offsite_mount_source\":\"\",\"offsite_ok\":true,\"offsite_problem\":\"\",") }
-    b.push_str("\"disks\":[")
-    let first = true
-    for d in disks_now(folders) {
-        if !first { b.push_str(",") }
-        first = false
-        b.push_str("{\"folders\":${std.json.encode(d.folders)},\"free_bytes\":${d.free_bytes}}")
-    }
+    b.push_str("\"disks\":${ddd.storage.disks_json(disks_now(folders))}")
     let left = ddd.storage.leftovers(ctx.dirs())
-    b.push_str("],\"split\":${if ctx.dirs().is_split() { "true" } else { "false" }},\"leftovers\":{\"count\":${left.count},\"bytes\":${left.bytes}}")
+    b.push_str(",\"split\":${if ctx.dirs().is_split() { "true" } else { "false" }},\"leftovers\":{\"count\":${left.count},\"bytes\":${left.bytes}}")
     try { b.to_str()? } catch { _ => "" }
 }
 
@@ -1135,7 +1130,7 @@ pub fn changes_only_data(path: str) -> bool {
 
 /// Undo or finish what was cut off, while nobody else works in the backup folder. Returns lines for the audit log. None:
 /// a worker of someone else is still there, and has the volumes in use, so this has to be done again a little later.
-fn put_right(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, data_dir: str, old: Vec<str>) -> Option<Vec<(str, bool, str, str)>> needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
+fn put_right(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, data_dir: str, old: Vec<str>) -> Option<Vec<(str, bool, str, str)>> needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
     let said = Vec.new<(str, bool, str, str)>()
     let .Some(ended) = end_restores(sock_path, self_cfg, data_dir, old) else { return .None }
     // One small file for each container there ever was. Who uses one of them holds the lock on the whole folder as well.
@@ -1147,7 +1142,7 @@ fn put_right(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, data_dir:
 }
 
 /// The part of it that is about restores.
-fn end_restores(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, data_dir: str, old: Vec<str>) -> Option<Vec<(str, bool, str, str)>> needs { std.os.Libc, std.sys.Fs, std.sys.Net, ddd.crypt.Keys } {
+fn end_restores(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, data_dir: str, old: Vec<str>) -> Option<Vec<(str, bool, str, str)>> needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Fs, std.sys.Net, ddd.crypt.Keys } {
     // A command that was killed leaves its worker running. That one still writes, and has the volumes in use.
     // Without an id of its own, DDD cannot tell its other workers from left-overs, and waits until all have ended.
     if !self_cfg.self_container_id.is_empty() { let _ = ddd.docker_api.cleanup_orphans(sock_path, "") }
@@ -1180,7 +1175,7 @@ pub fn new_lines(said: Vec<(str, bool, str, str)>, mut before: Vec<str>) -> Vec<
 
 /// What a start had to put off, as soon as nobody works in the backup folder any more. The same for a restore that was
 /// cut off while DDD ran, such as one of a command: the sooner it is undone, the less anyone has built on it.
-fn catch_up(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
+fn catch_up(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, ddd.crypt.Keys } {
     let now_s = ddd.posix.now_epoch_secs()
     let (waiting, due) = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (Option<Vec<str>>, bool) =>
         // The clock can be set back.
@@ -1209,7 +1204,7 @@ fn catch_up(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<d
     ddd.restore.end_turn(work)
 }
 
-fn current_problems(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, now_s: u64) -> Vec<str> needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ddd.crypt.Keys } {
+fn current_problems(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, now_s: u64) -> Vec<str> needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ddd.crypt.Keys } {
     let lost = data_problem(ctx, st_shared)
     if !lost.is_empty() { return [lost].to_vec() }
     let bad = folder_problem(ctx, st_shared)
@@ -1229,7 +1224,7 @@ fn current_problems(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync
 }
 
 /// What is wrong, and what is still open after setting DDD up.
-fn checkup(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, login: str, now_s: u64) -> Vec<ddd.checkup.Point> needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ddd.crypt.Keys } {
+fn checkup(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, login: str, now_s: u64) -> Vec<ddd.checkup.Point> needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, ddd.crypt.Keys } {
     let wrong = current_problems(ctx, st_shared, now_s)
     let items = if folder_problem(ctx, st_shared).is_empty() { archives(ctx, st_shared) } else { [] }
     let snap: Option<ddd.orchestrator.DiscoverySnapshot> = try { .Some(ddd.orchestrator.discover_containers(ctx.sock_path, ctx.self_cfg)?) } catch { _ => .None }
@@ -1467,7 +1462,7 @@ fn upload_goes_on(st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppSt
 }
 
 /// Copies every archive to the offsite storage, one request after the other, and tells the user when that does not work.
-fn offsite_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, std.sys.Random, ddd.crypt.Keys } {
+fn offsite_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, std.sys.Random, ddd.crypt.Keys } {
     if !ctx.place.usable() { return }
     let loaded = false
     let idle = false
@@ -1590,7 +1585,7 @@ fn config_now(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex
 
 /// Keeps a copy of the jobs and settings next to the archives, so that these are of use without the data folder. The save
 /// itself never waits for it: a network drive can hang.
-fn mirror_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.crypt.Keys } {
+fn mirror_loop(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.crypt.Keys } {
     if !ctx.dirs().is_split() { return }
     let last = ""
     while true {
@@ -1694,6 +1689,7 @@ fn run_fetch(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<
     state_update_job(st_shared, shown.clone(), "job_update", "Bringing back ${name}…", now_s)
     let last: u64 = 0u64
     let unmounted = folder_problem(ctx, st_shared)
+    if unmounted.is_empty() { unmounted = ddd.room.problem_now(ctx.sock_path, ctx.self_cfg, ddd.room.of_backup(ctx.self_cfg)) }
     let (got, err): (Vec<str>, str) = if !unmounted.is_empty() { ([], unmounted) } else { ddd.offsite.bring_back(ctx.place, ctx.dirs(), name, { (done: u64, all: u64) -> bool => fetch_goes_on(ctx, st_shared, shown, if all == 0u64 { 0u64 } else { done * 100u64 / all }, mut last) }) }
     ddd.orchestrator.clear_cancel(ctx.data(), job_id)
     state_archives_changed(st_shared)
@@ -1723,7 +1719,8 @@ fn run_move(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<d
     let moved = Vec.new<str>()
     let skipped = Vec.new<str>()
     let before: u64 = 0u64
-    let free = if why.is_empty() { ddd.tar_gzip.no_room(ddd.posix.free_bytes(dirs.backup), left.bytes) } else { "" }
+    ddd.room.refresh(ctx.sock_path, ctx.self_cfg, 10u64)
+    let free = if why.is_empty() { ddd.tar_gzip.no_room(ddd.room.free(dirs.backup), left.bytes) } else { "" }
     if !free.is_empty() { why = free }
     for i in 0u64..left.names.len() {
         if !why.is_empty() { break }
@@ -1766,6 +1763,7 @@ fn run_unpack(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex
     let work = ddd.restore.begin_work(ctx.data())
     defer ddd.restore.end_turn(work)
     let unmounted = folder_problem(ctx, st_shared)
+    if unmounted.is_empty() { unmounted = ddd.room.problem_now(ctx.sock_path, ctx.self_cfg, ddd.room.of_backup(ctx.self_cfg)) }
     let done: Result<Vec<ddd.sets.Part>, str> = if !unmounted.is_empty() { .Err(unmounted) } else { ddd.sets.unpack(ctx.dirs(), name, { (n: u64, all: u64) -> bool => fetch_goes_on(ctx, st_shared, shown, if all == 0u64 { 0u64 } else { n * 100u64 / all }, mut last) }) }
     ddd.orchestrator.clear_cancel(ctx.data(), job_id)
     state_archives_changed(st_shared)
@@ -2357,7 +2355,9 @@ fn metrics_page(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mut
     let left = if ctx.place.usable() { ddd.offsite.waiting(items, m, at_home) } else { [] }
     let bytes: u64 = 0u64
     for it in left { bytes = bytes + it.size_bytes }
-    let free: Option<u64> = if mounted { ddd.posix.free_bytes(ctx.backup_dir) } else { .None }
+    ddd.room.refresh(ctx.sock_path, ctx.self_cfg, 600u64)
+    let free: Option<u64> = .None
+    if mounted { if ddd.room.look(ctx.backup_dir) is .Some(r) { if r.sure { free = .Some(r.bytes) } } }
     let folders = folders_now(ctx)
     let disks = disks_now(folders)
     let there = Vec.new<(str, bool)>()
@@ -2432,7 +2432,7 @@ fn yes_no(b: bool) -> str { if b { "true" } else { "false" } }
 fn choose_password(
     fd: std.os.Fd, ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, req: HttpRequest,
     auth: ddd.auth.AuthConfig, role: ddd.auth.AuthRole, peer_ip: str, now_s: u64,
-) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.crypt.Keys } {
+) needs { ddd.posix.PosixPerm, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, ddd.crypt.Keys } {
     if !auth.unclaimed && role == ddd.auth.AuthRole.Denied { refuse(fd, 401u64, "Unauthorized", "Authentication required"); return }
     if role == ddd.auth.AuthRole.ReadOnly { refuse(fd, 403u64, "Forbidden", "Read-only token cannot perform mutating operations"); return }
     if !auth.from_page { refuse(fd, 409u64, "Conflict", if auth.off { "DDD_AUTH=off turns the login off. Remove it and restart DDD to choose a password here" } else { "The password is set by DDD_PASSWORD. Change it there and restart DDD" }); return }
@@ -2595,6 +2595,8 @@ fn handle_connection(
         return .None
     }
     if req.method == "GET" && (req.path == "/api/health" || req.path == "/api/status") {
+        // Docker asks every half a minute whether DDD answers, and needs no numbers.
+        if query_param(req.query, "quick").is_empty() { ddd.room.refresh(ctx.sock_path, ctx.self_cfg, 60u64) }
         let b = std.bytes.Bytes.with_capacity(512u64)
         b.push_str("{\"ok\":true,\"version\":\"${ddd.version.VERSION}\",\"docker_version\":")
         push_jstr(mut b, ctx.self_cfg.docker_version)
@@ -4027,7 +4029,7 @@ fn scheduler_loop(
     ctx: ServerContext,
     st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>,
     scheduled: std.sync.Channel<JobWork>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, ddd.crypt.Keys } {
+) needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Dns, ddd.crypt.Keys } {
     // What a start catches up on is known only once the folder is there.
     let first_pass = true
     let begun = false
@@ -4105,6 +4107,16 @@ fn make_up_for(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mute
     while true {
         make_up_once(ctx, st_shared, mut todo)
         std.sys.Clock.sleep(std.time.seconds(2i64))
+    }
+}
+
+/// Only Docker Desktop on Windows needs this, see `room`.
+fn watch_room(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if !ctx.self_cfg.windows { return }
+    ddd.room.refresh(ctx.sock_path, ctx.self_cfg, 0u64)
+    while !is_stopping(st_shared) {
+        std.sys.Clock.sleep(std.time.seconds(3i64))
+        ddd.room.watch(ctx.sock_path, ctx.self_cfg)
     }
 }
 
@@ -4215,7 +4227,7 @@ fn wait_for_end(signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys
 
 /// Docker waits ten seconds before it kills. In that time a backup can let go of its container and clean up after itself.
 /// A restore cannot be cancelled: it gets the time that is left, and what then remains is mended at the next start.
-fn stop_jobs(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { std.os.Libc, ddd.crypt.Keys, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn stop_jobs(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>) needs { ddd.posix.PosixPerm, std.os.Libc, ddd.crypt.Keys, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("DDD is stopping\n").view_of())? } catch { _ => () }
     let running = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Vec<(str, str)> =>
         st.stopping = true
@@ -4336,6 +4348,7 @@ pub fn run_server(
         bg_tasks.push(fork { outbox_loop(ctx, st_shared) })
         bg_tasks.push(fork { offsite_loop(ctx, st_shared) })
         bg_tasks.push(fork { look_after(ctx, st_shared) })
+        bg_tasks.push(fork { watch_room(ctx, st_shared) })
 
         bg_tasks.push(fork { accept_loop(listener, new_ch) })
 

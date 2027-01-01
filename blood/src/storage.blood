@@ -357,7 +357,7 @@ pub fn tidy_layout(d: Dirs) -> u64 needs { std.os.Libc, std.sys.Fs } {
 /// Free space for each disk that holds one or more of these folders, which are given as (name, path).
 pub struct Disk {
     folders: Vec<str>,
-    free_bytes: u64,
+    room: ddd.room.Room,
 }
 
 pub fn disks(places: Vec<(str, str)>) -> Vec<Disk> needs { std.sys.Fs, ddd.posix.PosixPerm } {
@@ -369,11 +369,17 @@ pub fn disks(places: Vec<(str, str)>) -> Vec<Disk> needs { std.sys.Fs, ddd.posix
         let at: Option<u64> = .None
         for i in 0u64..known.len() { if known[i] == dev { at = .Some(i) } }
         if at is .Some(i) { out[i].folders.push(what.clone()); continue }
-        let .Some(free) = ddd.posix.free_bytes(dir) else { continue }
+        let .Some(room) = ddd.room.look(dir) else { continue }
         known.push(dev)
-        out.push(Disk { folders: [what.clone()].to_vec(), free_bytes: free })
+        out.push(Disk { folders: [what.clone()].to_vec(), room: room })
     }
     out
+}
+
+pub fn disks_json(all: Vec<Disk>) -> str {
+    let out = Vec.new<str>()
+    for d in all { out.push("{\"folders\":${std.json.encode(d.folders)},\"free_bytes\":${if d.room.sure { "${d.room.bytes}" } else { "null" }},\"drive\":${std.json.encode(d.room.drive)}}") }
+    "[${std.text.join(out, ",")}]"
 }
 
 /// The archives of a folder, remembered for a minute: a network drive takes its time to list them.

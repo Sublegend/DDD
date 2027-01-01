@@ -1,0 +1,212 @@
+namespace ddd.room;
+
+// How much can still be written. Docker Desktop keeps all volumes in one file on a drive of the computer. That file may
+// grow to 1 TB, and every volume reports all of that as free, however little the drive has left. Only a container that
+// sees the drive can tell. What it found is noted in DDD's own container, for the server and for commands.
+
+const NOTE: str = "/.ddd-docker-disk"
+/// Docker Desktop shows the drives of Windows here.
+const DRIVES: str = "/run/desktop/mnt/host"
+/// With less than this on the drive, nothing big is begun, and what runs is stopped: a full drive stops all of Docker.
+const TOO_LITTLE: u64 = 536870912u64
+/// An older note says nothing any more.
+const OLD_S: u64 = 3600u64
+
+/// What the drive had. Until somebody looks again, what Docker writes counts against both, so the difference stays.
+@derive(std.Json)
+pub struct Note {
+    at: u64 = 0u64,    // when, by `uptime`
+    drive: str = "",   // such as "C:"; empty when it was not found
+    over: u64 = 0u64,  // how much more Docker's disk claims to have than the drive has
+}
+
+pub struct Room {
+    bytes: u64,
+    sure: bool,  // false: only what Docker claims, so there may be far less
+    drive: str,  // the drive of the computer that holds Docker's disk, empty when the folder is on a disk of its own
+}
+
+/// Does Linux run in a virtual machine here, whose disk is a file on the real computer?
+pub fn is_machine(release: str) -> bool {
+    let r = ddd.golden_record.ascii_lower(release)
+    r.contains("microsoft") || r.contains("linuxkit") || r.contains("orbstack")
+}
+
+/// `mountinfo` is that of a process that sees the folder; `free` is what the disk claims.
+pub fn judge(free: u64, mountinfo: str, dir: str, machine: bool, n: Note, now_s: u64) -> Room {
+    let (kind, disk) = ddd.mount_guard.disk_of(mountinfo, dir)
+    // Drives of Windows, folders of a Mac and network drives say what they really have.
+    if !machine || !(kind == "overlay" || ddd.mount_guard.is_on_disk(kind)) { return Room { bytes: free, sure: true, drive: "" } }
+    // Docker puts this file into every container, from its own disk. Another Linux on Windows has a disk of its own.
+    let docker = ddd.mount_guard.disk_of(mountinfo, "/etc/hostname").1
+    if n.drive.is_empty() || age(n, now_s) > OLD_S || !(kind == "overlay" || disk == docker) { return Room { bytes: free, sure: false, drive: "" } }
+    Room { bytes: if free > n.over { free - n.over } else { 0u64 }, sure: true, drive: n.drive.clone() }
+}
+
+/// Seconds since the computer started, the same for every process. Nobody can set this clock.
+fn uptime() -> u64 { std.perf.now_ns() / 1000000000u64 }
+
+/// After a restart of the computer an old note can seem to come from later.
+fn age(n: Note, now_s: u64) -> u64 { if n.at == 0u64 || now_s < n.at { 18446744073709551615u64 } else { now_s - n.at } }
+
+fn read_note() -> Note needs { std.sys.Fs } {
+    try { std.json.decode<Note>(std.sys.Fs.read_text(NOTE)?)? } catch { _ => Note {} }
+}
+
+pub fn look(dir: str) -> Option<Room> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let .Some(free) = ddd.posix.free_bytes(dir) else { return .None }
+    let machine = is_machine(try { std.sys.Fs.read_text("/proc/sys/kernel/osrelease")? } catch { _ => "" })
+    if !machine { return .Some(Room { bytes: free, sure: true, drive: "" }) }
+    .Some(judge(free, try { std.sys.Fs.read_text("/proc/self/mountinfo")? } catch { _ => "" }, dir, machine, read_note(), uptime()))
+}
+
+/// At most this much can be written to the disk that holds `dir`.
+pub fn free(dir: str) -> Option<u64> needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    match look(dir) { .Some(r) => .Some(r.bytes), .None => .None }
+}
+
+/// Look again when the last look is older than this many seconds.
+pub fn refresh(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, older_than: u64) needs { std.sys.Net, std.sys.Fs, ddd.posix.PosixPerm } {
+    if !self_cfg.windows { return }
+    let old = read_note()
+    let now_s = uptime()
+    if age(old, now_s) <= older_than { return }
+    // Others who ask meanwhile take what is known, so a slow drive holds up only one of them.
+    keep(Note { at: now_s, drive: if age(old, now_s) > OLD_S { "" } else { old.drive.clone() }, over: old.over })
+    let found = ask(sock_path, self_cfg)
+    let n = Note { at: uptime(), drive: found.drive.clone() }
+    // The container's own files are on Docker's disk too.
+    let .Some(claimed) = ddd.posix.free_bytes("/") else { return }
+    if claimed > found.free { n.over = claimed - found.free }
+    keep(n)
+}
+
+/// Others read it at any moment.
+fn keep(n: Note) needs { std.sys.Fs } {
+    if ddd.orchestrator.write_file("${NOTE}.tmp", std.json.encode(n)) { let _ = try { std.sys.Fs.rename("${NOTE}.tmp", NOTE)? } catch { std.sys.IoError { .. } => () } }
+}
+
+/// Why nothing big should be written to these folders, empty when it can be.
+pub fn problem(dirs: Vec<str>) -> str needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    for d in dirs { if look(d) is .Some(r) { if r.sure && !r.drive.is_empty() && r.bytes < TOO_LITTLE { return too_little(r) } } }
+    ""
+}
+
+pub fn too_little(r: Room) -> str {
+    "Drive ${r.drive} of this computer has only ${r.bytes / 1048576u64} MB left, and Docker keeps its volumes there. Free some space on ${r.drive} first"
+}
+
+/// The same before something begins, with a fresh look at the drive.
+pub fn problem_now(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig, dirs: Vec<str>) -> str needs { std.sys.Net, std.sys.Fs, ddd.posix.PosixPerm } {
+    refresh(sock_path, self_cfg, 10u64)
+    problem(dirs)
+}
+
+/// The folders that a backup writes to.
+pub fn of_backup(self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<str> { [self_cfg.staging(), self_cfg.backup_dir.clone()].to_vec() }
+
+/// The helpers that are filling a disk right now. One that only puts something back or in its place is not among them.
+fn writers(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig) -> Vec<str> needs { std.sys.Net } {
+    let out = Vec.new<str>()
+    let filter = ddd.docker_api.url_encode_segment("{\"label\":[\"ddd.worker=true\",\"${ddd.docker_api.OWNER_LABEL}=${self_cfg.self_container_id}\"]}")
+    let list = try { ddd.docker_api.get_json(sock_path, "/containers/json?filters=${filter}")? } catch { _ => return out }
+    for i in 0u64..list.len() {
+        if list.at_view(i) is .Some(c) { if fills(ddd.orchestrator.get_jstr(c, "Command")) { out.push(ddd.orchestrator.get_jstr(c, "Id")) } }
+    }
+    out
+}
+
+pub fn fills(command: str) -> bool { command.contains("worker backup ") || command.contains("worker unpack ") }
+
+/// Called every few seconds. While a backup or a restore runs, other programs can fill the drive as well.
+pub fn watch(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig) needs { std.sys.Net, std.sys.Fs, ddd.posix.PosixPerm } {
+    let low = !problem(["/"].to_vec()).is_empty()
+    if !low && age(read_note(), uptime()) < 60u64 { return }
+    let at_work = writers(sock_path, self_cfg)
+    if at_work.is_empty() { return }
+    refresh(sock_path, self_cfg, if low { 2u64 } else { 59u64 })
+    if problem(["/"].to_vec()).is_empty() { return }
+    // Whoever waits for the helper asks `problem` why it was stopped, and cleans up as after any other.
+    for id in at_work { let _ = ddd.docker_api.post_checked(sock_path, "/containers/${id}/kill", "") }
+}
+
+// ------------------------------------------------------------ in a helper that sees the drives
+
+@derive(std.Json)
+pub struct Found {
+    drive: str = "",
+    free: u64 = 0u64,
+}
+
+fn ask(sock_path: str, self_cfg: ddd.docker_api.SelfMountConfig) -> Found needs { std.sys.Net } {
+    let body = std.bytes.Bytes.with_capacity(1024u64)
+    // It gets nothing but the drives, and those read-only.
+    let drives = ddd.orchestrator.WorkerMount { kind: "bind", source: DRIVES, target: "/drives" }
+    ddd.orchestrator.push_worker_container(mut body, self_cfg, "room", "/drives", "free space", [], [drives], "", "fast", "")
+    let (id, _) = ddd.docker_api.create_container_checked(sock_path, "ddd-worker-room-${std.perf.now_ns()}", try { body.to_str()? } catch { _ => "{}" })
+    if id.is_empty() { return Found {} }
+    let found = Found {}
+    if ddd.docker_api.start_container_checked(sock_path, id).0 {
+        let _ = try { ddd.docker_api.wait_container(sock_path, id)? } catch { _ => -1i64 }
+        let text = try { ddd.docker_api.container_logs(sock_path, id)?.0 } catch { _ => "" }
+        found = try { std.json.decode<Found>(text.trim())? } catch { _ => Found {} }
+    }
+    ddd.docker_api.remove_helper(sock_path, id)
+    found
+}
+
+pub fn run_job(drives: str) -> Found needs { std.sys.Fs, ddd.posix.PosixPerm } {
+    let dir = disk_folder(drives)
+    if dir.is_empty() { return Found {} }
+    let .Some(free) = ddd.posix.free_bytes(dir) else { return Found {} }
+    let letter: view str = dir[(drives.len() + 1u64)..(drives.len() + 2u64)]
+    Found { drive: "${ddd.golden_record.ascii_upper(letter.to_owned())}:", free: free }
+}
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for e in try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] } { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// The folder with the file that Docker Desktop keeps its volumes in, empty when it is not found.
+pub fn disk_folder(drives: str) -> str needs { std.sys.Fs } {
+    for letter in names_in(drives) {
+        if letter.len() != 1u64 { continue }
+        let (best, newest) = ("", -1i64)
+        for user in names_in("${drives}/${letter}/Users") {
+            let (dir, changed) = disk_of_user(drives, "${drives}/${letter}/Users/${user}/AppData")
+            if !dir.is_empty() && changed > newest { best = dir; newest = changed }
+        }
+        // The other drives stay asleep: one of them can be a network drive that is gone.
+        if !best.is_empty() { return best }
+    }
+    ""
+}
+
+/// That of one user, and when it was last written.
+fn disk_of_user(drives: str, app_data: str) -> (str, i64) needs { std.sys.Fs } {
+    let moved = ""
+    for file in ["settings-store.json", "settings.json"] {
+        let v = try { std.json.Value.parse(std.sys.Fs.read_text("${app_data}/Roaming/Docker/${file}")?)? } catch { _ => continue }
+        for key in ["CustomWslDistroDir", "customWslDistroDir"] { if moved.is_empty() { moved = ddd.orchestrator.get_jstr(v, key) } }
+    }
+    let at = Vec.new<str>()
+    if !moved.is_empty() {
+        let host = ddd.posix.plain_path(ddd.golden_record.convert_windows_path_to_docker_desktop(moved))
+        // Somewhere that no drive leads to. What is left in the usual place is then not the one in use.
+        if !host.starts_with("${DRIVES}/") { return ("", -1i64) }
+        let below: view str = host[DRIVES.len()..host.len()]
+        at = ["${drives}${below}", "${drives}${below}/DockerDesktopWSL"].to_vec()
+    } else {
+        at = ["${app_data}/Local/Docker/wsl"].to_vec()
+    }
+    for dir in at {
+        for (folder, file) in [("disk", "docker_data.vhdx"), ("data", "ext4.vhdx")] {
+            let changed = try { std.sys.Fs.stat("${dir}/${folder}/${file}")?.modified.ns } catch { std.sys.IoError { .. } => continue }
+            return ("${dir}/${folder}", changed)
+        }
+    }
+    ("", -1i64)
+}

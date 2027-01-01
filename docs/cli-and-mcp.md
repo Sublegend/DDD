@@ -150,7 +150,7 @@ A scheduled job answers `200` with `{ok, job_id, job}` when it is done, `500` wi
 
 ### Storage
 
-- `GET /api/health` (also `GET /api/status`) shows, to those who are logged in, `data_dir`, `staging_dir`, `backup_dir`, and `offsite_dir` with their `…_mount_source`, `…_ok`, and `…_problem`, the free space per disk (`disks`), and `leftovers` (`count`, `bytes`): archives still under `/data` although `/backups` has a mount of its own.
+- `GET /api/health` (also `GET /api/status`) shows, to those who are logged in, `data_dir`, `staging_dir`, `backup_dir`, and `offsite_dir` with their `…_mount_source`, `…_ok`, and `…_problem`, the free space per disk (`disks`; `free_bytes` is `null` when DDD cannot find out, and `drive` names the Windows drive that holds Docker's disk), and `leftovers` (`count`, `bytes`): archives still under `/data` although `/backups` has a mount of its own.
 - `POST /api/storage/move-leftovers` moves those as a background job and answers with its `job_id`. Each archive is copied, flushed, and only then removed from its old place.
 - `GET /api/backups` answers from a list kept for up to a minute; `?refresh=1` reads the folder again.
 

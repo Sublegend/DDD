@@ -2612,8 +2612,12 @@ def scenario_metrics():
     label = '{kind="container",target="notes"}'
     expect("the last backup", (m["ddd_last_backup_timestamp_seconds" + label], m["ddd_last_backup_size_bytes" + label], m["ddd_last_backup_success" + label]), (a["modified_epoch"], a["size_bytes"], 1))
     expect("counted and checked", (m['ddd_backups_total{result="ok"}'], m['ddd_archive_checks{result="good"}'], m["ddd_archives_bytes"]), (1, 1, a["size_bytes"]))
-    free = int(docker("dst", "run", "--rm", "-v", "ddd_backups:/b", "alpine:3.19", "sh", "-c", "df -P -k /b | awk 'NR==2 {print $4}'")) * 1024
-    check("free space as df says", abs(m["ddd_backup_folder_free_bytes"] - free) < 200e6, (m["ddd_backup_folder_free_bytes"], free))
+    if "microsoft" in docker("dst", "run", "--rm", "alpine:3.19", "uname", "-r"):
+        # Here Docker's disk is a file on Windows, and nothing in the test can see that drive.
+        check("no free space is named that DDD cannot be sure of", "ddd_backup_folder_free_bytes" not in m, m)
+    else:
+        free = int(docker("dst", "run", "--rm", "-v", "ddd_backups:/b", "alpine:3.19", "sh", "-c", "df -P -k /b | awk 'NR==2 {print $4}'")) * 1024
+        check("free space as df says", abs(m["ddd_backup_folder_free_bytes"] - free) < 200e6, (m["ddd_backup_folder_free_bytes"], free))
     sid = save_job(name="Gone", target_kind="container", target_name="ghost", retries=0)
     run_job(sid)
     m = metrics()

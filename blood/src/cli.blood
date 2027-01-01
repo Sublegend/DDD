@@ -506,7 +506,7 @@ pub fn help_text(cmd: str) -> str {
 /// Does the server on this computer answer? That is all it says: a backup that failed is no reason for Docker or its
 /// helpers to restart DDD.
 pub fn health(port: u16) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
-    let to = ddd.outbound.Address { secure: false, host: "127.0.0.1", port: port, path: "/api/health" }
+    let to = ddd.outbound.Address { secure: false, host: "127.0.0.1", port: port, path: "/api/health?quick=1" }
     let a = ddd.outbound.call(ddd.outbound.Call { method: "GET", address: to, headers: [], body: "", file: .None, into: "", into_at: 0u64, patience_s: 5u64 }, tls.TrustStore.new(), { (_: u64) -> bool => true })
     let ok = a.status == 200u64 && a.body.contains("\"ok\":true")
     if ok { say("DDD answers on port ${port}") } else { complain("DDD does not answer on port ${port}: ${if a.error.is_empty() { "HTTP ${a.status}" } else { a.error.clone() }}") }

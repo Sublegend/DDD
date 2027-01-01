@@ -619,7 +619,7 @@ fn wait_for_more(fd: std.os.Fd, cancel_mark: str, out_path: str, got: u64, mut w
         if now > w.begun + DUMP_LIMIT_NS { return "it went on for more than a day" }
         if got >= w.looked + 67108864u64 {
             w.looked = got
-            if (ddd.posix.free_bytes(ddd.posix.parent_dir(out_path)) ?? w.floor) < w.floor { return "the disk with the backup folder is nearly full" }
+            if (ddd.room.free(ddd.posix.parent_dir(out_path)) ?? w.floor) < w.floor { return "the disk with the backup folder is nearly full" }
         }
         if readable_within(fd, 1000i32) { return "" }
     }
@@ -661,7 +661,7 @@ fn wait_limited(sock_path: str, fd: std.os.Fd, limit: Limit, cancel_mark: str) -
 fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool, out_path: str, cancel_mark: str, limit: Limit) -> Streamed needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
     let st = ExecStream.new(plain)
     let begun = std.perf.now_ns()
-    let watch = Watch { begun: begun, since: begun, bytes: 0u64, looked: 0u64, floor: if limit.exec_id.is_empty() { floor_of(ddd.posix.free_bytes(ddd.posix.parent_dir(out_path)) ?? 0u64) } else { 0u64 } }
+    let watch = Watch { begun: begun, since: begun, bytes: 0u64, looked: 0u64, floor: if limit.exec_id.is_empty() { floor_of(ddd.room.free(ddd.posix.parent_dir(out_path)) ?? 0u64) } else { 0u64 } }
     let asked = false
     let done = provide { std.sys.Unix.Live } {
         try {
@@ -1017,8 +1017,10 @@ pub fn resume_container(sock_path: str, id: str, how: str, tries: u64 = 5u64) ->
 }
 
 /// Why a worker ended without a result. Its memory limit is the usual reason.
-pub fn worker_end(code: i64, cfg: SelfMountConfig) -> str {
+pub fn worker_end(code: i64, cfg: SelfMountConfig) -> str needs { std.sys.Fs, ddd.posix.PosixPerm } {
     if code != 137i64 { return "exit ${code}" }
+    let full = ddd.room.problem(["/"].to_vec())
+    if !full.is_empty() { return "it was stopped. ${full}" }
     "it was killed, most likely because it needed more than ${cfg.worker_mem_limit_bytes / 1048576u64} MiB of memory; DDD_WORKER_MEM_LIMIT raises that"
 }
 
