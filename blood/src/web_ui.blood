@@ -48,10 +48,11 @@ fn ui_head_and_css() -> str {
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html { background: var(--bg); }
-#app { height: 100vh; display: flex; flex-direction: column; }
+/* On a phone, 100vh also counts what is below the bars of the browser, and the end of every list would be there. */
+#app { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
 #page { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; scrollbar-color: #343841 transparent; }
 .bar, .notice, .jobbar { flex: none; overflow: hidden; scrollbar-gutter: stable; }
-body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; height: 100vh; overflow: hidden; }
+body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; height: 100vh; height: 100dvh; overflow: hidden; }
 button, input, select { font: inherit; color: inherit; }
 button { background: none; border: 0; cursor: pointer; }
 a { color: inherit; }
