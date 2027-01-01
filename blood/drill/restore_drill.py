@@ -2052,6 +2052,20 @@ def scenario_messages():
     r = settings(notify_auth="********", notify_url="https://world:8443/locked", notify_on="all")
     check("saving what is shown keeps it", api("dst", "POST", "/api/settings/test-notify")["ok"], r)
 
+    # From the command line, which nobody should be able to read the address from
+    def ddd(*args, inp=None):
+        p = subprocess.run(["docker", "exec", "-i", f"ddd-drill-{real('dst')}", "docker", "exec", "-i", "ddd", "/ddd", *args], input=inp or "", capture_output=True, text=True, encoding="utf-8")
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    code, out, err = ddd("alerts", "off")
+    check("ddd alerts off forgets the address", code == 0 and api("dst", "GET", "/api/settings")["settings"]["notify_url"] == "", (code, out, err))
+    check("then there is no test message", ddd("alerts", "test")[0] == 1)
+    code, out, err = ddd("alerts", "set", "--url", "-", "--login", "-", "--on", "problems", inp="https://world:8443/locked\ntk\n")
+    check("ddd alerts set reads address and login, and repeats neither", code == 0 and "world gets a message" in out and "locked" not in out + err and "tk" not in out + err, (code, out, err))
+    n = len(seen())
+    code, out, err = ddd("alerts", "test")
+    check("ddd alerts test sends a message", code == 0 and [x[1] for x in seen()[n:]] == ["/locked"], (code, out, err, seen()[n:]))
+    settings(notify_on="all")
+
     n = len(seen())
     # Give the outbox loop time to send /start before the empty container finishes backing up (otherwise /ok supersedes it).
     api("dst", "POST", "/api/container-settings", {"target": "container:note", "pre_exec": "sleep 2"})
@@ -2868,6 +2882,20 @@ def scenario_rehearsal():
     h = api("dst", "GET", "/api/health")
     check("a failed test is a problem while tests are on", len(h["problems"]) == 1 and "'late'" in h["problems"][0], h["problems"])
     api("dst", "POST", "/api/settings", {"default_compression_level": 6, "drill_every_days": 0})
+
+    # The same from the command line, for the server that runs
+    def ddd(*args):
+        p = subprocess.run(["docker", "exec", f"ddd-drill-{real('dst')}", "docker", "exec", "ddd", "/ddd", *args], capture_output=True, text=True, encoding="utf-8")
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    before = everything()
+    code, out, err = ddd("drill", "run", "container:notes")
+    check("ddd drill run tests the newest backup of a container", code == 0 and "can be restored" in out and notes in out, (code, out, err))
+    code, out, err = ddd("drill", "run", late)
+    check("and says with its exit code that one failed", code == 1 and "failed" in err, (code, out, err))
+    expect("nothing of them stays", everything(), before)
+    code, out, err = ddd("drill", "set", "--days", "30", "--skip", "late")
+    s = api("dst", "GET", "/api/settings")["settings"]
+    check("ddd drill set reaches the server", code == 0 and s["drill_every_days"] == 30 and s["drill_skip"] == ["late"], (code, out, err, s))
     expect("nothing stays at the end", everything()[1:], before[1:])
 
 

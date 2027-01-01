@@ -99,6 +99,25 @@ const DRILL_LABEL: str = "ddd.drill=true"
 /// Archives without the settings or without the data cannot start anything on their own.
 pub fn can_drill(scope: str) -> bool { scope != "data_only" && scope != "config_only" && scope != "partial" }
 
+/// The backup that a restore test of `what` takes: an archive by its name, or the newest one of stack:<name> or
+/// container:<name> that something can start from.
+pub fn pick_drill(items: Vec<ddd.orchestrator.BackupArchiveItem>, scopes: Map<str, str>, what: str) -> Result<str, str> {
+    let scope_of = Vec.new<(str, str)>()
+    for it in items { scope_of.push((it.filename.clone(), scopes.get_str(it.filename) ?? "")) }
+    if ddd.posix.is_archive_name(what) {
+        for (name, scope) in scope_of { if name == what { return if can_drill(scope) { .Ok(what.clone()) } else { .Err("This backup is not complete, so nothing can start from it alone") } } }
+        return .Err("Archive not found: ${what}")
+    }
+    let (kind, name) = ddd.state.split_target(what)
+    if kind.is_empty() || name.is_empty() { return .Err("Name an archive, stack:<name> or container:<name>") }
+    let (best, at) = ("", 0u64)
+    for it in items {
+        if it.kind != kind || it.target_name != name || (!best.is_empty() && it.modified_epoch <= at) { continue }
+        for (file, scope) in scope_of { if file == it.filename && can_drill(scope) { best = file.clone(); at = it.modified_epoch } }
+    }
+    if best.is_empty() { .Err("There is no complete backup of ${what}") } else { .Ok(best) }
+}
+
 /// `skip` names containers and stacks, with or without "container:" or "stack:" before them.
 pub fn is_skipped(kind: str, name: str, skip: Vec<str>) -> bool {
     for s in skip { if s == name || s == "${kind}:${name}" { return true } }

@@ -693,6 +693,51 @@ pub fn keep_unmentioned(mut s: AppSettings, sent: view std.json.Value, old: AppS
     if sent.get_view("backup_load") is .None { s.backup_load = old.backup_load.clone() }
 }
 
+/// The settings after a change: `text` is a JSON object with those that change. A saved login goes to no other server than
+/// the one it was entered for.
+pub fn merged_settings(text: str, old: AppSettings) -> Result<AppSettings, str> {
+    let sent = try { std.json.Value.parse(text)? } catch { _ => return .Err("Invalid settings JSON") }
+    let s = try { std.json.decode<AppSettings>(text)? } catch { _ => return .Err("Invalid settings JSON") }
+    keep_unmentioned(mut s, sent, old)
+    if s.notify_auth == ddd.notify.KEPT { s.notify_auth = if ddd.notify.same_server(s.notify_url, old.notify_url) { old.notify_auth.clone() } else { "" } }
+    let bad = settings_error(s)
+    if bad.is_empty() { .Ok(s) } else { .Err(bad) }
+}
+
+pub const NOT_SAVED: str = "The change could not be saved. Is the data folder writable?"
+
+/// Change the settings on disk, for when no server holds them. Returns an error text.
+pub fn change_settings_on_disk(data_dir: str, text: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let old = match read_settings(data_dir) { .Ok(v) => v.clone(), .Err(u) => return u.why.clone() }
+    match merged_settings(text, old) { .Ok(s) => if save_settings(data_dir, s) { "" } else { NOT_SAVED.clone() }, .Err(why) => why.clone() }
+}
+
+/// Ask the server to change its settings, or change them on disk when none runs. Returns an error text.
+pub fn ask_for_settings(data_dir: str, text: str, patience: u64) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    match ask_server(data_dir, ".set", text, patience) {
+        .Ok(said) => said.clone(),
+        .Err(why) => if why is Unheard.Nobody { change_settings_on_disk(data_dir, text) } else { NOT_SAVED.clone() },
+    }
+}
+
+/// The other end of that.
+pub fn take_settings(data_dir: str, change: |str| -> str) needs { std.os.Libc, std.sys.Fs } { answer_asked(data_dir, ".set") { (text: str) -> str => change(text) } }
+
+/// Where messages go and how restores are tested, for whoever sets that up. The address can carry a token, so only its
+/// server is named.
+pub fn care_json(s: AppSettings, drills: Vec<DrillRecord>, jobs: Vec<ScheduleItem>, secret: bool) -> str {
+    let host = match ddd.outbound.parse_address(s.notify_url) { .Some(a) => a.host.clone(), .None => "" }
+    let watched = 0u64
+    for j in jobs { if j.enabled && !j.ping_url.is_empty() { watched = watched + 1u64 } }
+    let shown = Vec.new<DrillRecord>()
+    for d in drills {
+        let one = d.clone()
+        if !secret { one.message = ddd.golden_record.scrub_text(d.message, []) }
+        shown.push(one)
+    }
+    "{\"ok\":true,\"alerts\":{\"set\":${if s.notify_url.is_empty() { "false" } else { "true" }},\"server\":${std.json.encode(host)},\"login\":${if s.notify_auth.is_empty() { "false" } else { "true" }},\"notify_on\":${std.json.encode(s.notify_on)},\"jobs_with_ping_url\":${watched}},\"drills\":{\"every_days\":${s.drill_every_days},\"skip\":${std.json.encode(s.drill_skip)},\"internet\":${if s.drill_internet { "true" } else { "false" }},\"last\":${std.json.encode(shown)}}}"
+}
+
 pub fn save_settings(data_dir: str, s: AppSettings) -> bool needs { std.os.Libc, std.sys.Fs } {
     if read_settings(data_dir) is .Err(u) { if !u.aside { return false } }
     let dir = ensure_meta_dir(data_dir)
@@ -1389,6 +1434,7 @@ pub fn ask_for_change(dirs: ddd.storage.Dirs, c: JobChange, patience: u64) -> (b
 pub struct RunAsk {
     run: str = "", // id of a schedule
     job: str = "", // id of a job
+    drill: str = "", // an archive, or a target whose newest backup is restored for a test
     by: str = "cli", // who asks
 }
 

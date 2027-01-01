@@ -1006,6 +1006,66 @@ test "tools_change_only_the_settings_they_name" {
     }
 }
 
+test "alerts_and_drills_can_be_set_without_the_web_page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_care")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let full = ddd.mcp.McpContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.Full, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "test" }
+        let ro = full.clone()
+        ro.role = ddd.auth.AuthRole.ReadOnly
+        let (get, set) = ("ddd_get_alerts_and_drills", "ddd_set_alerts_and_drills")
+        assert ddd.mcp.is_readonly_mcp_tool(get) && !ddd.mcp.is_readonly_mcp_tool(set) && !ddd.mcp.is_readonly_mcp_tool("ddd_run_drill")
+        for name in ["ddd_get_alerts_and_drills", "ddd_set_alerts_and_drills", "ddd_run_drill"] { assert ddd.mcp.tools_list_json().contains("{\"name\":\"${name}\"") && ddd.mcp.llms_txt().contains("`${name}`: ") }
+
+        let first = tool_said(ro, get, "{}")
+        assert !first.0 && first.1.contains("\"alerts\":{\"set\":false") && first.1.contains("\"every_days\":0")
+
+        // The address and its login are never shown, only the server
+        let done = tool_said(full, set, "{\"notify_url\":\"https://ntfy.example/topsecret\",\"notify_auth\":\"Bearer hidden\",\"drill_every_days\":30}")
+        assert !done.0 && done.1.contains("ntfy.example") && done.1.contains("\"login\":true") && done.1.contains("\"every_days\":30")
+        assert !done.1.contains("topsecret") && !done.1.contains("hidden")
+        let s = ddd.state.load_settings(root)
+        assert s.notify_url == "https://ntfy.example/topsecret" && s.notify_auth == "Bearer hidden" && s.drill_every_days == 30u64
+
+        // Only what is named changes, and the login goes to no other server
+        assert !tool_said(full, set, "{\"notify_on\":\"all\",\"drill_skip\":[\"bot\"],\"notify_url\":null}").0
+        let s = ddd.state.load_settings(root)
+        assert s.notify_auth == "Bearer hidden" && s.notify_on == "all" && s.drill_skip == ["bot"].to_vec() && s.drill_every_days == 30u64
+        assert !tool_said(full, set, "{\"notify_url\":\"https://other.example/x\"}").0 && ddd.state.load_settings(root).notify_auth == ""
+
+        // What is wrong is refused as a whole
+        let before = std.json.encode(ddd.state.load_settings(root))
+        for bad in ["{}", "{\"notify_url\":\"ftp://x\"}", "{\"notify_on\":\"never\"}", "{\"drill_every_days\":-1}", "{\"drill_every_days\":30,\"offsite_delete\":\"follow\"}", "{\"drill_every_days\":30,\"send_test\":\"yes\"}", "{\"drill_skip\":\"bot\"}"] { assert tool_said(full, set, bad).0 }
+        assert tool_said(ro, set, "{\"drill_every_days\":1}").1.contains("read-only") && tool_said(ro, "ddd_run_drill", "{\"target\":\"stack:blog\"}").1.contains("read-only")
+        assert std.json.encode(ddd.state.load_settings(root)) == before
+        for a in ddd.state.load_audit(root) { assert !a.detail.contains("topsecret") && !a.detail.contains("hidden") }
+
+        let none = tool_said(full, "ddd_run_drill", "{\"target\":\"stack:blog\"}")
+        assert none.0 && none.1.contains("no complete backup") && tool_said(full, "ddd_run_drill", "{}").1.contains("Missing target")
+    }
+}
+
+fn kept_backup(file: str, kind: str, name: str, at: u64) -> ddd.orchestrator.BackupArchiveItem { ddd.orchestrator.BackupArchiveItem { filename: file.clone(), path: "/b/${file}", size_bytes: 1u64, modified_epoch: at, modified_iso: "", kind: kind.clone(), target_name: name.clone() } }
+
+test "a_restore_test_takes_the_newest_complete_backup" {
+    let items = [kept_backup("stack_blog_1.tar.gz", "stack", "blog", 1u64), kept_backup("stack_blog_2.tar.gz", "stack", "blog", 2u64), kept_backup("stack_blog_3.tar.gz", "stack", "blog", 3u64), kept_backup("container_blog_9.tar.gz", "container", "blog", 9u64)].to_vec()
+    let scopes = Map.new<str, str>()
+    for (file, scope) in [("stack_blog_1.tar.gz", "full"), ("stack_blog_2.tar.gz", "full"), ("stack_blog_3.tar.gz", "data_only"), ("container_blog_9.tar.gz", "full")] { scopes.insert(file.clone(), scope.clone()) }
+    for (what, want) in [("stack:blog", "stack_blog_2.tar.gz"), ("container:blog", "container_blog_9.tar.gz"), ("stack_blog_1.tar.gz", "stack_blog_1.tar.gz"), ("stack:none", ""), ("blog", ""), ("stack_blog_3.tar.gz", ""), ("stack_blog_7.tar.gz", "")] {
+        let got = match ddd.care.pick_drill(items, scopes, what) { .Ok(f) => f.clone(), .Err(_) => "" }
+        assert got == want
+    }
+}
+
+test "alerts_and_drill_commands_are_understood" {
+    for good in ["alerts", "alerts --json", "alerts set --url https://ntfy.sh/x --on all", "alerts set --url - --login -", "alerts set --login Bearer", "alerts test", "alerts off", "drill", "drill list --json", "drill run stack:blog --no-wait", "drill run stack_blog_1.tar.gz", "drill set --days 0", "drill set --skip a --skip b --unskip c --internet"] { assert test_args(good).error == "" }
+    for bad in ["alerts on", "alerts set", "alerts set --url x", "alerts set --on never", "alerts test --url https://ntfy.sh/x", "alerts off now", "drill run", "drill run a b", "drill set", "drill set --days soon", "drill set --internet --no-internet", "drill list --days 3", "backup web --days 3", "drill run stack:blog --internet"] { assert test_args(bad).error != "" }
+    let d = test_args("drill set --skip a --skip b --unskip c --days 30")
+    assert d.names == ["a", "b"].to_vec() && d.names_back == ["c"].to_vec() && d.days == 30u64
+    assert test_args("alerts").pos[0u64] == "show" && test_args("drill").pos[0u64] == "list"
+}
+
 test "a_tool_runs_a_job_and_waits_for_it" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_mcp_run")?
@@ -1028,7 +1088,7 @@ test "a_tool_runs_a_job_and_waits_for_it" {
 
         // The text that the caller of the server gets is that of the server
         let asked = ""
-        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
+        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         assert asked == "b" && (r ?? "").contains("done here") && (r ?? "").contains("\"isError\":false")
     }
 }
@@ -5272,15 +5332,15 @@ test "a_tool_changes_jobs_only_where_they_are_kept" {
 
         // The server has a job in memory that waits for its turn. Its file is behind.
         let kept = [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h", last_status: "queued" }].to_vec()
-        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
+        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         assert r is .Some(_)
         assert kept.len() == 2u64 && kept[0u64].last_status == "queued" && kept[1u64].id.starts_with("sch_")
         assert ddd.state.load_schedules(root).is_empty()
-        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
+        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         assert kept.len() == 1u64 && kept[0u64].id.starts_with("sch_")
 
         // Not saved is not done
-        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") })
+        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         if lost is .Some(s) { assert s.contains("\"isError\":true") }
 
         // A process of its own changes the file
@@ -7618,7 +7678,7 @@ test "backup_tools_go_through_the_jobs_of_the_server" {
             let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}", ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) =>
                 seen = "${seen}${item.kind} ${item.name} ${std.text.join(item.containers, "+")} ${opts.scope};"
                 (true, "{\"ok\":true,\"backup_scope\":\"${opts.scope}\",\"archive_name\":\"x.tar.gz\"}")
-            })
+            }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
             assert (r ?? "").contains("x.tar.gz") && (r ?? "").contains("\"isError\":false")
         }
         assert seen == "container web  data_only;stack blog a+b full;"
