@@ -25,13 +25,13 @@ Configure notifications under **Settings**, or with `ddd alerts set --url <addre
 Storage media can silently corrupt data over time. By default, DDD re-reads every archive once a month and checks every file against its recorded SHA-256 checksum (one archive at a time, only while no backup job is running):
 
 - If an archive is damaged, DDD alerts you, displays a banner at the top of the Web UI, sets `"backups_ok": false`, and notes whether an offsite copy exists.
-- Adjust the frequency or turn checks off under **Settings → Regular checks**.
+- Adjust the frequency or turn checks off under **Settings → Backups & alerts**.
 - Stack bundles are checked where they are. Nothing is unpacked, so no extra free space is needed, and a backup folder on a network drive is only read from once.
 - Opening a backup in the Web UI does not check it again: it shows when the last check was, and **Verify** starts one now.
 
 ### Automated Restore Drills
 
-Restore drills go beyond checksum verification (disabled by default; enable a schedule or click **Test now** under **Settings → Regular checks**, or use `ddd drill set --days 30` and `ddd drill run stack:<name>`):
+Restore drills go beyond checksum verification (disabled by default; enable a schedule or click **Test now** under **Settings → Backups & alerts**, or use `ddd drill set --days 30` and `ddd drill run stack:<name>`):
 
 - DDD restores the newest backup of each container and stack as an isolated copy, loads any database dump, waits until every container becomes healthy or stays running, and then deletes all drill containers, volumes, networks, and temporary images (labeled `ddd.drill=true`, also cleaned up on startup).
 - **Network & host isolation:** Drill containers have no published ports, no host bind mounts, no Docker socket access, and no outbound internet access by default (preventing a test clone from sending duplicate emails or polling queues). Apps that refuse to boot without internet access can opt into **Let the copies reach the internet** or be excluded from drills.

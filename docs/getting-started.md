@@ -117,7 +117,7 @@ To go back to an older version after the settings moved, stop DDD, rename `.ddd.
 ## Security Defaults
 
 - **Docker socket = root on the host.** By default, bind port `8080` to `127.0.0.1`.
-- **Password at the first visit:** The web page asks for a new password (at least 8 characters) when it is first opened. Until then, DDD does nothing for anybody over the network; only `docker exec` works. DDD keeps a salted scrypt hash of it in `.ddd/login.json`. Change it under **Settings → Password**.
+- **Password at the first visit:** The web page asks for a new password (at least 8 characters) when it is first opened. Until then, DDD does nothing for anybody over the network; only `docker exec` works. DDD keeps a salted scrypt hash of it in `.ddd/login.json`. Change it under **Settings → Security & access**.
 - **Forgot it?** `docker exec ddd /ddd password reset` forgets the password and logs everybody out. The next visit chooses a new one.
 - **Password in the config:** `DDD_PASSWORD` or `DDD_PASSWORD_FILE` wins over the chosen one, and the page does not ask then.
 - **Network exposure:** Choose a password before changing `127.0.0.1:8080:8080` to `8080:8080`. Whoever opens the page first chooses it, so set `DDD_PASSWORD` before the first start on a server that the internet can reach. Logins use `HttpOnly; SameSite=Strict` HMAC-SHA256 cookies with Origin/Host CSRF protection. For automation, set `DDD_API_TOKEN`.
@@ -173,7 +173,7 @@ Zero Node/npm build pipeline and zero external CDN assets — embedded directly 
 2. **Backups** — Archive catalog grouped by the job that created each archive and sortable by size and age, with SHA-256 verification badges, Golden Record & file-tree inspector (search, single-file download, targeted restore), streaming download, delete, and **Restore** launcher.
 3. **Restore Wizard** — Step-by-step **Inspect → Pre-Flight → Mode A / Mode B → Live Output** with downloadable `docker-compose.yml` and `.env`.
 4. **Jobs** — Backup schedules using intervals (`30m`, `6h`, `24h`, `7d`) or 5-field cron (`0 3 * * *`), retention rules (keep newest N or GFS daily/weekly/monthly/yearly), folder exclusions, next run, last good backup, pause, and edit (stored atomically in `/data/.ddd/`).
-5. **Settings** — Notifications, load profile (Gentle / Auto / Fast), regular checks & restore drills, offsite storage status, move/rebuild config export/import, disk usage, live memory metrics, and job history.
+5. **Settings** — In groups, or all on one page: **Storage & offsite** (disk usage, offsite copies, config export/import), **Backups & alerts** (defaults, CPU priority, notifications, checksum checks & restore drills), **Security & access** (password, access tokens, encryption), and **System & activity** (versions, limits, memory, recent jobs, audit log).
 
 ---
 
