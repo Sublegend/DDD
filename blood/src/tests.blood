@@ -1088,7 +1088,7 @@ test "a_tool_runs_a_job_and_waits_for_it" {
 
         // The text that the caller of the server gets is that of the server
         let asked = ""
-        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_run_schedule\",\"arguments\":{\"id\":\"b\"}}}", full, { (_: ddd.state.JobChange) -> Result<bool, str> => .Ok(false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (sid: str) -> (bool, str) => { asked = sid.clone(); (true, "done here") } }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         assert asked == "b" && (r ?? "").contains("done here") && (r ?? "").contains("\"isError\":false")
     }
 }
@@ -1849,7 +1849,7 @@ test "a_file_that_cannot_be_read_is_not_taken_for_an_empty_one" {
         assert !ddd.state.save_made_by(ddd.storage.Dirs.one(root), Map.new<str, str>()) && !ddd.state.save_checks(ddd.storage.Dirs.one(root), Map.new<str, str>()) && !ddd.state.save_brought_back(ddd.storage.Dirs.one(root), Map.new<str, str>())
         assert ddd.state.save_container_settings(root, web).contains("cannot be read")
         assert ddd.state.change_container_settings(root, ddd.state.SettingsChange { target: "container:web", quiesce_mode: .Some("stop") }).contains("cannot be read")
-        assert ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "x" }) == (true, false)
+        assert outcome(ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "x" })).contains("cannot be read")
         assert std.sys.Fs.stat("${root}/.ddd/${ddd.state.CONTAINER_SETTINGS}")?.kind is std.sys.FileKind.Dir
 
         // No backup is made that leaves out the commands and exceptions of the user.
@@ -2054,7 +2054,7 @@ test "backups_that_stay_here_do_so_without_their_job" {
 
         // The same for a job that a command deletes, and after a restart.
         std.sys.Fs.remove("${root}/.ddd/stays_here.json")?
-        assert ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "home" }) == (true, true)
+        assert outcome(ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "home" })) == "changed"
         let again = ddd.state.AppState.empty()
         ddd.state.load_saved(mut again, ddd.storage.Dirs.one(root))
         assert again.schedules.len() == 1u64 && ddd.state.left_at_home(again) == ["app_100.tar.gz"].to_vec()
@@ -2073,7 +2073,7 @@ test "backups_that_stay_here_do_so_without_their_job" {
         let lost = ddd.state.AppState.empty()
         ddd.state.load_saved(mut lost, ddd.storage.Dirs.one(root))
         assert lost.unread.contains(ddd.state.STAYS_HERE) && !lost.note_home(ddd.storage.Dirs.one(root)) && !ddd.state.unread_problems(root).is_empty()
-        assert ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "home" }) == (true, false)
+        assert outcome(ddd.state.change_jobs_on_disk(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "home" })) == ddd.state.NOT_SAVED
         std.sys.Fs.remove("${root}/.ddd/stays_here.json.damaged")?
         ddd.state.load_unread(mut lost, ddd.storage.Dirs.one(root))
         assert lost.unread.is_empty() && lost.note_home(ddd.storage.Dirs.one(root))
@@ -4958,15 +4958,15 @@ test "the_command_line_makes_and_changes_jobs" {
 test "a_changed_job_takes_the_place_of_the_old_one" {
     let jobs = [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h", last_run_epoch: 50u64, last_status: "complete", last_success_epoch: 60u64 }, ddd.state.ScheduleItem { id: "b", target_kind: "all", schedule: "1h" }].to_vec()
     // What it claims about its runs does not count.
-    assert ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "12h", last_status: "failed", last_error: "made up" }].to_vec() })
+    assert outcome(ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "12h", last_status: "failed", last_error: "made up" }].to_vec() })) == "changed"
     assert jobs.len() == 2u64 && jobs[0u64].id == "a" && jobs[0u64].schedule == "12h" && jobs[1u64].id == "b"
     assert jobs[0u64].last_run_epoch == 50u64 && jobs[0u64].last_status == "complete" && jobs[0u64].last_success_epoch == 60u64 && jobs[0u64].last_error == ""
     // Another target has no history yet.
-    assert ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "a", target_kind: "stack", target_name: "x", schedule: "12h" }].to_vec() })
+    assert outcome(ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "a", target_kind: "stack", target_name: "x", schedule: "12h" }].to_vec() })) == "changed"
     assert jobs.len() == 2u64 && jobs[0u64].last_status == "" && jobs[0u64].last_run_epoch == 50u64
-    assert ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "c", target_kind: "all", schedule: "1h" }].to_vec() }) && jobs.len() == 3u64
-    assert ddd.state.apply_change(mut jobs, ddd.state.JobChange { delete: "a" }) && jobs.len() == 2u64 && jobs[0u64].id == "b"
-    assert !ddd.state.apply_change(mut jobs, ddd.state.JobChange { delete: "a" }) && jobs.len() == 2u64
+    assert outcome(ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [ddd.state.ScheduleItem { id: "c", target_kind: "all", schedule: "1h" }].to_vec() })) == "changed" && jobs.len() == 3u64
+    assert outcome(ddd.state.apply_change(mut jobs, ddd.state.JobChange { delete: "a" })) == "changed" && jobs.len() == 2u64 && jobs[0u64].id == "b"
+    assert outcome(ddd.state.apply_change(mut jobs, ddd.state.JobChange { delete: "a" })) == "nothing" && jobs.len() == 2u64
 }
 
 test "a_job_with_exclusions_of_its_own_says_where_they_belong" {
@@ -5009,7 +5009,7 @@ test "a_command_asks_the_server_to_run_a_job" {
                 let taken: u64 = 0u64
                 for _ in 0u64..1500u64 {
                     // Each of the two only takes what is meant for it.
-                    ddd.state.take_asked(root, { (_: ddd.state.JobChange) -> (bool, bool) => { taken = taken + 100u64; (true, true) } })
+                    ddd.state.take_asked(root, { (_: ddd.state.JobChange) -> Result<bool, str> => { taken = taken + 100u64; .Ok(true) } })
                     ddd.state.take_run_asks(root, { (q: ddd.state.RunAsk) -> ddd.state.RunAnswer => { taken = taken + 1u64; if q.run == "a" { ddd.state.RunAnswer { job_id: "job_1", job: [ddd.state.JobRecord { id: "job_1", kind: "backup", target: "a", status: "queued" }].to_vec() } } else { ddd.state.RunAnswer { error: "Schedule not found" } } } })
                     if taken >= 2u64 { break }
                     std.sys.Clock.sleep(std.time.millis(20i64))
@@ -5413,15 +5413,15 @@ test "a_tool_changes_jobs_only_where_they_are_kept" {
 
         // The server has a job in memory that waits for its turn. Its file is behind.
         let kept = [ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h", last_status: "queued" }].to_vec()
-        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let r = ddd.mcp.handle_mcp_request(add, ctx, { (c: ddd.state.JobChange) -> Result<bool, str> => ddd.state.apply_change(mut kept, c) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         assert r is .Some(_)
         assert kept.len() == 2u64 && kept[0u64].last_status == "queued" && kept[1u64].id.starts_with("sch_")
         assert ddd.state.load_schedules(root).is_empty()
-        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> (bool, bool) => (ddd.state.apply_change(mut kept, c), true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let _ = ddd.mcp.handle_mcp_request(delete_a, ctx, { (c: ddd.state.JobChange) -> Result<bool, str> => ddd.state.apply_change(mut kept, c) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         assert kept.len() == 1u64 && kept[0u64].id.starts_with("sch_")
 
         // Not saved is not done
-        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (true, false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
+        let lost = ddd.mcp.handle_mcp_request(delete_a, ctx, { (_: ddd.state.JobChange) -> Result<bool, str> => .Err(ddd.state.NOT_SAVED) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (_: ddd.server.BackupItem, _: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) => (false, "{}") }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })
         if lost is .Some(s) { assert s.contains("\"isError\":true") }
 
         // A process of its own changes the file
@@ -5444,6 +5444,183 @@ test "a_tool_changes_jobs_only_where_they_are_kept" {
     }
 }
 
+/// How a change of the jobs went.
+fn outcome(r: Result<bool, str>) -> str { match r { .Ok(changed) => if changed { "changed" } else { "nothing" }, .Err(why) => why.clone() } }
+
+fn named(id: str, name: str) -> ddd.state.ScheduleItem { ddd.state.ScheduleItem { id: id.clone(), name: name.clone(), target_kind: "all", schedule: "0 3 1 1 *" } }
+
+fn names_in(jobs: Vec<ddd.state.ScheduleItem>) -> str {
+    let out = Vec.new<str>()
+    for j in jobs { out.push("${j.id}=${j.name}") }
+    std.text.join(out, ";")
+}
+
+test "two_jobs_do_not_get_the_same_name" {
+    let jobs = Vec.new<ddd.state.ScheduleItem>()
+    let taken = "A job named 'Nightly' already exists (a). Choose another name"
+    // (what is saved, what comes of it)
+    for (job, want) in [
+        (named("a", "  Nightly\t"), "changed"),
+        (named("b", "Nightly"), taken.clone()),
+        (named("b", " nIGHTLY "), taken.clone()),
+        // Without a name there is nothing to confuse
+        (named("b", ""), "changed"), (named("c", "   "), "changed"),
+        (named("b", "nightly"), taken.clone()),
+        (named("b", "Nightly 2"), "changed"),
+        // Its own name, and another spelling of it
+        (named("a", "Nightly"), "changed"), (named("a", "NIGHTLY"), "changed"), (named("a", "Nightly"), "changed"),
+    ] { assert outcome(ddd.state.apply_change(mut jobs, ddd.state.JobChange { add: [job.clone()].to_vec() })) == want }
+    assert names_in(jobs) == "a=Nightly;b=Nightly 2;c="
+
+    // What is refused changes nothing, not even the part before it
+    assert outcome(ddd.state.apply_change(mut jobs, ddd.state.JobChange { delete: "b", add: [named("d", "Weekly"), named("e", "weekly")].to_vec() })) == "A job named 'Weekly' already exists (d). Choose another name"
+    assert names_in(jobs) == "a=Nightly;b=Nightly 2;c="
+
+    // Two that share a name from before can be paused, but a third cannot join them
+    let old = [named("x", "Same"), named("y", " same "), named("z", "Other")].to_vec()
+    let paused = named("y", " same ")
+    paused.enabled = false
+    assert outcome(ddd.state.apply_change(mut old, ddd.state.JobChange { add: [paused].to_vec() })) == "changed" && !old[1u64].enabled
+    assert outcome(ddd.state.apply_change(mut old, ddd.state.JobChange { add: [named("z", "same")].to_vec() })).contains("(x)")
+    assert outcome(ddd.state.apply_change(mut old, ddd.state.JobChange { add: [named("y", "Third")].to_vec() })) == "changed"
+    assert names_in(old) == "x=Same;y=Third;z=Other"
+}
+
+/// A job as a browser sends it. `more`: other fields, each after a comma.
+fn job_sent(id: str, name: str, more: str) -> str { "{\"id\":\"${id}\",\"name\":${std.json.encode(name)},\"target_kind\":\"all\",\"schedule\":\"0 3 1 1 *\"${more}}" }
+
+/// Send one request to the server as a browser does, and return its answer.
+fn try_http(ctx: ddd.server.ServerContext, st: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, path: str, body: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Dns } fails { std.sys.IoError } {
+    let local = try { std.sys.IpAddr.parse("127.0.0.1")? } catch { _ => return "" }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(local, 0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1i32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let ours = std.sys.Net.connect(std.sys.SocketAddr.from_ip(local, std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move ours)
+    let theirs = std.os.into_raw(std.sys.Net.accept(listener)?)
+    let jobs = ddd.server.JobQueues { now: std.sync.Channel.new<ddd.server.JobWork>(1u64), scheduled: std.sync.Channel.new<ddd.server.JobWork>(1u64) }
+    let _ = ddd.server.handle_connection(theirs, std.bytes.Bytes.from_vec(std.bytes.of_str("POST ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}")), ctx, st, jobs)
+    std.sys.Net.close_quiet(std.os.from_raw(theirs))
+    let ddd.server.JobQueues { now, scheduled } = move jobs
+    std.sync.Channel.release(move now)
+    std.sync.Channel.release(move scheduled)
+    let got = std.bytes.Bytes.new()
+    while try { std.sys.Net.recv_upto(ours, mut got, 65536u64)? > 0u64 } catch { _ => false } {}
+    try { got.to_str()? } catch { _ => "" }
+}
+
+/// The same. No answer is an empty one.
+fn ask_http(ctx: ddd.server.ServerContext, st: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, path: str, body: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.sys.Dns } { try { try_http(ctx, st, path, body)? } catch { _ => "" } }
+
+test "the_web_page_hears_that_a_job_name_is_taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_names_http")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let ctx = ddd.server.ServerContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, auth: ddd.auth.AuthConfig.of("", "", "", "", true, [1u8; 32].to_vec()), zone: ddd.zones.Zone.utc(), zone_error: "", place: ddd.offsite.place_of("", "", "", "", "", "", "") }
+        let state = ddd.state.AppState.empty()
+        state.schedules = [named("x", "Same"), named("y", "same")].to_vec()
+        let st = std.sync.Shared.new_mutex(move state)
+
+        let made = ask_http(ctx, st, "/api/schedules", job_sent("a", "  Nightly ", ""))
+        assert made.starts_with("HTTP/1.1 200 ") && made.contains("\"name\":\"Nightly\"")
+        for name in ["Nightly", " nightly  "] {
+            let no = ask_http(ctx, st, "/api/schedules", job_sent("", name, ""))
+            assert no.starts_with("HTTP/1.1 409 Conflict") && no.contains("\"error\":\"A job named 'Nightly' already exists (a). Choose another name\"")
+        }
+        // Changing and pausing a job under its own name, also one that shares it from before
+        assert ask_http(ctx, st, "/api/schedules", job_sent("a", "Nightly", ",\"keep_last\":3")).starts_with("HTTP/1.1 200 ")
+        assert ask_http(ctx, st, "/api/schedules", job_sent("y", "same", ",\"enabled\":false")).starts_with("HTTP/1.1 200 ")
+        // Any number of them has none
+        for id in ["n1", "n2"] { assert ask_http(ctx, st, "/api/schedules", job_sent(id, " ", "")).starts_with("HTTP/1.1 200 ") }
+        let want = "x=Same;y=same;a=Nightly;n1=;n2="
+        assert names_in(ddd.state.load_schedules(root)) == want && !ddd.state.load_schedules(root)[1u64].enabled && ddd.state.load_schedules(root)[2u64].keep_last == 3u64
+        assert std.sync.Shared.with_mutex(st) { (mut s: ddd.state.AppState) -> str => names_in(s.schedules) } == want
+
+        // The tools of an agent go the same way
+        let tool = ask_http(ctx, st, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_create_schedule\",\"arguments\":{\"target_kind\":\"all\",\"schedule\":\"6h\",\"name\":\"NIGHTLY\"}}}")
+        assert tool.contains("\"isError\":true") && tool.contains("A job named 'Nightly' already exists (a). Choose another name")
+
+        // A file from before names had to be unique still loads, and says so
+        let old = std.json.encode(ddd.config.make([named("p", "Twin"), named("q", "twin ")].to_vec(), [], ddd.state.AppSettings {}, false, "now"))
+        let loaded = ask_http(ctx, st, "/api/config/import", "{\"content\":${std.json.encode(old)}}")
+        assert loaded.starts_with("HTTP/1.1 200 ") && loaded.contains("2 jobs are named 'Twin' (p, q)") && loaded.contains("2 jobs are named 'Same' (x, y)")
+        assert names_in(ddd.state.load_schedules(root)) == "${want};p=Twin;q=twin"
+
+        // What cannot be saved is not in memory either, so its name stays free
+        let file = "${root}/.ddd/${ddd.state.SCHEDULES}"
+        assert try { std.sys.Fs.remove(file)?; std.sys.Fs.make_dir_all(file)?; true } catch { _ => false }
+        for path in ["/api/schedules", "/mcp"] {
+            let lost = ask_http(ctx, st, path, if path == "/mcp" { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ddd_create_schedule\",\"arguments\":{\"target_kind\":\"all\",\"schedule\":\"6h\",\"name\":\"Lost\"}}}" } else { job_sent("", "Lost", "") })
+            assert lost.contains("could not be saved")
+        }
+        assert !std.sync.Shared.with_mutex(st) { (mut s: ddd.state.AppState) -> str => names_in(s.schedules) }.contains("Lost")
+        std.sync.Shared.release_mutex(move st)
+    }
+}
+
+test "a_tool_hears_that_a_job_name_is_taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_names_mcp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let ctx = ddd.mcp.McpContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.Full, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "test" }
+        let (failed, made) = tool_said(ctx, "ddd_create_schedule", "{\"target_kind\":\"all\",\"schedule\":\"6h\",\"name\":\"  Nightly \"}")
+        assert !failed && made.contains("\"name\":\"Nightly\"") && ddd.state.load_schedules(root)[0u64].name == "Nightly"
+        let taken = "A job named 'Nightly' already exists (${ddd.state.load_schedules(root)[0u64].id}). Choose another name"
+        let (refused, why) = tool_said(ctx, "ddd_create_schedule", "{\"target_kind\":\"all\",\"schedule\":\"6h\",\"name\":\"nightly\"}")
+        assert refused && why == "{\"ok\":false,\"error\":\"${taken}\"}"
+        for _ in 0u64..2u64 { assert !tool_said(ctx, "ddd_create_schedule", "{\"target_kind\":\"all\",\"schedule\":\"6h\"}").0 }
+        assert ddd.state.load_schedules(root).len() == 3u64
+        let log = ddd.state.load_audit(root)
+        assert !log[1u64].ok && log[1u64].detail == taken
+    }
+}
+
+test "the_command_line_hears_that_a_job_name_is_taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_names_cli")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let wanted = ddd.storage.Wanted { data_dir: root.clone(), staging_dir: root.clone(), backup_dir: root.clone() }
+        // (the command, its exit code, what the audit log says)
+        let steps = [
+            ("schedule add --id a --name Nightly --every 24h --all", 0u8, "schedule=24h"),
+            ("schedule add --id b --name nightly --every 24h --all", 1u8, "A job named 'Nightly' already exists (a). Choose another name"),
+            ("schedule add --id b --every 24h --all", 0u8, "schedule=24h"),
+            ("schedule set --id b --name NIGHTLY", 1u8, "A job named 'Nightly' already exists (a). Choose another name"),
+            ("schedule set --id a --name Nightly --disabled", 0u8, "schedule=24h"),
+        ]
+        scope {
+            // A server that holds the jobs answers: the reason has to come through it
+            let server = fork {
+                let mine = Vec.new<ddd.state.ScheduleItem>()
+                let taken: u64 = 0u64
+                for _ in 0u64..3000u64 {
+                    ddd.state.take_asked(root, { (c: ddd.state.JobChange) -> Result<bool, str> =>
+                        taken = taken + 1u64
+                        let done = ddd.state.apply_change(mut mine, c)
+                        let _ = ddd.state.save_schedules(root, mine)
+                        done
+                    })
+                    if taken == 5u64 { break }
+                    std.sys.Clock.sleep(std.time.millis(20i64))
+                }
+                names_in(mine)
+            }
+            for (line, code, said) in steps {
+                assert ddd.cli.run(test_args(line), "/nonexistent.sock", wanted) == code
+                let log = ddd.state.load_audit(root)
+                assert log[log.len() - 1u64].detail == said && log[log.len() - 1u64].ok == (code == 0u8)
+            }
+            assert std.tasks.Task.join_ok(move server) == "a=Nightly;b="
+        }
+        // Nobody answers, so the command changes the file itself, by the same rule
+        assert outcome(ddd.state.ask_for_change(ddd.storage.Dirs.one(root), ddd.state.JobChange { add: [named("c", " NIGHTLY ")].to_vec() }, 2u64)) == "A job named 'Nightly' already exists (a). Choose another name"
+        assert outcome(ddd.state.ask_for_change(ddd.storage.Dirs.one(root), ddd.state.JobChange { add: [named("c", " Weekly ")].to_vec() }, 2u64)) == "changed"
+        assert names_in(ddd.state.load_schedules(root)) == "a=Nightly;b=;c=Weekly"
+    }
+}
+
 test "a_process_beside_the_server_asks_it_to_change_jobs" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("ddd_asks")?
@@ -5452,17 +5629,17 @@ test "a_process_beside_the_server_asks_it_to_change_jobs" {
         let item = ddd.state.ScheduleItem { id: "a", target_kind: "all", schedule: "6h" }
 
         // Nobody answers, so it writes the file
-        assert ddd.state.ask_for_change(ddd.storage.Dirs.one(root), ddd.state.JobChange { add: [item.clone()].to_vec() }, 2u64) == (true, true)
+        assert outcome(ddd.state.ask_for_change(ddd.storage.Dirs.one(root), ddd.state.JobChange { add: [item.clone()].to_vec() }, 2u64)) == "changed"
         assert ddd.state.load_schedules(root).len() == 1u64
 
         // A server answers, and the file stays its own
-        let said = Vec.new<(bool, bool)>()
+        let said = Vec.new<Result<bool, str>>()
         scope {
             let server = fork {
                 let mine = [item.clone()].to_vec()
                 let taken: u64 = 0u64
                 for _ in 0u64..1500u64 {
-                    ddd.state.take_asked(root, { (c: ddd.state.JobChange) -> (bool, bool) => { taken = taken + 1u64; (ddd.state.apply_change(mut mine, c), true) } })
+                    ddd.state.take_asked(root, { (c: ddd.state.JobChange) -> Result<bool, str> => { taken = taken + 1u64; ddd.state.apply_change(mut mine, c) } })
                     if taken == 2u64 { break }
                     std.sys.Clock.sleep(std.time.millis(20i64))
                 }
@@ -5472,7 +5649,7 @@ test "a_process_beside_the_server_asks_it_to_change_jobs" {
             said.push(ddd.state.ask_for_change(ddd.storage.Dirs.one(root), ddd.state.JobChange { delete: "a" }, 300u64))
             assert std.tasks.Task.join_ok(move server) == 0u64
         }
-        assert said[0u64] == (true, true) && said[1u64] == (false, true)
+        assert outcome(said[0u64]) == "changed" && outcome(said[1u64]) == "nothing"
         assert ddd.state.load_schedules(root).len() == 1u64
         assert std.sys.Fs.list("${root}/.ddd/asks")?.is_empty()
     }
@@ -7756,7 +7933,7 @@ test "backup_tools_go_through_the_jobs_of_the_server" {
         let ctx = ddd.mcp.McpContext { sock_path: "/nonexistent.sock", backup_dir: root.clone(), self_cfg: ddd.docker_api.SelfMountConfig { backup_dir: root.clone() }, role: ddd.auth.AuthRole.Full, place: ddd.offsite.place_of("", "", "", "", "", "", ""), actor: "test" }
         let seen = ""
         for (tool, args) in [("ddd_backup_container", "{\"container\":\"web\",\"scope\":\"data_only\"}"), ("ddd_backup_stack", "{\"stack\":\"blog\",\"containers\":[\"a\",\"b\"]}")] {
-            let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}", ctx, { (_: ddd.state.JobChange) -> (bool, bool) => (false, true) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) =>
+            let r = ddd.mcp.handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}", ctx, { (_: ddd.state.JobChange) -> Result<bool, str> => .Ok(false) }, { (_: ddd.state.SettingsChange) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") }, { (item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, _: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) =>
                 seen = "${seen}${item.kind} ${item.name} ${std.text.join(item.containers, "+")} ${opts.scope};"
                 (true, "{\"ok\":true,\"backup_scope\":\"${opts.scope}\",\"archive_name\":\"x.tar.gz\"}")
             }, { (_: str) -> str => "" }, { (_: str) -> (bool, str) => (false, "{}") })

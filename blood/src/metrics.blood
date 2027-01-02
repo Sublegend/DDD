@@ -117,7 +117,8 @@ pub fn page(f: Facts) -> str {
         line(mut b, "ddd_archive_checks", [("result", "unknown")], if f.items.len() > known { f.items.len() - known } else { 0u64 })
         if f.oldest_check > 0u64 { one(mut b, "ddd_oldest_check_timestamp_seconds", "When the archive was read that has not been checked for the longest time.", f.oldest_check) }
 
-        // Two jobs can have the same name, but not the same id.
+        // The id tells jobs apart. Two can still share a name: those without one of their own, and those from before names had
+        // to be unique or from a loaded file.
         let who = Vec.new<Vec<(str, str)>>()
         for j in f.jobs { who.push([("id", j.id.clone()), ("job", ddd.state.job_title(j))].to_vec()) }
         family(mut b, "ddd_job_enabled", "gauge", "1 when a backup job is switched on.")
