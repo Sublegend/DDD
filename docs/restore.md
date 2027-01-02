@@ -104,7 +104,7 @@ When restoring on a different host (or reorganizing your disk), you can relocate
 ## Moving DDD Itself to a New Computer
 
 1. Start DDD on the new host with the same `DDD_ENCRYPTION_KEY` and offsite storage environment variables.
-2. Open **Settings → Move or rebuild** (or use the CLI) to import your jobs, per-container settings, and general settings from a file or directly from offsite storage:
+2. Open **Settings → Storage & offsite** (or use the CLI) to import your jobs, per-container settings, and general settings from a file or directly from offsite storage:
    ```bash
    # On the old host:
    docker exec ddd /ddd config export > ddd-config.json

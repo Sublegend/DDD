@@ -240,7 +240,6 @@ async function launchBrowser() {
     const box = await evalJs(`(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) throw new Error('Missing hover target: ' + ${JSON.stringify(selector)});
-      el.scrollIntoView({ block: 'center' });
       const r = el.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     })()`);
@@ -1002,6 +1001,29 @@ async function main() {
     check('Discard brings back what is saved', await browser.evalJs(`document.getElementById('setKeep').value === '9' && document.getElementById('setDirty').hidden`));
     await browser.evalJs(`post('/api/settings', { notify_url: '', default_keep_last: 7 }).then(loadSettings).then(() => closePane())`);
 
+    // Five numbers of a retention by age next to the rail of a small desktop
+    await browser.setViewport(900, 700, false);
+    await browser.evalJs(`switchView('jobs'); editJob(state.schedules[0].id)`);
+    await type('schKeepHow', 'ages');
+    await settle();
+    const ages = await browser.evalJs(`[...document.querySelectorAll('#schAges label')].map(l => { const r = document.createRange(); r.selectNodeContents(l.firstChild); return { name: l.firstChild.textContent, text: Math.ceil(r.getBoundingClientRect().width), room: l.clientWidth }; })`);
+    check('the names of a retention by age fit above their numbers', ages.length === 5 && ages.every(a => a.room >= a.text + 4), JSON.stringify(ages));
+    await browser.shot('small-desktop-ages');
+    await browser.evalJs(`dropDraft(); closePane()`);
+    await browser.setViewport(1280, 800, false);
+
+    // Files that are back while DDD has not yet answered to the start of a whole restore
+    const race = await browser.evalJs(`(() => {
+      const item = state.backups[0], j = { id: 'job_race', kind: 'files_restore', target: item.target_name, status: 'done', result_json: '{"ok":true,"files":1,"restored_to":["/data"]}' };
+      rs = { file: item.filename, item, phase: 'running', jobId: '', svcOff: new Set() };
+      fr = { file: item.filename, item, pick: new Map(), jobId: 'job_race', unseen: '' };
+      onJob(j);
+      const out = { files: fr.unseen, waits: fr.jobId, whole: rs.phase };
+      rs = fr = null; delete state.jobs.job_race; renderJobbar();
+      return out;
+    })()`);
+    check('a file restore that ends while a whole one starts is not lost', race.files === 'done' && !race.waits && race.whole === 'running', JSON.stringify(race));
+
     // On a phone the pane covers the page, and Esc or its cross leads back to the same row
     await browser.setViewport(390, 844, true);
     await browser.evalJs(`switchView('docker')`);
@@ -1022,12 +1044,18 @@ async function main() {
     await browser.click('button[data-act="tab"][data-view="settings"]');
     await browser.click('#setRows [data-group="security"] .name-btn');
     await waitFor('the encryption key', () => browser.evalJs(`/age1/.test(document.getElementById('encInfo').innerText)`));
-    await sleep(600); // the pane slides in
+    await waitFor('the pane is in its place', () => browser.evalJs(`getComputedStyle(document.getElementById('p-settings')).transform === 'none'`));
     await browser.hover('#encInfo .tip');
     const sysTip = await browser.evalJs(`(() => {
       const t = document.querySelector('.tip-pop'), r = t.getBoundingClientRect();
       return { visible: !t.hidden, text: t.textContent, inBounds: r.left >= 0 && r.right <= window.innerWidth };
     })()`);
+    // Another list that scrolls leaves it alone, and the one it is in takes it away.
+    const tipStays = await browser.evalJs(`(() => {
+      const t = document.querySelector('.tip-pop'), from = id => { document.getElementById(id).dispatchEvent(new Event('scroll')); return !t.hidden; };
+      return [from('setRows'), from('psBody')];
+    })()`);
+    check('a tooltip goes only when the place it points at moves', tipStays.join() === 'true,false', JSON.stringify(tipStays));
     const said = await browser.evalJs(`(() => {
       const kept = state.drills, b = state.backups.find(b => b.target_name === 'app-one'), text = 'This backup is encrypted. Set DDD_ENCRYPTION_KEY to open it. ' + 'And a long reason. '.repeat(12);
       state.drills = [{ kind: b.kind, target: b.target_name, archive_name: b.filename, ok: false, message: text, at_epoch: 1 }];

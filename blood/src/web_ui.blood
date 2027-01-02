@@ -340,6 +340,8 @@ td.nw { white-space: nowrap; }
   .r-settings { grid-template-columns: 300px minmax(0, 1fr) 16px; }
   .r-settings .c-name { width: 300px; }
   .c-data, .r-backups > :nth-child(4) { display: none; }
+  /* Five numbers with their names do not fit into half of it. */
+  .field:has(> #schAges:not([hidden])) { grid-column: 1 / -1; }
   .r-docker, .has-clones .r-docker { grid-template-columns: var(--name) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) 152px; }
   .has-clones .r-docker { grid-template-columns: var(--name) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) 186px; }
   .r-backups, html[data-blood="1"] .r-backups { grid-template-columns: var(--name) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) 166px; }
@@ -3107,7 +3109,7 @@ function onJob(j) {
   if (j.kind === 'files_restore' && fr && fr.jobId === '-') return;
   j.settled = true;
   if (rs && rs.jobId === j.id && rs.phase === 'running') finishRestore(jobResult(j));
-  else if (isRestore(j) && rs && rs.phase === 'running' && !rs.jobId) { /* startRestore picks it up as soon as it knows its job */ }
+  else if (isRestore(j) && j.kind !== 'files_restore' && rs && rs.phase === 'running' && !rs.jobId) { /* startRestore picks it up as soon as it knows its job */ }
   else if (fr && fr.jobId === j.id) finishFiles(fr, j);
   else settleToast(j, mine);
   renderDocker();
@@ -4936,7 +4938,8 @@ document.addEventListener('focusin', e => {
 // Not at once, or a button moves away under the finger that taps it.
 document.addEventListener('focusout', () => { clearTimeout(typingEnds); typingEnds = setTimeout(() => document.documentElement.classList.remove('typing'), 400); });
 window.visualViewport?.addEventListener('resize', showField);
-window.addEventListener('scroll', hideTip, true);
+/* Only what moves the place it points at. Lists elsewhere scroll by themselves. */
+window.addEventListener('scroll', e => { if (tipEl && (e.target === document || e.target.contains(tipEl))) hideTip(); }, true);
 window.addEventListener('resize', hideTip);
 window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (v !== state.view) { closeDrawer(true); switchView(v); } });
 $('loginForm').addEventListener('submit', submitLogin);

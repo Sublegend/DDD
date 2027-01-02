@@ -113,7 +113,7 @@ volumes:
 - **Order & resumability:** Newest archives upload first, with base full backups uploaded before incremental backups that depend on them. Large S3 uploads resume across restarts; interrupted uploads to WebDAV or another drive restart from the beginning.
 - **Automatic config backups:** Whenever jobs or settings change, DDD also uploads a small config snapshot (`ddd-config_<time>.json[.age]`) alongside your archives. If **Mirror local retention** is enabled, DDD keeps the newest 50 config copies.
 - **Keep a job local:** Individual jobs can opt out of offsite copying. Their archives stay local even after the job is deleted, and switching a job to local ends an upload of its archives that is under way. Copies that are already offsite stay there. A local full backup is still copied when an incremental backup of another job that goes offsite builds on it.
-- **Bare-metal recovery:** Start DDD on a fresh host with the same offsite credentials (or the same drive at `/offsite`) and `DDD_ENCRYPTION_KEY`. Import your configuration via **Settings → Move or rebuild** (or `/ddd config import --from-offsite`), then open **Backups** to list offsite archives and click **Bring back** — DDD automatically fetches both an incremental archive and its base full backup.
+- **Bare-metal recovery:** Start DDD on a fresh host with the same offsite credentials (or the same drive at `/offsite`) and `DDD_ENCRYPTION_KEY`. Import your configuration via **Settings → Storage & offsite** (or `/ddd config import --from-offsite`), then open **Backups** to list offsite archives and click **Bring back** — DDD automatically fetches both an incremental archive and its base full backup.
 
 ---
 
