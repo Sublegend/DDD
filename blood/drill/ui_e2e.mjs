@@ -608,10 +608,10 @@ async function main() {
       out.lost = el.innerText; out.held = getComputedStyle(el.querySelector('.track i')).animationPlayState;
       setConn(true); tickSince();
       out.back = el.innerText;
-      delete state.jobs.job_bar;
+      delete state.jobs.job_bar; dropStep('job_bar');
       onJob(job({ kind: 'offsite_fetch', progress_pct: 42 }));
       out.fetch = el.innerText; out.width = el.querySelector('.track i').style.width;
-      delete state.jobs.job_bar;
+      delete state.jobs.job_bar; dropStep('job_bar');
       renderJobbar();
       return out;
     })()`);
@@ -662,6 +662,18 @@ async function main() {
       bk = null; closeDrawer();
       send({ step: '' });
       out.gone = sub.hidden;
+      // The next target of a job does not inherit the step of the last one, nor one that was about to show.
+      const part = (stage, more) => send({ kind: 'backup_job', target: 'Nightly', stage, ...more });
+      part('1 of 4: app-a', { step: 'Copying files', step_done: 220200960 });
+      part('1 of 4: app-a', { step: 'Finishing' });
+      part('2 of 4: app-b', { step: 'Getting ready' });
+      out.next = { main: document.getElementById('jobMain').innerText, ...see() };
+      await wait(700);
+      out.nextLater = see();
+      part('2 of 4: app-b', { step: 'Checking the backup', step_done: 90, step_total: 100 });
+      await wait(700);
+      part('3 of 4: app-c', { step: 'Checking the backup', step_done: 5, step_total: 100 });
+      out.third = see();
       api = real;
       delete state.jobs.job_step; dropStep('job_step'); renderJobbar();
       return out;
@@ -671,6 +683,7 @@ async function main() {
     check('without a known size it counts bytes and moves', step.bytes.text === 'Copying files · 2 of 5 services · 210.0 MiB' && step.bytes.indet && !step.bytes.width && /220\.0 MiB/.test(step.more.text), JSON.stringify(step));
     check('with a known size it shows the real share, and never goes back', step.share.text === 'Checking the backup · 42%' && !step.share.indet && step.share.width === '42%' && step.back.width === '42%', JSON.stringify(step));
     check('new numbers leave both bars and the announced step alone', step.still && step.same && !/%/.test(step.mainText) && step.live === 0 && step.thin[1] < step.thin[0], JSON.stringify(step));
+    check('the next target of a job starts with its own step at once', /2 of 4: app-b/.test(step.next.main) && step.next.text === 'Getting ready' && step.nextLater.text === 'Getting ready' && step.third.text === 'Checking the backup · 5%' && step.third.width === '5%', JSON.stringify(step));
     check('the panel of the backup shows the same step', step.foot === 'Checking the backup · 42%' && step.footLater === 'Checking the backup · 77%' && step.footSame && step.top && step.gone, JSON.stringify(step));
 
     await browser.setViewport(390, 738, true);
@@ -696,7 +709,7 @@ async function main() {
       out.bar = parts(document.getElementById('jobbar'), '.trunc');
       out.barStep = small('jobStep');
       api = window.__api;
-      delete state.jobs.job_bar; renderJobbar();
+      delete state.jobs.job_bar; dropStep('job_bar'); renderJobbar();
       return out;
     })()`);
     await waitFor('the panel is gone', () => browser.evalJs(`getComputedStyle(document.getElementById('drawer')).visibility === 'hidden'`));

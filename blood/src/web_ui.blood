@@ -2760,11 +2760,12 @@ const STEP_WAIT = 500, steps = {};
 function noteStep(j) {
   if (!j.step || j.status !== 'running') { dropStep(j.id); return; }
   const total = j.step_total || 0, done = j.step_done || 0;
-  const at = { key: [j.stage, j.step, j.step_detail].join('|'), name: j.step, detail: j.step_detail || '', done, pct: total ? Math.min(100, Math.floor(done * 100 / total)) : -1 };
+  const at = { key: [j.stage, j.step, j.step_detail].join('|'), stage: j.stage || '', name: j.step, detail: j.step_detail || '', done, pct: total ? Math.min(100, Math.floor(done * 100 / total)) : -1 };
   /* Polling and live events can overtake each other, so within a step it never goes back. */
   const join = old => old.key === at.key ? { ...at, done: Math.max(old.done, done), pct: Math.max(old.pct, at.pct) } : at;
   const s = steps[j.id];
-  if (!s) { steps[j.id] = { shown: at, next: null, timer: 0 }; return; }
+  /* The next target of a job begins anew: the bar above names it already. */
+  if (!s || s.shown.stage !== at.stage) { dropStep(j.id); steps[j.id] = { shown: at, next: null, timer: 0 }; return; }
   if (s.shown.name === at.name) { clearTimeout(s.timer); s.next = null; s.shown = join(s.shown); return; }
   if (s.next && s.next.name === at.name) { s.next = join(s.next); return; }
   clearTimeout(s.timer);
