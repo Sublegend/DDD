@@ -2503,7 +2503,8 @@ test "the_version_is_the_same_everywhere" {
 
 test "the_guide_for_agents_says_how_to_begin" {
     let doc = ddd.mcp.llms_txt()
-    for part in ["## Setting DDD Up for Someone", "Ask only three questions", "## Recommended Setup Workflow", "docker exec ddd /ddd llms", "GET /api/auth/status", "POST /api/auth/login", "POST /api/auth/logout", "ddd_session", "Origin: http://",
+    for part in ["## Setting DDD Up for Someone", "Ask only three questions", "Options.o", "^AGE-SECRET-KEY-", "keep `127.0.0.1:8080:8080` until a password is set", "docker volume rm", "MSYS_NO_PATHCONV=1",
+                 "## Recommended Setup Workflow", "docker exec ddd /ddd llms", "GET /api/auth/status", "POST /api/auth/login", "POST /api/auth/logout", "ddd_session", "Origin: http://",
                  "POST /api/container-settings", "skips ALL volumes and bind mounts, including `/config`", "job-specific overrides",
                  "docker exec ddd /ddd containers --sizes --json", "ddd containers [<target>] [--sizes] [--json]", "`mount_sizes`", "`mount_size_errors`", "ddd settings set stack:media --skip-media", "ddd schedule add", "looks_like_media", "/api/schedules/<id>/run[?wait=true"] {
         assert doc.contains(part)
