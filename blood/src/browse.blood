@@ -276,7 +276,7 @@ pub fn check(dirs: ddd.storage.Dirs, archive: str, service: str, at: ddd.tar_gzi
     defer drop_stage(stage)
     let wanted = may_have_list(archive, service) && !ddd.posix.is_sealed_name(archive) && !has_list(dirs, archive, service) && try { std.sys.Fs.make_dir_all(stage)?; true } catch { _ => false }
     let body = if wanted { "${stage}/body" } else { "" }
-    let (scan, listed) = ddd.tar_gzip.check_archive_at(at, body, collect_entries, mut side)
+    let (scan, listed) = ddd.tar_gzip.check_archive_at(at, body, collect_entries, mut side, { (_: u64, _: u64) -> () => () })
     if wanted && scan.ok && !side.list_lost && stamp == ddd.state.check_stamp(dirs.backup, archive) {
         let dir = lists_dir(dirs.data)
         let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }

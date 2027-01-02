@@ -1292,7 +1292,7 @@ pub fn run(a: Args, sock_path: str, wanted: ddd.storage.Wanted) -> u8 needs { st
     opts.include_secrets = !a.no_secrets
     if a.changes { opts.style = "changes" }
     if a.cmd == "backup" {
-        let res = ddd.orchestrator.backup_container_with_options(sock_path, self_cfg, backup_dir, name, opts)
+        let res = provide { ddd.steps.Steps.Off } { ddd.orchestrator.backup_container_with_options(sock_path, self_cfg, backup_dir, name, opts) }
         ddd.mcp.record_mcp_backup(ctx, "backup", name, ddd.server.container_item(name, res))
         say(std.json.encode(res))
         return if res.ok { 0u8 } else { 1u8 }
@@ -1301,7 +1301,7 @@ pub fn run(a: Args, sock_path: str, wanted: ddd.storage.Wanted) -> u8 needs { st
     for i in 1u64..a.pos.len() { containers.push(a.pos[i].clone()) }
     if containers.is_empty() { containers = ddd.orchestrator.resolve_stack_containers(sock_path, self_cfg, name) }
     if containers.is_empty() { complain("No containers found for stack '${name}'"); return 1u8 }
-    let res = ddd.orchestrator.backup_stack_with_options(sock_path, self_cfg, backup_dir, name, containers, opts)
+    let res = provide { ddd.steps.Steps.Off } { ddd.orchestrator.backup_stack_with_options(sock_path, self_cfg, backup_dir, name, containers, opts) }
     ddd.mcp.record_mcp_backup(ctx, "stack_backup", name, ddd.server.stack_item(name, res))
     say(std.json.encode(res))
     if res.ok { 0u8 } else { 1u8 }

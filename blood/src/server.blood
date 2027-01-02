@@ -3689,7 +3689,7 @@ fn back_up_item(
     item: BackupItem,
     opts: ddd.orchestrator.BackupOptions,
     service_options: Vec<ddd.orchestrator.ServiceBackupOptions>,
-) -> ItemResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
+) -> ItemResult needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc, ddd.steps.Steps } {
     if item.kind != "stack" {
         let r = ddd.orchestrator.backup_container_with_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, opts)
         return container_item(item.name, r)
@@ -3752,13 +3752,14 @@ fn run_backup(
             status: "running",
             progress_pct: if whole { 5u64 + 90u64 * i / items.len() } else { 30u64 },
             stage: at,
+            step: ddd.steps.READY,
             started_epoch: now_s,
         }, "job_update", "Backing up ${item.name}…", now_s)
 
         // Until it is noted whose archive this is, it must not go offsite.
         let target = "${item.kind}:${item.name}"
         if !schedule_id.is_empty() { std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> () => st.making.push(target.clone()) } }
-        let res = back_up_item(ctx, item, opts, service_options)
+        let res = provide { ddd.steps.Steps.OfJob(st_shared.share(), job_id.clone()) } { back_up_item(ctx, item, opts, service_options) }
         let end_s = ddd.posix.now_epoch_secs()
         let stays_here = match schedule { .Some(sch) => !sch.offsite, .None => false }
         state_record_archive(st_shared, ctx.dirs(), res.archive, res.status, res.scope, schedule_id, stays_here)

@@ -63,6 +63,7 @@ pub struct GzipTarWriter {
     compressed_bytes: u64,
     deflate_ns: u64,
     write_ns: u64,
+    note: ddd.steps.Note, // says how far it is
 }
 
 pub fn GzipTarWriter.open(path: str, level: u8) -> GzipTarWriter needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -97,6 +98,7 @@ pub fn GzipTarWriter.open_with_threads(path: str, level: u8, max_threads: u64) -
         compressed_bytes: 0u64,
         deflate_ns: 0u64,
         write_ns: 0u64,
+        note: ddd.steps.Note { path: "" },
     }
 }
 
@@ -194,6 +196,7 @@ fn GzipTarWriter.drain(mut w: GzipTarWriter) needs { std.sys.Fs, std.tasks.Tasks
     }
     w.write_ns = w.write_ns + (std.perf.now_ns() - t1)
     w.cur = 0u64
+    w.note.tell(w.uncompressed_stream_bytes)
 }
 
 pub fn GzipTarWriter.write_raw(mut w: GzipTarWriter, data: [u8]) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -367,6 +370,7 @@ pub fn GzipTarWriter.write_header(
     typeflag: u8,
     linkname: str,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    w.note.tell(w.uncompressed_stream_bytes)
     let hdr = build_entry_header(name, mode, uid, gid, size, mtime, typeflag, linkname)
     w.write_raw(hdr.view_of())?
 }
@@ -1945,7 +1949,7 @@ pub struct Bundle {
 
 pub fn Bundle.open(path: str) -> Bundle needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let side = Side.new()
-    let scan = read_archive_with(whole(path), [], [], ReadHow { collect_entries: true, no_links: true, find_members: true }, mut side).0
+    let scan = read_archive_with(whole(path), [], [], ReadHow { collect_entries: true, no_links: true, find_members: true }, mut side, { (_: u64, _: u64) -> () => () }).0
     // The hashes are not those of the files, which were not read.
     for e in mut scan.entries { if e.path.starts_with("containers/") { e.sha256 = "" } }
     scan.archive_sha256 = ""
@@ -1971,8 +1975,8 @@ pub fn Bundle.of(b: Bundle, container: str) -> Option<Place> {
     b.file("${container}.tar.gz")
 }
 
-/// The hash of an archive as it is on the disk, empty when it cannot be read.
-pub fn sha256_of(at: Place) -> str needs { std.os.Libc, std.sys.Fs } {
+/// The hash of an archive as it is on the disk, empty when it cannot be read. `tell` gets how far into the file it is.
+pub fn sha256_of(at: Place, tell: |u64| -> ()) -> str needs { std.os.Libc, std.sys.Fs } {
     let raw = try { std.os.into_raw(std.sys.Fs.open(at.path, std.sys.OpenHow.ReadNonBlockNoFollow)?) } catch { std.sys.IoError { .. } => return "" }
     let fd = std.os.from_raw(raw)
     defer std.sys.Fs.close_quiet(move fd)
@@ -1989,6 +1993,7 @@ pub fn sha256_of(at: Place) -> str needs { std.os.Libc, std.sys.Fs } {
         sha.update(buf.view_of())
         pos = pos + n
         left = left - n
+        tell(pos)
     }
     ddd.posix.hex_encode_32(sha.finish())
 }
@@ -2005,10 +2010,10 @@ pub struct Side {
 pub fn Side.new() -> Side { Side { in_bundle: false, outer: std.crypto.Sha256.new(), read: 0u64, list_lost: false, members: [] } }
 
 /// Check an archive and write the list of its files as [list_archive] does, all in one go. An empty `list_path` or a list
-/// that cannot be written changes nothing about the result.
-pub fn check_archive_at(at: Place, list_path: str, collect_entries: bool, mut side: Side) -> (TarScanResult, Vec<ListedFile>) needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
+/// that cannot be written changes nothing about the result. `tell` gets how much of the archive is read, and of how much.
+pub fn check_archive_at(at: Place, list_path: str, collect_entries: bool, mut side: Side, tell: |u64, u64| -> ()) -> (TarScanResult, Vec<ListedFile>) needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let raw = if list_path.is_empty() { -1i32 } else { try { std.os.into_raw(std.sys.Fs.open(list_path, std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => -1i32 } }
-    let r = read_archive_with(at, [], [], ReadHow { collect_entries: collect_entries, list_fd: raw, list_soft: true }, mut side)
+    let r = read_archive_with(at, [], [], ReadHow { collect_entries: collect_entries, list_fd: raw, list_soft: true }, mut side, tell)
     if raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) } else { side.list_lost = true }
     r
 }
@@ -2036,7 +2041,7 @@ const PULSE_NS: u64 = 2000000000u64
 
 fn read_archive(at: Place, move targets: Vec<ExtractTarget>, wanted: Vec<ListedFile>, how: ReadHow) -> (TarScanResult, Vec<ListedFile>) needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let side = Side.new()
-    read_archive_with(at, move targets, wanted, how, mut side)
+    read_archive_with(at, move targets, wanted, how, mut side, { (_: u64, _: u64) -> () => () })
 }
 
 /// The next piece of an archive, which the hash of the bundle around it gets as well.
@@ -2057,6 +2062,7 @@ fn read_archive_with(
     wanted: Vec<ListedFile>,
     how: ReadHow,
     mut side: Side,
+    tell: |u64, u64| -> (),
 ) -> (TarScanResult, Vec<ListedFile>) needs { std.os.Libc, std.sys.Fs, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys } {
     let archive_path = at.path.clone()
     let fd_opt: Option<std.os.Fd> = try {
@@ -2131,6 +2137,7 @@ fn read_archive_with(
             }
             let s = io_buf.view_of()[0..n]
             feed_tar_bytes(mut machine, s)
+            tell(source.at - at.from, source.size - at.from)
             if !machine.error.is_empty() || machine.stopped { break }
         }
         let sha_hex = ddd.posix.hex_encode_32(source.sha.finish())
@@ -2187,6 +2194,7 @@ fn read_archive_with(
             cur_len = 0u64
         } else {
             cur_len = n
+            tell(source.at - at.from, source.size - at.from)
         }
     }
 
