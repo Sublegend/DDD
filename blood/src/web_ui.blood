@@ -221,7 +221,13 @@ button.jcol:hover { color: var(--text); text-decoration: underline; text-decorat
 .fold .ic, .fold-btn .ic { transition: transform 0.16s; }
 .fold[aria-expanded="true"] .ic, .fold-btn[aria-expanded="true"] .ic { transform: rotate(90deg); }
 .fold-btn { flex: none; width: 16px; height: 22px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
-.fold-btn:hover { color: var(--text); }
+.fold-btn:hover, .folds:hover .fold-btn { color: var(--text); }
+/* The name of what has more in it folds it, from the edge of the row up to the next column. Its buttons and tooltips lie above that area. */
+.folds { user-select: none; }
+.folds::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: calc(var(--name) + 30px); }
+.split .folds::before { width: 100%; }
+.folds .name > *, .folds .two { position: relative; }
+.folds .name-btn:hover { text-decoration: none; }
 .empty { padding: 56px 20px; text-align: center; color: var(--dim); }
 .empty strong { display: block; color: var(--text); font-weight: 550; margin-bottom: 4px; }
 /* Its can stands above the other cans, its words above the other buttons. */
@@ -580,7 +586,8 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
   .cols, .mr, .q, .ph-no { display: none !important; }
   .rows { border-top: 1px solid var(--line); }
   .r { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; padding: 10px 4px; }
-  .r .acts { grid-column: 2; grid-row: 1; }
+  .r .acts { grid-column: 2; grid-row: 1; position: relative; }
+  .folds::before { width: 100%; }
   .c[data-label] { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 10px; padding-left: 16px; }
   .c[data-label]::before { content: attr(data-label); width: 84px; flex: none; font-size: 13px; color: var(--muted); }
   .r-settings .sumc { grid-column: 1 / -1; padding-left: 16px; font-size: 13px; }
@@ -1790,9 +1797,10 @@ function dockerRow(kind, name, cs, open, st) {
   const says = stack ? s.text : bloodStatus(c), dot = stack ? s.dot : dotClass(c), never = kind === 'in' || sandbox || c.is_self && !stack ? '' : 'never backed up';
   const full = `<span class="dots ph-no">${metaLine(stack ? ['Stack', plural(cs.length, 'container'), ownNote(target)] : [imgName(c.image), ownNote(target)])}</span>
     <span class="dots only-sm-in">${metaLine([stack ? s.warn ? `<span class="warn">${s.text}</span>` : '' : imgName(c.image), stack ? 'Stack' : '', stack ? plural(cs.length, 'container') : mounts.length ? plural(mounts.length, 'mount') : '', busy ? 'backing up' : when || never, ownNote(target)])}</span>`;
+  const press = `data-act="${stack ? 'd-name' : 'open-docker'}" data-target="${esc(target)}"`;
   const rail = busy ? 'Backing up' : stack && s.warn ? `<span class="warn">${s.text}</span>` : metaLine([stack ? 'Stack' : '', when || esc(says)]);
   return `<div class="r r-docker tree ${kind}${state.flash === name && !stack ? ' flash' : ''}" data-act="open-docker" data-target="${esc(target)}" ${stack ? 'data-b-s' : 'data-b-c'}="${esc(name)}">
-    <div class="c c-name"><div class="name">${stack ? `<button class="fold-btn" data-act="d-fold" data-name="${esc(name)}" aria-expanded="${open}" title="${open ? 'Hide' : 'Show'} its containers" aria-label="Containers of ${esc(name)}">${icon('chev')}</button>` : ''}<span class="${dot}" title="${esc(stack ? s.text : c.state)}"></span><button class="name-btn trunc" data-act="open-docker" data-target="${esc(target)}">${esc(name)}</button>${!stack && c.db_type ? `<span class="tag">${esc(dbName(c.db_type))}</span>` : ''}${!stack && c.is_self ? '<span class="tag">this app</span>' : ''}${sandbox ? '<span class="tag">clone</span>' : ''}</div>${two(full, rail)}</div>
+    <div class="c c-name${stack ? ` folds" ${press}` : '"'}><div class="name">${stack ? `<button class="fold-btn" data-act="d-fold" data-name="${esc(name)}" aria-expanded="${open}" title="${open ? 'Hide' : 'Show'} its containers" aria-label="Containers of ${esc(name)}">${icon('chev')}</button>` : ''}<span class="${dot}" title="${esc(stack ? s.text : c.state)}"></span><button class="name-btn trunc" ${press}${stack ? ` aria-expanded="${open}"` : ''}>${esc(name)}</button>${!stack && c.db_type ? `<span class="tag">${esc(dbName(c.db_type))}</span>` : ''}${!stack && c.is_self ? '<span class="tag">this app</span>' : ''}${sandbox ? '<span class="tag">clone</span>' : ''}</div>${two(full, rail)}</div>
     <div class="c x ph-no">${jobsCol(stack ? 'stack' : 'container', name, stack ? '' : c.stack_name, !stack && c.is_self, !!sandbox)}</div>
     ${cell('Data', mounts.length ? plural(mounts.length, 'mount') : '<span class="muted">—</span>', left ? 'skips ' + plural(left, 'folder') : '', 'num dim', 'ph-no c-data')}
     ${cell('Last backup', busy ? 'Running now' : lb ? timeTag(lb.modified_epoch) : withStack ? 'With the stack' : never ? 'Never' : '—', lb && !busy ? fmtBytes(lb.size_bytes) : '', lb || busy ? '' : 'muted', 'ph-no')}
@@ -1813,8 +1821,12 @@ function stackState(cs) {
   const text = up === cs.length ? up + ' running' : up ? up + ' of ' + cs.length + ' running' : 'Stopped';
   return { text: bad ? bad + (bad === 1 ? ' needs attention' : ' need attention') : text, warn: bad > 0 || (up > 0 && up < cs.length), dot: !up && !bad ? 'dot off' : bad || up < cs.length ? 'dot wait' : 'dot' };
 }
+/* What is unfolded. A search opens everything it finds something in, and what is folded then is only folded for that search. */
+const isOpen = (view, key) => view.seek ? !view.shut.has(key) : view.open.has(key);
+function setOpen(view, key, on) { const keys = view.seek ? view.shut : view.open; if (on === !!view.seek) keys.delete(key); else keys.add(key); }
+function seekIn(view, what) { if (view.seek !== what) { view.seek = what; view.shut.clear(); } }
 /* The order of the names, which this browser remembers, and the stacks that are open. */
-const dView = { down: false, open: new Set() };
+const dView = { down: false, open: new Set(), shut: new Set(), seek: '' };
 try { dView.down = localStorage.getItem('ddd-docker') === 'down'; } catch { /* A to Z */ }
 const byName = (a, b) => (dView.down ? -1 : 1) * a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
 function renderDocker() {
@@ -1840,14 +1852,14 @@ function renderDocker() {
     return !q || [c.name, c.image, c.stack_name, c.service_name, c.db_type].join(' ').toLowerCase().includes(q);
   };
   /* A search or a filter opens the stacks it finds something in. */
-  const seek = !!q || state.filter !== 'all';
+  seekIn(dView, q || state.filter !== 'all' ? state.filter + ' ' + q : '');
   const items = stacks.map(st => ({ name: st.name, st, cs: (st.containers || []).filter(match).sort(byName) })).filter(x => x.cs.length)
     .concat((state.discovery.standalone || []).filter(match).map(c => ({ name: c.name, c }))).sort(byName);
   $('v-docker').querySelector('.list').classList.toggle('has-clones', items.some(x => x.st ? !!stackSandboxId(x.st) : !!x.c.sandbox_id));
   if (state.flash) for (const x of items) if (x.st && x.cs.some(c => c.name === state.flash)) dView.open.add(x.name);
   const want = items.flatMap(x => {
     if (!x.st) return [['container:' + x.name, dockerRow('solo', x.name, [x.c])]];
-    const open = seek || dView.open.has(x.name);
+    const open = isOpen(dView, x.name);
     return [['stack:' + x.name, dockerRow('stack', x.name, x.st.containers || [], open, x.st)], ...(open ? x.cs.map(c => ['container:' + c.name, dockerRow('in', c.name, [c])]) : [])];
   });
   drawRows('docker', want, all.length
@@ -1856,6 +1868,7 @@ function renderDocker() {
   const fl = state.flash && $('dockerList').querySelector('.flash');
   if (fl) { state.flash = ''; fl.scrollIntoView({ block: 'nearest' }); }
 }
+function foldStack(name, on = !isOpen(dView, name)) { setOpen(dView, name, on); growing = true; renderDocker(); growing = false; }
 function setFilter(f) {
   state.filter = f;
   $('cFilter').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === f)));
@@ -1902,7 +1915,7 @@ function integrity(file) {
   return '<span class="state muted">Not checked</span>';
 }
 /* How the list is sorted. This browser remembers it. */
-const bView = { by: 'created', down: true, job: '', open: new Set() };
+const bView = { by: 'created', down: true, job: '', open: new Set(), shut: new Set(), seek: '' };
 try { const v = JSON.parse(localStorage.getItem('ddd-backups')); if (v) { bView.by = v.by === 'size' ? 'size' : 'created'; bView.down = v.down !== false; } } catch { /* the usual order */ }
 function setBackupView(change) {
   Object.assign(bView, change);
@@ -1980,14 +1993,14 @@ function backupRow(b, cls) {
     ${backupCells(b)}
   </div>`;
 }
-/* The row of a target with several backups opens the latest one, and its arrow shows all of them.
+/* The row of a target with several backups opens the latest one, and its name shows all of them.
    A search or filter can hide some of the group: then it cannot be deleted as a whole. */
 function targetHead(g, open) {
   const b = g.latest, all = plural(g.items.length, 'backup'), says = open ? 'Hide' : 'Show', kind = b.kind === 'stack' ? 'Stack' : 'Container';
   const fold = `data-act="b-fold" data-key="${esc(g.key)}" aria-expanded="${open}" title="${says} all ${all}"`;
   const badOlder = g.items.slice(1).filter(x => state.verified[x.filename] === false || state.notArchive[x.filename]).length;
   return `<div class="r r-backups tree grp" data-act="inspect" data-file="${esc(b.filename)}">
-    <div class="c c-name"><div class="name"><button class="fold-btn" ${fold} aria-label="${says} all ${all} of ${esc(b.target_name)}">${icon('chev')}</button><span class="${checkDot(b)}"></span><button class="name-btn trunc" data-act="inspect" data-file="${esc(b.filename)}" data-tip="${esc(b.filename)}">${esc(b.target_name)}</button><button class="tag act num" ${fold} aria-label="${says} all ${all}">${g.items.length}<span class="w">&nbsp;backups</span></button></div>
+    <div class="c c-name folds" data-act="b-fold" data-key="${esc(g.key)}"><div class="name"><button class="fold-btn" tabindex="-1" ${fold} aria-label="${says} all ${all} of ${esc(b.target_name)}">${icon('chev')}</button><span class="${checkDot(b)}"></span><button class="name-btn trunc" data-act="b-fold" data-key="${esc(g.key)}" aria-expanded="${open}" data-tip="${esc(b.filename)}">${esc(b.target_name)}</button><button class="tag act num" tabindex="-1" ${fold} aria-label="${says} all ${all}">${g.items.length}<span class="w">&nbsp;backups</span></button></div>
       ${two(`<span class="dots ph-no">${metaLine(open ? [kind] : [kind, typeOf(b), b.encrypted ? 'Encrypted' : ''])}</span><span class="dots only-sm-in">${open ? metaLine([all, fmtBytes(g.total_bytes) + ' total', kind]) : backupMeta(b, { kind: true, count: g.items.length, badOlder })}</span>`, metaLine(open ? [fmtBytes(g.total_bytes) + ' total'] : [timeTag(b.modified_epoch), fmtBytes(b.size_bytes)]))}</div>
     ${!open ? backupCells(b, g, badOlder) : `<div class="c x ph-no"></div>${cell('Size', fmtBytes(g.total_bytes) + ' total', null, 'num dim', 'ph-no')}<div class="c x ph-no"></div><div class="c x ph-no"></div>
     <div class="x acts">${g.items.length === groupOf(g.key).length ? `<button class="del-all bk-icon" data-act="delete-all" data-key="${esc(g.key)}" aria-label="Delete all ${all} of ${esc(b.target_name)}"><span class="icon-btn">${icon('trash')}</span><span>Delete all</span></button>` : ''}</div>`}
@@ -2112,9 +2125,10 @@ function renderBackups() {
   $('backupOpts').hidden = !state.backups.length;
   $('bSort').value = bView.by + (bView.down ? '-down' : '-up');
   setHtml($('backupCols'), `<span>Archive</span>${sortHead('created', 'Created', 'newest first', 'oldest first')}${sortHead('size', 'Size', 'largest first', 'smallest first')}<span>Made by</span><span>Checksums</span>`, '', true);
+  seekIn(bView, q);
   const want = backupGroups(rows).flatMap(g => {
     if (g.items.length === 1) return [['f:' + g.latest.filename, backupRow(g.latest, 'solo')]];
-    const open = !!q || bView.open.has(g.key);
+    const open = isOpen(bView, g.key);
     return [['g:' + g.key, targetHead(g, open)], ...(open ? g.items.map(b => ['f:' + b.filename, backupRow(b, 'in')]) : [])];
   });
   drawRows('backups', want, state.backups.length
@@ -3893,7 +3907,7 @@ function openInspect(file, calm) {
   const item = state.backups.find(b => b.filename === file);
   if (!item) { toast('That archive is no longer in the backup folder', 'err'); return false; }
   if (state.view !== 'backups') switchView('backups');
-  if (!isNewest(item) && !rowOf('backups', 'f:' + file)) { bView.open.add(item.kind + ':' + item.target_name); renderBackups(); }
+  if (!isNewest(item) && !rowOf('backups', 'f:' + file)) { setOpen(bView, item.kind + ':' + item.target_name, true); renderBackups(); }
   if (sel.backups !== file) openPane('backups', file, calm);
   return true;
 }
@@ -4793,10 +4807,12 @@ const ACTIONS = {
   'cfg-load': () => $('cfgInput').click(),
   'cfg-away': () => { const s = $('cfgPick'); loadConfig({ offsite: s.value }, 'the copy from ' + s.selectedOptions[0].textContent); },
   'd-sort': () => { dView.down = !dView.down; try { localStorage.setItem('ddd-docker', dView.down ? 'down' : 'up'); } catch { /* only for now */ } renderDocker(); },
-  'd-fold': d => { if (!dView.open.delete(d.name)) dView.open.add(d.name); growing = true; renderDocker(); growing = false; },
+  'd-fold': d => foldStack(d.name),
+  /* Beside another pane the name of a stack leads to the stack, and shows what is in it. */
+  'd-name': d => { const name = cutTarget(d.target), go = sel.docker && sel.docker !== d.target; foldStack(name, go || !isOpen(dView, name)); if (go) openDocker(d.target); },
   'delete-all': d => deleteGroup(d.key),
   'b-sort': d => setBackupView(bView.by === d.by ? { down: !bView.down } : { by: d.by, down: true }),
-  'b-fold': d => { if (!bView.open.delete(d.key)) bView.open.add(d.key); growing = true; renderBackups(); growing = false; },
+  'b-fold': d => { setOpen(bView, d.key, !isOpen(bView, d.key)); growing = true; renderBackups(); growing = false; },
   'rm-sandbox': d => removeSandbox(d.id, d.name),
   inspect: d => { if (d.file !== sel.backups) openInspect(d.file); },
   delete: d => deleteArchive(d.file),

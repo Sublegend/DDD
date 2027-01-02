@@ -222,9 +222,10 @@ async function launchBrowser() {
     fs.writeFileSync(path.join(process.env.DDD_SHOTS, name + '.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   };
   // A real key and a real mouse: el.click() also works on what is inert.
-  const key = async (k, code = 0) => { for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: k, code: k, windowsVirtualKeyCode: code }); };
-  const press = async selector => {
-    const at = await evalJs(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) throw new Error('Nothing to press: ' + ${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+  const key = async (k, code = 0) => { for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: k, code: k, windowsVirtualKeyCode: code, ...(k === 'Enter' && type === 'keyDown' ? { text: '\r' } : {}) }); };
+  // In the middle, or so many pixels from its left and top edge.
+  const press = async (selector, dx, dy) => {
+    const at = await evalJs(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) throw new Error('Nothing to press: ' + ${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.left + ${dx ?? 'r.width / 2'}, y: r.top + ${dy ?? 'r.height / 2'} }; })()`);
     for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 });
   };
   const click = selector => evalJs(`(() => {
@@ -851,17 +852,47 @@ async function main() {
       return { left: Math.round(name.left), list: [list.left, list.right].map(Math.round), pane: [pane.left, pane.right].map(Math.round), sort: shown('.sort'), filter: shown('#cFilter'), acts: shown('.r .acts'), quick: shown('.r > .q'), kids: shown('.r.in') };
     })()`;
     const table = await browser.evalJs(seenRail);
+    // The name of a stack folds it, and the rest of its row opens it
+    const stackRow = '#dockerList .r[data-key="stack:demo-stack"]', groupRow = '#backupList .r[data-key="g:container:app-one"]';
+    const tree = row => browser.evalJs(`(() => { const r = document.querySelector('${row}'), next = r.nextElementSibling; return { open: sel[state.view], kids: next && next.classList.contains('in') ? 1 : 0, says: [...new Set([...r.querySelectorAll('[aria-expanded]')].map(e => e.getAttribute('aria-expanded')))].join(), focus: document.activeElement.className }; })()`);
+    const zones = async (row, more = []) => {
+      const seen = [];
+      for (const at of [[row, 3, 3], [row + ' .name-btn'], [row + ' .two', 60], [row + ' .c:nth-child(2)', -5], [row + ' .fold-btn'], ...more]) { await browser.press(...at); await sleep(60); seen.push(await tree(row)); }
+      return seen;
+    };
+    const folds = (seen, open = '') => seen.every((x, i) => x.open === open && (x.kids > 0) === (i % 2 === 0) && x.says === String(i % 2 === 0));
+    const byMouse = await zones(stackRow, [[stackRow + ' .name-btn']]);
+    check('the whole name of a stack folds it, up to the next column, and opens no pane', folds(byMouse), JSON.stringify(byMouse));
+    const byKey = [];
+    await browser.evalJs(`document.querySelector('${stackRow} .name-btn').focus()`);
+    for (const k of [['Enter', 13], [' ', 32]]) { await browser.key(...k); await sleep(60); byKey.push(await tree(stackRow)); }
+    check('Enter and Space on the name do the same, and the focus stays on it', folds(byKey) && byKey.every(x => /name-btn/.test(x.focus)), JSON.stringify(byKey));
+    await browser.evalJs(`(() => { const q = document.getElementById('cSearch'); q.value = 'demo-stack'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    const sought = [await tree(stackRow)];
+    for (let i = 0; i < 2; i++) { await browser.press(stackRow + ' .name-btn'); await sleep(60); sought.push(await tree(stackRow)); }
+    await browser.evalJs(`(() => { const q = document.getElementById('cSearch'); q.value = ''; q.dispatchEvent(new Event('input', { bubbles: true })); document.activeElement.blur(); })()`);
+    check('a stack that a search opened can be folded too, and is closed again after the search', folds(sought) && !(await tree(stackRow)).kids, JSON.stringify(sought));
     await browser.press('#dockerList .r[data-key="stack:demo-stack"] .c:nth-child(2)');
     await settle();
     const rail = await browser.evalJs(seenRail);
     check('a row opens its pane, and the table becomes a rail without sorting, filters and buttons', table.sort === 1 && table.filter === 1 && table.acts >= 4 && !table.quick && !rail.sort && !rail.filter && !rail.acts && rail.quick >= 4 && (await at()).open === 'stack:demo-stack', JSON.stringify({ table, rail }));
     check('the names stay where they are in the list, and both parts stand in the middle', Math.abs((rail.left - rail.list[0]) - (table.left - table.list[0])) <= 1 && rail.pane[0] >= rail.list[1] && Math.abs((rail.list[0] + rail.pane[1]) / 2 - 640) <= 12 && Math.abs((table.list[0] + table.list[1]) / 2 - 640) <= 12, JSON.stringify({ table, rail }));
-    check('only the arrow shows the containers of a stack', table.kids === 0 && rail.kids === 0);
+    check('opening a stack does not unfold it', table.kids === 0 && rail.kids === 0);
     await browser.press('#dockerList .r[data-key="stack:demo-stack"] .fold-btn');
     await settle();
     await browser.press('#dockerList .r.in[data-key="container:demo-stack-web-1"] .name-btn');
     await settle();
     check('a container of a stack has a pane of its own, and its row says so', await browser.evalJs(`sel.docker === 'container:demo-stack-web-1' && document.querySelector('#dockerList .r.on').dataset.key === sel.docker && document.querySelectorAll('#dockerList [aria-current]').length === 1 && document.getElementById('pdHead').innerText.includes('In stack demo-stack')`));
+    const inRail = [];
+    for (const at of [[stackRow + ' .fold-btn'], [stackRow + ' .name-btn'], [stackRow + ' .name-btn'], [stackRow, 3, 3]]) { await browser.press(...at); await settle(); inRail.push(await tree(stackRow)); }
+    check('in the rail the arrow only folds', inRail[0].open === 'container:demo-stack-web-1' && !inRail[0].kids, JSON.stringify(inRail));
+    check('the name leads from a container back to its stack and unfolds it, and then folds it', inRail.slice(1).every((x, i) => x.open === 'stack:demo-stack' && (x.kids > 0) === (i !== 1)), JSON.stringify(inRail));
+    await browser.press('#dockerList .r[data-key="container:app-one"]', 100);
+    await settle();
+    await browser.press(stackRow + ' .two', 60);
+    await settle();
+    const fromOther = await tree(stackRow);
+    check('coming from another container it stays unfolded', fromOther.open === 'stack:demo-stack' && fromOther.kids > 0, JSON.stringify(fromOther));
     await browser.evalJs(`openBackup('stack', 'demo-stack')`);
     const ticks = () => browser.evalJs(`[...document.querySelectorAll('#pdBody input[type=checkbox]')].map(e => e.checked).join()`);
     const wasTicked = await ticks();
@@ -895,18 +926,23 @@ async function main() {
 
     // Backups: the rail shows the same tree
     await browser.evalJs(`switchView('backups'); bView.open.clear(); renderBackups()`);
+    const groupByMouse = await zones(groupRow, [[groupRow + ' .tag.act']]);
+    check('the whole name of a group folds it, and opens no backup', folds(groupByMouse), JSON.stringify(groupByMouse));
     await browser.press('#backupList .r.grp .c:nth-child(2)');
     await settle();
     const newest = await browser.evalJs(`({ right: sel.backups === groupOf('container:app-one')[0].filename, kids: document.querySelectorAll('#backupList .r.in').length, on: document.querySelector('#backupList .r.on').className })`);
     check('a group opens its latest backup, and stays closed', newest.right && !newest.kids && /grp/.test(newest.on), JSON.stringify(newest));
     await browser.press('#backupList .r.grp .fold-btn');
     await sleep(300);
-    const tree = await browser.evalJs(`[...document.querySelectorAll('#backupList .r.in')].map(r => r.innerText.replace(/\\s+/g, ' '))`);
-    check('the arrow shows the older ones in the rail, with date and size', tree.length === 2 && tree.every(t => /\d.*(B|KiB|MiB)/.test(t)) && await browser.evalJs(`document.querySelector('#backupList .r.on').classList.contains('in')`), JSON.stringify(tree));
+    const older = await browser.evalJs(`[...document.querySelectorAll('#backupList .r.in')].map(r => r.innerText.replace(/\\s+/g, ' '))`);
+    check('the arrow shows the older ones in the rail, with date and size', older.length === 2 && older.every(t => /\d.*(B|KiB|MiB)/.test(t)) && await browser.evalJs(`document.querySelector('#backupList .r.on').classList.contains('in')`), JSON.stringify(older));
     await settle();
     await browser.press('#backupList .r.in + .r.in .name-btn');
     await settle();
     check('an older one opens from there', await browser.evalJs(`sel.backups === groupOf('container:app-one')[1].filename && document.getElementById('pbHead').innerText.includes(sel.backups)`));
+    const was = await browser.evalJs('sel.backups'), railFolds = [];
+    for (const at of [[groupRow + ' .name-btn'], [groupRow, 3, 3]]) { await browser.press(...at); await settle(); railFolds.push(await tree(groupRow)); }
+    check('in the rail the name of a group folds it, and the open backup stays', railFolds.every((x, i) => x.open === was && (x.kids > 0) === (i === 1)), JSON.stringify(railFolds));
     await browser.shot('backups-tree');
     await browser.evalJs(`document.getElementById('insRestore').focus()`);
     await browser.click('#insRestore');
@@ -1155,6 +1191,13 @@ async function main() {
         await browser.evalJs(`switchView('docker')`);
         await sleep(150);
         const dWidths = await browser.evalJs(`[...document.querySelectorAll('#dockerList .r .c-name')].map(e => Math.round(e.getBoundingClientRect().width))`);
+        const phone = [];
+        await browser.evalJs(`dView.open.clear(); renderDocker()`);
+        for (const at of [[stackRow + ' .name-btn'], [stackRow + ' .two', 60]]) { await browser.press(...at); await sleep(60); phone.push(await tree(stackRow)); }
+        await browser.press(stackRow + ' .acts .btn'); await settle();
+        check('on a phone the name folds a stack, and its button opens it', folds(phone) && (await tree(stackRow)).open === 'stack:demo-stack', JSON.stringify(phone));
+        await browser.evalJs(`closePane()`);
+        await settle();
         check('mobile Docker container names have readable width (>= 140px)', dWidths.length > 0 && Math.min(...dWidths) >= 140, JSON.stringify(dWidths));
       }
     }
