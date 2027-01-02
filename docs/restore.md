@@ -4,9 +4,9 @@
 
 Most Docker backup tools hand you a tarball and leave reconstruction to you. DDD treats restore as a **transactional, pre-flighted workflow** — verifying checksums, checking host conflicts, holding old data aside for crash-safe rollback, matching database/image versions, and relocating paths when moving machines.
 
-## 4-Step Guided Restore Wizard
+## Guided Restore Flow
 
-Every restore follows the same safe sequence (available in both the Web UI and `/ddd restore`):
+Every restore follows the same safe sequence — in the Web UI (**Backups → Restore** drawer) and via `/ddd restore`:
 
 1. **Select Archive** from the list (or fetch one from offsite storage first).
 2. **Inspect** — Shows the Golden Record, files, and when every checksum was last compared. An archive that was never checked, has changed, or failed its last check is verified now.
@@ -46,7 +46,7 @@ Every restore follows the same safe sequence (available in both the Web UI and `
 
 ## Incomplete Backups & Excluded Files
 
-- **Files a backup missed:** When DDD cannot read a file, the backup says so (`files_missed`, and the first 100 paths in `missed_paths`), and pre-flight shows a warning. An in-place restore from it is refused, because replacing the old contents would delete the only copy of those files. Restore a sandbox clone instead, or accept it with `--allow-incomplete` (`allow_incomplete: true`, or the checkbox in the wizard).
+- **Files a backup missed:** When DDD cannot read a file, the backup says so (`files_missed`, and the first 100 paths in `missed_paths`), and pre-flight shows a warning. An in-place restore from it is refused, because replacing the old contents would delete the only copy of those files. Restore a sandbox clone instead, or accept it with `--allow-incomplete` (`allow_incomplete: true`, or the checkbox in the **Restore** drawer).
 - **Files you excluded:** They stay on this computer when a volume or folder is replaced. DDD checks that they can be brought back before it deletes anything old, and otherwise undoes the restore. If bringing them back fails after that point, the restore reports an error, names the `.ddd-keeping-*` folder they are in, and does not start the container.
 
 ---
@@ -93,7 +93,7 @@ docker exec ddd /ddd restore <archive> --file <path>
 
 When restoring on a different host (or reorganizing your disk), you can relocate the whole app into one folder:
 
-- Choose a target folder in the Restore Wizard (or pass `--app-folder <path>`, plus `--app-from <old-path>` if the archive doesn't record the app's original root).
+- Choose a target folder in the **Restore** drawer (or pass `--app-folder <path>`, plus `--app-from <old-path>` if the archive doesn't record the app's original root).
 - Compose files, `.env`, and all bind-mounted folders inside the app move together, preserving their relative layout.
 - Moving across operating systems (e.g., Linux `/home/me/app` → Windows `C:\Docker\app`), DDD suggests an appropriate destination and flags any lines in Compose files that still reference the old absolute path.
 - Only bind mounts that lived *outside* the app folder (such as an external drive that doesn't exist on the new host) ask for a new path.

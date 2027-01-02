@@ -170,7 +170,7 @@ https://github.com/user-attachments/assets/571f4213-14b5-411e-acae-0d4af9dc6c4c
 
 https://github.com/user-attachments/assets/907560fb-438c-4191-ac38-95b801ec0030
 
-*Verifying an archive, browsing/restoring a single file, and walking through the 4-step Restore Wizard.*
+*Verifying an archive, browsing/restoring a single file, and walking through a guided restore.*
 
 </details>
 
@@ -256,10 +256,10 @@ Measured on a headless **Dell Wyse 5070** (Pentium Silver J5005, 4 cores @ 1.50 
 | Guide | Topics |
 |---|---|
 | [Why DDD & How It Compares](docs/why-ddd.md) | Application-level DR model, 2 a.m. failure-mode guards, comparison & honest trade-offs |
-| [Getting Started & Configuration](docs/getting-started.md) | Deployment, updating, Web UI views, mount-marker guard, Windows + NAS, environment variables |
+| [Getting Started & Configuration](docs/getting-started.md) | Deployment, updating, Web UI overview, mount-marker guard, Windows + NAS, environment variables |
 | [Setup Guide for AI Agents](docs/ai-setup.md) | What an AI should look at, ask, set up and report when it is told "help me set this up" |
 | [Backups, Databases & Hooks](docs/backups.md) | Settings vs jobs vs one-off backups, DB strategies, incremental backups, saved images, exclusions, hooks, jobs & retention |
-| [Guided Restore & Moving Hosts](docs/restore.md) | Restore Wizard, Mode A/B, stack rollback, single-file restore, CIFS/NFS, `--app-folder` |
+| [Guided Restore & Moving Hosts](docs/restore.md) | Guided restore, Mode A/B, stack rollback, single-file restore, CIFS/NFS, `--app-folder` |
 | [Encryption & Offsite Copies](docs/encryption-and-offsite.md) | `age` keys & rotation, standalone decryption, S3 Object Lock, WebDAV, another drive |
 | [CLI, REST API & MCP Integration](docs/cli-and-mcp.md) | `/ddd` commands, setup from the command line, Bearer tokens, `?wait=true`, `/llms.txt` & `ddd llms`, MCP tools |
 | [Monitoring, Checks & Metrics](docs/monitoring.md) | Notifications, heartbeats, monthly checks, restore drills, Prometheus `/metrics` |

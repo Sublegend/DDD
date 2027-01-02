@@ -34,7 +34,7 @@ Storage media can silently corrupt data over time. By default, DDD re-reads ever
 Restore drills go beyond checksum verification (disabled by default; enable a schedule or click **Test now** under **Settings → Backups & alerts**, or use `ddd drill set --days 30` and `ddd drill run stack:<name>`):
 
 - DDD restores the newest backup of each container and stack as an isolated copy, loads any database dump, waits until every container becomes healthy or stays running, and then deletes all drill containers, volumes, networks, and temporary images (labeled `ddd.drill=true`, also cleaned up on startup).
-- **Network & host isolation:** Drill containers have no published ports, no host bind mounts, no Docker socket access, and no outbound internet access by default (preventing a test clone from sending duplicate emails or polling queues). Apps that refuse to boot without internet access can opt into **Let the copies reach the internet** or be excluded from drills.
+- **Network & host isolation:** Drill containers have no published ports, no host bind mounts, no Docker socket access, and no outbound internet access by default (preventing a test clone from sending duplicate emails or polling queues). Apps that refuse to boot without internet access can opt into **Allow internet access during drills** or be excluded from drills.
 - Drills run sequentially and never overlap with scheduled backups (a due backup waits for the current drill to finish).
 - A passing drill proves the container starts and stays healthy; it cannot validate application-level business logic.
 
