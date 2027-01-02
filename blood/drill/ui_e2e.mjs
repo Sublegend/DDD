@@ -223,10 +223,42 @@ async function launchBrowser() {
   };
   // A real key and a real mouse: el.click() also works on what is inert.
   const key = async (k, code = 0) => { for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: k, code: k, windowsVirtualKeyCode: code, ...(k === 'Enter' && type === 'keyDown' ? { text: '\r' } : {}) }); };
+  // Until nothing slides or changes its size any more. How long that takes depends on how busy the computer is.
+  const calm = () => evalJs(`new Promise(done => {
+    const end = performance.now() + 5000;
+    const slides = a => a instanceof CSSTransition && a.playState === 'running' && !a.effect.pseudoElement && !a.effect.target.closest('.ic, .track, .up-track')
+      && /^(transform|font-size|(max-|min-)?(width|height)|(margin|padding).*)$/.test(a.transitionProperty);
+    const look = () => { if (performance.now() > end || !document.getAnimations().some(slides)) done(); else setTimeout(look, 16); };
+    look();
+  })`);
+  const settle = async () => { await sleep(450); await calm(); };
   // In the middle, or so many pixels from its left and top edge.
+  // What is below the mouse can move away, or be drawn again, between looking for it and letting the button go. Such a press
+  // reaches nobody, so it is repeated. One that lands on something else from the start, as on what is inert or covered, is not.
   const press = async (selector, dx, dy) => {
-    const at = await evalJs(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) throw new Error('Nothing to press: ' + ${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.left + ${dx ?? 'r.width / 2'}, y: r.top + ${dy ?? 'r.height / 2'} }; })()`);
-    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 });
+    for (let tries = 0; tries < 3; tries++) {
+      await calm();
+      const at = await evalJs(`(() => {
+        const e = document.querySelector(${JSON.stringify(selector)});
+        if (!e) throw new Error('Nothing to press: ' + ${JSON.stringify(selector)});
+        e.scrollIntoView({ block: 'center' });
+        const r = e.getBoundingClientRect(), x = r.left + ${dx ?? 'r.width / 2'}, y = r.top + ${dy ?? 'r.height / 2'}, hit = document.elementFromPoint(x, y);
+        const got = window.__press = { mousedown: false, mouseup: false };
+        for (const type of Object.keys(got)) window.addEventListener(type, ev => { got[type] = ev.target === hit; }, { capture: true, once: true });
+        return { x, y };
+      })()`);
+      // Both at once: nothing waits for an answer while the button is down.
+      await Promise.all(['mousePressed', 'mouseReleased'].map(type => send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 })));
+      if (await evalJs(`__press.mousedown && __press.mouseup`)) return;
+      console.log(`  note  the page moved below the mouse, pressing again: ${selector}`);
+    }
+    throw new Error(`The page keeps moving below the mouse: ${selector}`);
+  };
+  // `go` leads to a new page. Until that is there, the old one still answers, and may look just like it.
+  const load = async (label, go, ready) => {
+    await evalJs(`window.__oldPage = true`);
+    await go();
+    return waitFor(label, async () => await evalJs(`!window.__oldPage && document.readyState === 'complete'`) && ready(), 20000);
   };
   const click = selector => evalJs(`(() => {
     const el = document.querySelector(${JSON.stringify(selector)});
@@ -238,6 +270,7 @@ async function launchBrowser() {
     // Scrolling hides a tooltip, and its event comes a frame later. So it has to be over before the mouse arrives.
     await evalJs(`document.querySelector(${JSON.stringify(selector)})?.scrollIntoView({ block: 'center' })`);
     await sleep(150);
+    await calm();
     const box = await evalJs(`(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) throw new Error('Missing hover target: ' + ${JSON.stringify(selector)});
@@ -249,7 +282,7 @@ async function launchBrowser() {
   };
 
   return {
-    send, evalJs, setViewport, click, press, key, hover, shot,
+    send, evalJs, setViewport, click, press, key, hover, shot, settle, load,
     close: async () => {
       try { await Promise.race([send('Browser.close'), sleep(2000)]); } catch {}
       try { ws.close(); } catch {}
@@ -471,6 +504,8 @@ async function main() {
     const cleared = await browser.evalJs(`(async () => { ed().d.exclude = ['web:/x']; renderScheduleItems(); const shown = document.getElementById('schItems').innerText; document.querySelector('[data-act="sch-own-clear"]').click(); for (const t of ['stack:arr', 'container:player']) await post('/api/container-settings', { target: t }); await loadContainers(); return { shown, left: ed().d.exclude.length, hidden: document.getElementById('schItems').hidden }; })()`);
     check('What an older job leaves out by itself is shown and can be included again', cleared.shown.includes('web:/x') && cleared.left === 0 && cleared.hidden, JSON.stringify(cleared));
     await browser.evalJs(`(() => { const n = document.getElementById('schName'); n.value = 'Nightly'; n.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    // Not every day, as suggested: a job that never ran is due at once, and would start by itself in the middle of what follows.
+    await browser.evalJs(`for (const [id, value] of [['schEvery', 'custom'], ['schExpr', '0 3 1 1 *']]) { const e = document.getElementById(id); e.value = value; for (const type of ['input', 'change']) e.dispatchEvent(new Event(type, { bubbles: true })); }`);
     check('a job that is not saved yet has its own row, marked', await browser.evalJs(`/Nightly\\s*Unsaved/.test(document.querySelector('#schedules .r.on').innerText) && document.getElementById('schSave').textContent === 'Create job'`));
     await browser.click('#schSave');
     await waitFor('Nightly job saved', () => browser.evalJs(`state.schedules.some(s => s.name === 'Nightly') && sel.jobs === state.schedules.find(s => s.name === 'Nightly').id`));
@@ -842,7 +877,7 @@ async function main() {
     check('with access tokens only, no password is asked for', /DDD_PASSWORD/.test(locked.text) && !locked.field, JSON.stringify(locked));
 
     // The layers: a table that becomes a rail, the pane beside it, and a drawer above both
-    const settle = () => sleep(450);
+    const { settle } = browser;
     const at = () => browser.evalJs(`({ view: state.view, open: sel[state.view], drawer, focus: document.activeElement.closest('.r')?.dataset.key || document.activeElement.id || document.activeElement.dataset.act || document.activeElement.tagName })`);
     await browser.evalJs(`document.activeElement.blur(); switchView('docker'); dView.open.clear(); renderDocker()`);
     await settle();
@@ -1100,8 +1135,7 @@ async function main() {
       await browser.key('Escape', 27);
       check(`the drawer (${kind}) opens above it, and Esc closes only that`, up.drawer === kind && !back.drawer && back.view === 'settings' && back.focus === 'setKeep' && (await page()).shown, JSON.stringify({ up, back }));
     }
-    await browser.send('Page.reload');
-    await waitFor('the page after a reload', () => browser.evalJs(`document.readyState === 'complete' && typeof setAll !== 'undefined' && document.getElementById('login').hidden && state.view === 'settings' && document.getElementById('setKeep').value === '11'`), 20000);
+    await browser.load('the page after a reload', () => browser.send('Page.reload'), () => browser.evalJs(`typeof setAll !== 'undefined' && document.getElementById('login').hidden && state.view === 'settings' && document.getElementById('setKeep').value === '11'`));
     const stays = await page();
     check('the choice is still there after a reload', stays.shown && stays.parts === 11 && !stays.dirty && !stays.twice.length, JSON.stringify(stays));
     const wholePage = async (mode, label) => {
@@ -1172,7 +1206,7 @@ async function main() {
     const tight = async (what, view) => {
       for (const open of [false, true]) {
         await browser.evalJs(open ? OPEN[view] : `switchView(${JSON.stringify(view)}); closePane()`);
-        await sleep(420);
+        await settle();
         const m = await browser.evalJs(overflow);
         check(`${what[0]}no horizontal overflow on ${view}${open ? ' with its pane' : ''} at ${what[1]}`, m.sw <= m.cw && !m.over.length, JSON.stringify(m));
         await browser.shot(`${what[2]}-${view}${open ? '-open' : ''}`);
@@ -1252,9 +1286,7 @@ async function main() {
     check('Blood mode: nothing flashes when less motion is asked for', await browser.evalJs(`getComputedStyle(document.querySelector('.brand .logo-block')).animationName`) === 'none');
     await browser.send('Emulation.setEmulatedMedia', { features: [] });
     // It is still on after a reload, and the lists are filled as always
-    await browser.evalJs(`window.__beforeReload = true`);
-    await browser.send('Page.reload');
-    await waitFor('page after a reload', () => browser.evalJs(`!window.__beforeReload && typeof blood !== 'undefined' && document.readyState === 'complete' && document.querySelectorAll('#dockerList .r').length > 0`), 20000);
+    await browser.load('page after a reload', () => browser.send('Page.reload'), () => browser.evalJs(`typeof blood !== 'undefined' && document.querySelectorAll('#dockerList .r').length > 0`));
     const again = await browser.evalJs(`({ on: blood.on, strip: !document.getElementById('bloodStrip').hidden, bricks: blood.bricks.length, live: !!blood.raf })`);
     check('Blood mode is still on after a reload', again.on && again.strip && again.bricks > 0 && again.live, JSON.stringify(again));
     await browser.send('Page.bringToFront');
@@ -1282,13 +1314,13 @@ async function main() {
     }
     // Crooked turns the page, but not what covers the screen of a phone.
     await browser.evalJs(`switchView('docker'); document.getElementById('bloodDnp').click(); openBackup('container', 'app-one')`);
-    await sleep(500);
+    await settle();
     const crooked = await browser.evalJs(`(() => { const p = document.getElementById('p-docker').getBoundingClientRect(), f = document.getElementById('pdFoot').getBoundingClientRect(), b = document.getElementById('pdBody'); return { on: !!document.documentElement.dataset.bloodCrooked, box: [p.left, p.top, p.right, p.bottom].map(Math.round), foot: Math.round(f.bottom), scrolls: b.scrollHeight >= b.clientHeight && getComputedStyle(b).overflowY }; })()`);
     check('Blood mode: crooked leaves a pane on a phone straight and whole', crooked.on && crooked.box.join() === '0,0,390,844' && crooked.foot <= 844 && crooked.scrolls === 'auto', JSON.stringify(crooked));
     await browser.evalJs(`closePane(); for (let i = 0; i < 4; i++) document.getElementById('bloodDnp').click();`);
     await browser.setViewport(1280, 800, false);
     await browser.evalJs(OPEN.docker);
-    await sleep(500);
+    await settle();
     const bloodRail = await browser.evalJs(`(() => { const l = document.getElementById('dockerList'), g = document.getElementById('bloodPhysDock').getBoundingClientRect(), pads = document.getElementById('bloodSeqTray').getBoundingClientRect(), p = document.getElementById('p-docker').getBoundingClientRect(); return { strip: document.getElementById('bloodStrip').getBoundingClientRect().height > 20, rail: l.getBoundingClientRect().height, pane: p.height, clear: p.top >= pads.bottom - 1 && p.bottom <= g.top + 1 }; })()`);
     check('Blood mode: the strip, the pads and the tray leave room for the rail and the pane', bloodRail.strip && bloodRail.rail > 120 && bloodRail.pane > 200 && bloodRail.clear, JSON.stringify(bloodRail));
     await browser.evalJs(`closePane()`);
@@ -1442,7 +1474,7 @@ async function main() {
     const notice = await browser.evalJs(`document.getElementById('setList').innerText`);
     check('such a file in the backup folder is noticed', notice.includes(setName) && /3 backups/.test(notice) && /Unpack/.test(notice), notice);
     await browser.evalJs(`openInspect(state.backups[0].filename)`);
-    await sleep(450);
+    await settle();
     const short = await browser.evalJs(`({ line: document.getElementById('backupLine').innerText.trim(), full: document.getElementById('setList').offsetParent !== null })`);
     await browser.press('#backupLine');
     check('beside the rail it is one line, which leads back to it', /1 file with several backups/.test(short.line) && !short.full && await browser.evalJs(`!sel.backups && document.getElementById('setList').offsetParent !== null`), JSON.stringify(short));
@@ -1517,11 +1549,11 @@ async function main() {
     check('the lines below the headings look alike, and each is about its own page', /^\d+ running/.test(sums[0].text) && !/backup|Docker/.test(sums[0].text) && /^\d+ backups/.test(sums[1].text) && sums[0].bold.length >= 1 && sums[1].bold.length === 2 && sums.every(s => s.bold.every(b => /^[\d.,]+$/.test(b))), JSON.stringify(sums));
 
     // Delete a whole group: not while a search hides some of it, not after Cancel, and then really
-    // The job saved above runs within half a minute: its backups must not come in between.
+    // No job may add one to it meanwhile.
     await browser.evalJs(`(async () => { for (const s of (await api('/api/schedules')).schedules) await api('/api/schedules/' + encodeURIComponent(s.id), { method: 'DELETE' }); })()`);
     await waitFor('no job runs', () => browser.evalJs(`api('/api/jobs').then(r => !r.jobs.some(jobActive))`), 30000);
     await browser.evalJs(`(async () => { await loadSchedules(); await loadBackups(); switchView('backups'); closePane(); bView.open.add('container:app-one'); renderBackups(); })()`);
-    await sleep(450); // the table takes its place again
+    await settle(); // the table takes its place again
     const wipe = 'button[data-act="delete-all"][data-key="container:app-one"]';
     const before = await browser.evalJs(`(() => {
       const mine = groupOf('container:app-one'), s = document.getElementById('bSearch'), has = () => !!document.querySelector('${wipe}');
@@ -1585,7 +1617,7 @@ async function main() {
     check('everywhere else it is at the top, and what is open there can be used', JSON.stringify(seenAt) === JSON.stringify(expected), JSON.stringify(seenAt));
     const usable = async when => {
       await browser.evalJs(`openOwn('container:app-one')`);
-      await sleep(450); // the pane slides in
+      await settle(); // the pane slides in
       const box = '#pdBody input[data-own]', ticked = () => browser.evalJs(`document.querySelector('${box}').checked`);
       const was = await ticked();
       await browser.press(box);
@@ -1595,7 +1627,7 @@ async function main() {
       await browser.evalJs(`closePane(); openInspect(state.backups[0].filename)`);
       const file = '#pbBody .ftree input[data-pick]';
       await waitFor('the files of the backup', () => browser.evalJs(`!!document.querySelector('${file}')`), 20000);
-      await sleep(450);
+      await settle();
       await browser.press(file);
       const files = { inert: await browser.evalJs(`document.getElementById('pbBody').inert`), picked: await browser.evalJs(`ins.pick.size`) };
       check(`files can be picked from a backup ${when}`, !files.inert && files.picked === 1, JSON.stringify(files));
@@ -1614,10 +1646,9 @@ async function main() {
     // 9. Nobody has chosen a password yet: the first visit asks for one, and Settings changes it
     await env.restartDdd('');
     dind('exec', 'ddd', '/ddd', 'password', 'reset');
-    await browser.send('Page.navigate', { url: BASE_URL });
     const form = () => browser.evalJs(`(() => { const on = id => document.getElementById(id).offsetParent !== null; return { up: !document.getElementById('login').hidden, pw: on('loginPassword'), again: on('loginAgain'), not: on('loginNot'), go: document.getElementById('loginGo').textContent, err: on('loginErr') ? document.getElementById('loginErr').textContent : '' }; })()`);
     const fill = (pw, again) => browser.evalJs(`document.getElementById('loginPassword').value = ${JSON.stringify(pw)}; document.getElementById('loginAgain').value = ${JSON.stringify(again)}; document.getElementById('loginForm').requestSubmit();`);
-    const first = await waitFor('the first visit', async () => { const f = await form().catch(() => null); return f?.up && f.again && f; });
+    const first = await browser.load('the first visit', () => browser.send('Page.navigate', { url: BASE_URL }), async () => { const f = await form(); return f?.up && f.again && f; });
     check('the first visit asks for a new password, twice', first.pw && !first.not && first.go === 'Set password' && !first.err, JSON.stringify(first));
     await browser.setViewport(390, 844, true);
     const fits = await browser.evalJs(`(() => { const r = document.getElementById('loginForm').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()`);
@@ -1654,8 +1685,7 @@ async function main() {
     await waitFor('the page again', () => browser.evalJs(`!drawer`));
     const now = await browser.evalJs(`fetch('/api/auth/status').then(r => r.json())`);
     check('the new password counts, and this page stays signed in', now.authenticated && now.password_from === 'page', JSON.stringify(now));
-    await browser.evalJs(`fetch('/api/auth/logout', { method: 'POST' }).then(() => location.reload())`);
-    const next = await waitFor('the sign-in', async () => { const f = await form().catch(() => null); return f?.up && f.go === 'Sign in' && f; });
+    const next = await browser.load('the sign-in', () => browser.evalJs(`fetch('/api/auth/logout', { method: 'POST' }).then(() => location.reload())`), async () => { const f = await form(); return f?.up && f.go === 'Sign in' && f; });
     check('the next visit only asks to sign in', next.pw && !next.again && !next.not, JSON.stringify(next));
 
     check('zero uncaught JS page errors during full E2E session', pageErrors.length === 0, pageErrors.join(' | '));
