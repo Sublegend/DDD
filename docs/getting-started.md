@@ -173,7 +173,7 @@ Zero Node/npm build pipeline and zero external CDN assets — embedded directly 
 2. **Backups** — Archive catalog grouped by the job that created each archive and sortable by size and age, with SHA-256 verification badges, Golden Record & file-tree inspector (search, single-file download, targeted restore), streaming download, delete, and **Restore** launcher.
 3. **Restore Wizard** — Step-by-step **Inspect → Pre-Flight → Mode A / Mode B → Live Output** with downloadable `docker-compose.yml` and `.env`.
 4. **Jobs** — Backup schedules using intervals (`30m`, `6h`, `24h`, `7d`) or 5-field cron (`0 3 * * *`), retention rules (keep newest N or GFS daily/weekly/monthly/yearly), folder exclusions, next run, last good backup, pause, and edit (stored atomically in `/data/.ddd/`).
-5. **Settings** — Four groups: **Storage & offsite** (disk usage, offsite copies, config export/import), **Backups & alerts** (defaults, CPU priority, notifications, checksum checks & restore drills), **Security & access** (password, access tokens, encryption), and **System & activity** (versions, limits, memory, recent jobs, audit log).
+5. **Settings** — In groups, or all on one page: **Storage & offsite** (disk usage, offsite copies, config export/import), **Backups & alerts** (defaults, CPU priority, notifications, checksum checks & restore drills), **Security & access** (password, access tokens, encryption), and **System & activity** (versions, limits, memory, recent jobs, audit log).
 
 ---
 

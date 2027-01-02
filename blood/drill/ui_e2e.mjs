@@ -1024,6 +1024,60 @@ async function main() {
     })()`);
     check('a file restore that ends while a whole one starts is not lost', race.files === 'done' && !race.waits && race.whole === 'running', JSON.stringify(race));
 
+    // The same settings on one page: the same fields, so nothing that was typed is lost on the way
+    await browser.evalJs(`switchView('settings'); openPane('settings', 'backups')`);
+    await type('setKeep', '11');
+    await browser.evalJs(`document.querySelector('#setView [data-show="all"]').focus()`);
+    await browser.press('#setView [data-show="all"]');
+    await settle();
+    const page = () => browser.evalJs(`(() => { const ids = [...document.querySelectorAll('[id]')].map(e => e.id), box = document.getElementById('setAll'), foot = document.getElementById('psFoot').getBoundingClientRect(); return { shown: !!box.offsetParent, parts: [...document.querySelectorAll('#setAll h3')].filter(h => h.offsetParent).length, rows: !!document.getElementById('setRows').offsetParent, open: sel.settings, keep: document.getElementById('setKeep').value, dirty: !document.getElementById('setDirty').hidden, save: !document.getElementById('setSave').disabled, twice: ids.filter((x, i) => ids.indexOf(x) !== i), focus: document.activeElement.dataset.show, stored: localStorage.getItem('ddd-settings'), foot: foot.bottom <= innerHeight + 1 && foot.height > 30, kept: [...document.querySelectorAll('#v-settings .lh .sum')].length }; })()`);
+    const one = await page();
+    check('All shows every section of Settings on one page, without the list', one.shown && one.parts === 11 && !one.rows && !one.open && one.foot && !one.twice.length && !one.kept && one.stored === 'all', JSON.stringify(one));
+    check('what was typed in a group is still there, and so is the focus', one.keep === '11' && one.dirty && one.save && one.focus === 'all', JSON.stringify(one));
+    await browser.shot('settings-all');
+    await type('careDrill', '30');
+    await type('offCfg', '');
+    await browser.evalJs(`loadSettings()`);
+    await browser.press('#setView [data-show="groups"]');
+    await settle();
+    const split = await browser.evalJs(`({ rows: [...document.querySelectorAll('#setRows .r')].map(r => !!r.querySelector('.edited')).join(), all: !!document.getElementById('setAll').offsetParent, left: document.getElementById('setAll').children.length, stored: localStorage.getItem('ddd-settings'), drill: document.getElementById('careDrill').value, keep: document.getElementById('setKeep').value })`);
+    check('back in groups, each one with changes is marked', split.rows === 'true,true,false,false' && !split.all && !split.left && split.stored === 'groups' && split.drill === '30' && split.keep === '11', JSON.stringify(split));
+    await browser.press('#setView [data-show="all"]');
+    await browser.evalJs(`window.sentAll = []; window.fetchWas = window.fetch; window.fetch = (u, o = {}) => { if (o.method === 'POST') sentAll.push([String(u), o.body]); return fetchWas(u, o); };`);
+    await type('notUrl', 'https://ntfy.invalid/all');
+    await browser.click('#notTest');
+    await waitFor('the test message was tried again', () => browser.evalJs(`sentAll.some(x => x[0].endsWith('/test-notify')) && !document.getElementById('notTest').disabled`), 60000);
+    await browser.press('#setSave');
+    await waitFor('all settings are saved', () => browser.evalJs(`document.getElementById('setDirty').hidden`));
+    const sentAll = await browser.evalJs(`(window.fetch = fetchWas, sentAll)`);
+    check('Send test and the one Save work there, each with its own fields', sentAll.length === 3 && sentAll[0][1] === '{"notify_url":"https://ntfy.invalid/all"}' && sentAll[1][0].endsWith('/test-notify') && Object.keys(JSON.parse(sentAll[2][1])).sort().join() === 'default_keep_last,drill_every_days,offsite_config', JSON.stringify(sentAll));
+    await type('setKeep', '12');
+    await browser.click('#setDrop');
+    check('Discard too', await browser.evalJs(`document.getElementById('setKeep').value === '11' && document.getElementById('setDirty').hidden`));
+    // The button for it is there only when DDD holds the password itself, and for copies when there is a storage.
+    for (const [open, kind] of [['openPassword()', 'password'], ['openOffsite()', 'offsite']]) {
+      await browser.evalJs(`document.getElementById('setKeep').focus(); ${open}`);
+      await settle();
+      const up = await at();
+      await browser.key('Escape', 27); await settle();
+      const back = await at();
+      await browser.key('Escape', 27);
+      check(`the drawer (${kind}) opens above it, and Esc closes only that`, up.drawer === kind && !back.drawer && back.view === 'settings' && back.focus === 'setKeep' && (await page()).shown, JSON.stringify({ up, back }));
+    }
+    await browser.send('Page.reload');
+    await waitFor('the page after a reload', () => browser.evalJs(`document.readyState === 'complete' && typeof setAll !== 'undefined' && document.getElementById('login').hidden && state.view === 'settings' && document.getElementById('setKeep').value === '11'`), 20000);
+    const stays = await page();
+    check('the choice is still there after a reload', stays.shown && stays.parts === 11 && !stays.dirty && !stays.twice.length, JSON.stringify(stays));
+    const wholePage = async (mode, label) => {
+      await browser.evalJs(`switchView('settings'); showSettings(true)`);
+      await settle();
+      const m = await browser.evalJs(`(() => { const s = narrow.matches ? document.getElementById('page') : document.getElementById('setAll'), b = document.getElementById('setAll'), v = document.getElementById('setView').getBoundingClientRect(); s.scrollTop = 1e6; const last = document.getElementById('audit').getBoundingClientRect(), f = document.getElementById('psFoot').getBoundingClientRect(), end = s.getBoundingClientRect(), out = { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, box: [b.scrollWidth, b.clientWidth], toggle: v.right <= innerWidth && v.height < 34, moved: s.scrollTop > 100, clear: last.bottom <= f.top + 1, foot: f.bottom <= end.bottom + (narrow.matches ? 1 : f.height + 2) }; s.scrollTop = 0; return out; })()`);
+      check(`${mode}all settings fit and scroll to their end at ${label}`, m.sw <= m.cw && m.box[0] <= m.box[1] + 1 && m.toggle && m.moved && m.clear && m.foot, JSON.stringify(m));
+      await browser.shot(`${mode ? 'blood-' : ''}${label.replace(' ', '-')}-settings-all`);
+      await browser.evalJs(`showSettings(false)`);
+    };
+    await browser.evalJs(`post('/api/settings', { notify_url: '', default_keep_last: 7, drill_every_days: 0, offsite_config: true }).then(loadSettings).then(() => showSettings(false))`);
+
     // On a phone the pane covers the page, and Esc or its cross leads back to the same row
     await browser.setViewport(390, 844, true);
     await browser.evalJs(`switchView('docker')`);
@@ -1092,6 +1146,7 @@ async function main() {
     for (const [label, w, h, mob] of [['desktop', 1280, 800, false], ['small desktop', 900, 700, false], ['tablet', 820, 800, false], ['phone', 390, 844, true]]) {
       await browser.setViewport(w, h, mob);
       for (const view of ['docker', 'backups', 'jobs', 'settings']) await tight(['', `${label} (${w}x${h})`, label.replace(' ', '-')], view);
+      await wholePage('', label);
       if (mob) {
         await browser.evalJs(`switchView('backups')`);
         await sleep(150);
@@ -1180,6 +1235,7 @@ async function main() {
     for (const [label, w, h, mob] of [['desktop', 1280, 800, false], ['phone', 390, 844, true]]) {
       await browser.setViewport(w, h, mob);
       for (const view of ['docker', 'backups', 'jobs', 'settings']) await tight(['Blood mode: ', label, 'blood-' + label], view);
+      await wholePage('Blood mode: ', label);
     }
     // Crooked turns the page, but not what covers the screen of a phone.
     await browser.evalJs(`switchView('docker'); document.getElementById('bloodDnp').click(); openBackup('container', 'app-one')`);
