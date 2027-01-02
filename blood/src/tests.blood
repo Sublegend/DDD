@@ -7402,7 +7402,7 @@ fn play_docker(dir: str) needs { std.sys.Net, std.sys.Fs, std.sys.Unix } {
         let refuse = docker_file(dir, "refuse")
         let (code, body) = (204u64, "")
         if path.ends_with("/create") { code = 201u64; body = "{\"Id\":\"worker1\"}" }
-        else if path.contains("/worker1") { code = 200u64; if path.ends_with("/kill") { let _ = ddd.orchestrator.write_file("${dir}/worker", "") }; body = if path.ends_with("/wait") { "{\"StatusCode\":1}" } else { "{\"State\":{\"Status\":\"${if docker_file(dir, "worker").is_empty() { "exited" } else { docker_file(dir, "worker") }}\"}}" } }
+        else if path.contains("/worker1") { code = 200u64; if path.ends_with("/kill") { if docker_file(dir, "busy").is_empty() { let _ = ddd.orchestrator.write_file("${dir}/worker", "") } else { code = 500u64; let _ = ddd.orchestrator.write_file("${dir}/busy", "") } }; body = if path.ends_with("/wait") { "{\"StatusCode\":1}" } else { "{\"State\":{\"Status\":\"${if docker_file(dir, "worker").is_empty() { "exited" } else { docker_file(dir, "worker") }}\"}}" } }
         else if path.starts_with("/exec/") && path.ends_with("/json") { code = 200u64; body = "{\"Running\":false,\"ExitCode\":${if docker_file(dir, "code").is_empty() { "0" } else { docker_file(dir, "code") }}}" }
         else if path.starts_with("/exec/") { if docker_file(dir, "lost").is_empty() { code = 200u64 } else { code = 404u64; body = "{\"message\":\"No such exec instance: e1\"}" } }
         else if path == "/containers/json" { code = 200u64; body = if docker_file(dir, "list").is_empty() { "[]" } else { docker_file(dir, "list") } }
@@ -9058,8 +9058,27 @@ test "ddd_looks_at_a_worker_until_it_has_ended_and_ends_a_cancelled_one" {
             put(dir, ".ddd/cancel/job_1", "")
             assert ddd.orchestrator.wait_worker("${dir}/sock", dir, "job_1", "worker1", { () -> () => () }) == 1i64
             assert asked_for(dir, "POST /containers/worker1/kill") == 1u64
+            // Docker refuses the first time, so it is asked again.
+            put(dir, "worker", "running")
+            put(dir, "busy", "1")
+            assert ddd.orchestrator.wait_worker("${dir}/sock", dir, "job_1", "worker1", { () -> () => () }) == 1i64
+            assert asked_for(dir, "POST /containers/worker1/kill") == 3u64
             end_docker(dir)
             std.tasks.Task.join_ok(move docker)
+        }
+    }
+}
+
+test "what_says_the_steps_of_a_job_lets_go_of_the_state" {
+    provide { std.sys.Host } {
+        let state = ddd.state.AppState.empty()
+        ddd.state.upsert_job(mut state, ddd.state.JobRecord { id: "job_1", kind: "backup", target: "web", status: "running" })
+        let st = std.sync.Shared.new_mutex(move state)
+        for _ in 0u64..3u64 { provide { ddd.steps.Steps.OfJob(st.share(), "job_1") } { ddd.steps.Steps.at("", ddd.steps.READY, 0u64, 0u64) } }
+        // Only the last holder can take it apart.
+        match std.sync.Shared.try_unwrap_mutex(move st) {
+            .Ok(s) => { assert s.jobs[0u64].step == "Getting ready" }
+            .Err(held) => { std.sync.Shared.release_mutex(move held); assert false }
         }
     }
 }

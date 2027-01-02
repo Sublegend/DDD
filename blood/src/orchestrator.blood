@@ -1138,8 +1138,8 @@ pub fn wait_worker(sock_path: str, data_dir: str, job_id: str, worker_id: str, l
         }
         look()
         if !ended && is_cancelled(data_dir, job_id) {
-            ended = true
-            let _ = ddd.docker_api.post_checked(sock_path, "/containers/${worker_id}/kill", "")
+            // Docker can be busy for a moment, so what did not work is tried again.
+            ended = ddd.docker_api.post_checked(sock_path, "/containers/${worker_id}/kill", "").is_empty()
         }
         std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
         // A small backup is over in a moment and should not wait for this.

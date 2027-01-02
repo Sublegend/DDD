@@ -114,7 +114,7 @@ pub shareable service Steps {
     fn leave(who: str);
 }
 
-/// For a job that the web page and the API show.
+/// For a job that the web page and the API show. When `provide` ends, it lets go of the state and of its board by itself.
 pub layer Steps.OfJob(move state: std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, move job_id: str): Steps needs { std.sys.Clock } {
     let st: std.sync.Shared<std.sync.Mutex<ddd.state.AppState>> = move state
     let job: str = move job_id
