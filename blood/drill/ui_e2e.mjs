@@ -162,6 +162,8 @@ async function launchBrowser() {
   const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'ddd-ui-e2e-'));
   const proc = spawn(bin, [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    // Edge would sign in with the Windows account of whoever runs this, and bring their extensions.
+    '--disable-sync', '--disable-extensions', '--disable-features=msImplicitSignIn,msAccountConsistency',
     // A CI computer is thrown away afterwards, and may not let the browser build its sandbox. Everywhere else it stays on.
     ...(process.env.CI ? ['--no-sandbox'] : []),
     `--user-data-dir=${prof}`, `--remote-debugging-port=${CDP_PORT}`, 'about:blank',
@@ -214,6 +216,17 @@ async function launchBrowser() {
   };
   const setViewport = (width, height, mobile = false) =>
     send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile });
+  const shot = async name => {
+    if (!process.env.DDD_SHOTS) return;
+    await sleep(500);
+    fs.writeFileSync(path.join(process.env.DDD_SHOTS, name + '.png'), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  };
+  // A real key and a real mouse: el.click() also works on what is inert.
+  const key = async (k, code = 0) => { for (const type of ['keyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: k, code: k, windowsVirtualKeyCode: code }); };
+  const press = async selector => {
+    const at = await evalJs(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) throw new Error('Nothing to press: ' + ${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 });
+  };
   const click = selector => evalJs(`(() => {
     const el = document.querySelector(${JSON.stringify(selector)});
     if (!el) throw new Error('Missing element: ' + ${JSON.stringify(selector)});
@@ -236,8 +249,9 @@ async function launchBrowser() {
   };
 
   return {
-    send, evalJs, setViewport, click, hover,
+    send, evalJs, setViewport, click, press, key, hover, shot,
     close: async () => {
+      try { await Promise.race([send('Browser.close'), sleep(2000)]); } catch {}
       try { ws.close(); } catch {}
       try { proc.kill(); } catch {}
       await sleep(300);
@@ -264,7 +278,7 @@ async function main() {
     const badMsg = await waitFor('login error', () => browser.evalJs(`!document.getElementById('loginErr').hidden && document.getElementById('loginErr').textContent`));
     check('wrong password shows inline error', /invalid/i.test(badMsg), badMsg);
     await browser.evalJs(`document.getElementById('loginPassword').value = ${JSON.stringify(PASSWORD)}; document.getElementById('loginForm').requestSubmit();`);
-    await waitFor('app signed in', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .row').length >= 3`));
+    await waitFor('app signed in', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .r').length >= 3`));
     signedIn = true;
     const landing = await browser.evalJs(`(async () => {
       const seen = [], login = document.getElementById('login'), up = () => ${blockUp};
@@ -281,14 +295,14 @@ async function main() {
 
     // 2. End-to-end backup #1 of app-one from Docker tab (also verifies async mount sizes!)
     await browser.click('button[data-act="backup"][data-name="app-one"]');
-    await waitFor('backup drawer open', () => browser.evalJs(`document.getElementById('drawer').classList.contains('open') && !!document.querySelector('button[data-act="start-backup"]')`));
-    const mountSizeTxt = await waitFor('async mount size', () => browser.evalJs(`(() => { const el = document.querySelector('#dBody [data-msize]'); return el && /\\d+\\s*(B|KiB|MiB|GiB)/.test(el.textContent) ? el.textContent.trim() : ''; })()`), 15000);
-    check('backup drawer asynchronously displays mount size', /\d+\s*(B|KiB|MiB|GiB)/.test(mountSizeTxt), mountSizeTxt);
+    await waitFor('backup pane open', () => browser.evalJs(`sel.docker === 'container:app-one' && !document.getElementById('p-docker').inert && !drawer && !!document.querySelector('button[data-act="start-backup"]')`));
+    const mountSizeTxt = await waitFor('async mount size', () => browser.evalJs(`(() => { const el = document.querySelector('#pdBody [data-msize]'); return el && /\\d+\\s*(B|KiB|MiB|GiB)/.test(el.textContent) ? el.textContent.trim() : ''; })()`), 15000);
+    check('backup pane asynchronously displays mount size', /\d+\s*(B|KiB|MiB|GiB)/.test(mountSizeTxt), mountSizeTxt);
     await browser.click('button[data-act="start-backup"]');
-    await waitFor('backup #1 done', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('dBody').textContent)`), 30000);
-    const arc1 = await browser.evalJs(`document.getElementById('dBody').textContent`);
+    await waitFor('backup #1 done', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('pdBody').textContent)`), 30000);
+    const arc1 = await browser.evalJs(`document.getElementById('pdBody').textContent`);
     check('backup #1 completed encrypted and verified', /\.tar\.gz\.age/.test(arc1), arc1.slice(0, 200));
-    await browser.click('#dFoot button[data-act="close-drawer"]');
+    await browser.click('#pdHead button[data-act="close-pane"]');
 
     // 3. Restart DDD while browser tab stays open -> re-login -> backup #2 must NOT freeze at 5%
     signedIn = false;
@@ -296,28 +310,27 @@ async function main() {
     await browser.click('#signOut');
     await waitFor('login after restart', () => browser.evalJs(`!document.getElementById('login').hidden`));
     await browser.evalJs(`document.getElementById('loginPassword').value = ${JSON.stringify(PASSWORD)}; document.getElementById('loginForm').requestSubmit();`);
-    await waitFor('re-signed in', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .row').length >= 3`));
+    await waitFor('re-signed in', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .r').length >= 3`));
     signedIn = true;
     await browser.click('button[data-act="backup"][data-name="app-one"]');
-    await waitFor('backup drawer #2 open', () => browser.evalJs(`!!document.querySelector('button[data-act="start-backup"]')`));
+    await waitFor('backup pane #2 open', () => browser.evalJs(`!!document.querySelector('button[data-act="start-backup"]')`));
     await browser.click('button[data-act="start-backup"]');
-    await waitFor('backup #2 done after restart', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('dBody').textContent)`), 30000);
+    await waitFor('backup #2 done after restart', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('pdBody').textContent)`), 30000);
     check('backup #2 settles cleanly after server restart (no job_1 freeze)', true);
-    await browser.click('#dFoot button[data-act="close-drawer"]');
+    await browser.click('#pdHead button[data-act="close-pane"]');
 
     // 4. Backups tab: target-first grouping, no filename clutter, hover tip, click-anywhere older row -> Inspect
     await browser.click('button[data-act="tab"][data-view="backups"]');
-    await waitFor('grouped app-one row', () => browser.evalJs(`!!document.querySelector('tr.grp button[data-act="b-fold"][data-key="container:app-one"]')`));
+    await waitFor('grouped app-one row', () => browser.evalJs(`!!document.querySelector('.r.grp button[data-act="b-fold"][data-key="container:app-one"]')`));
     const grpCheck = await browser.evalJs(`(() => {
-      const tr = document.querySelector('tr.grp');
-      const pill = tr.querySelector('.tag.act')?.textContent.trim() || '';
-      const meta = tr.querySelector('.meta')?.textContent || '';
-      return { pill, hasTarInMeta: /\.tar(\.gz)?/.test(meta), meta };
+      const row = document.querySelector('.r.grp');
+      const pill = (row.querySelector('.tag.act')?.textContent || '').replace(/\\s+/g, ' ').trim();
+      return { pill, hasTarInMeta: /\.tar(\.gz)?/.test(row.innerText), meta: row.innerText };
     })()`);
     check('target-first group shows "2 backups" pill and omits raw filename from subtitle', grpCheck.pill === '2 backups' && !grpCheck.hasTarInMeta, JSON.stringify(grpCheck));
 
     // Hover name shows filename tooltip inside viewport
-    await browser.hover('tr.grp .name-btn');
+    await browser.hover('.r.grp .name-btn');
     const tipState = await browser.evalJs(`(() => {
       const t = document.querySelector('.tip-pop');
       const r = t.getBoundingClientRect();
@@ -326,57 +339,57 @@ async function main() {
     check('hovering backup name shows .tar.gz.age tooltip within viewport', tipState.visible && /\.tar\.gz\.age$/.test(tipState.text) && tipState.inBounds, JSON.stringify(tipState));
 
     const top = await browser.evalJs(`(async () => {
-      const row = document.querySelector('tr.grp:has([data-key="container:app-one"])'), del = row.querySelector('[data-act="delete"]'), real = confirmBox, asked = [];
+      const row = document.querySelector('.r.grp:has([data-key="container:app-one"])'), del = row.querySelector('[data-act="delete"]'), real = confirmBox, asked = [];
       confirmBox = async (...a) => { asked.push(a); return false; };
       await deleteArchive(del.dataset.file);
       const first = state.backups.filter(b => b.target_name === 'app-one').at(-1);
       await deleteArchive(first.filename);
       confirmBox = real;
-      return { says: row.querySelector('.only-top')?.innerText, tip: del.title, asked, solo: document.querySelectorAll('tr.solo .only-top').length };
+      return { says: row.innerText, tip: [...row.querySelectorAll('.acts [title]')].map(b => b.title), asked, solo: [...document.querySelectorAll('.r.solo')].filter(r => /latest/.test(r.innerText + r.querySelector('.acts').innerHTML)).length };
     })()`);
-    check('a closed group says that its buttons are only about the latest backup', top.says === 'Latest only' && /latest/.test(top.tip) && !top.solo, JSON.stringify(top));
+    check('a closed group says that its buttons are only about the latest backup', /latest, /.test(top.says) && top.tip.length === 3 && top.tip.every(t => /latest/.test(t)) && !top.solo, JSON.stringify(top));
     check('deleting says which backup goes, in few words', top.asked[0][0] === 'Delete the latest backup of app-one?' && top.asked[1][0] === 'Delete this backup of app-one?' && top.asked.every(a => /^app-one_\S+\n.*20\d\d.{0,40}$/.test(a[1]) && a[2] === 'Delete'), JSON.stringify(top.asked));
 
     // Expand group, click middle of a row -> opens Inspect on Files tab
-    await browser.click('tr.grp button[data-act="b-fold"][data-key="container:app-one"]');
-    await waitFor('rows of the group visible', () => browser.evalJs(`!!document.querySelector('tr.in-grp')`));
+    await browser.click('.r.grp .fold-btn[data-key="container:app-one"]');
+    await waitFor('rows of the group visible', () => browser.evalJs(`!!document.querySelector('#backupList .r.in')`));
     const opened = await browser.evalJs(`(() => {
-      const head = document.querySelector('tr.grp:has([data-key="container:app-one"])'), rows = [...head.parentElement.querySelectorAll('tr.in-grp')];
+      const head = document.querySelector('.r.grp:has([data-key="container:app-one"])'), rows = [...document.querySelectorAll('#backupList .r.in')];
       const files = rows.map(r => r.querySelector('[data-act="restore"]').dataset.file), at = files.map(f => state.backups.find(b => b.filename === f).modified_epoch);
-      return { files: new Set(files).size, newestFirst: at[0] >= at[1], latest: rows.map(r => /Latest/.test(r.innerText)), acts: [...head.querySelectorAll('[data-act]:not([data-act="b-fold"])')].map(e => e.dataset.act).join() };
+      return { files: new Set(files).size, newestFirst: at[0] >= at[1], latest: rows.map(r => /Latest/.test(r.innerText)), acts: [...head.querySelectorAll('.acts [data-act]')].map(e => e.dataset.act).join() };
     })()`);
     check('an open group lists every backup, the newest first, below a heading that is only about all of them', opened.files === 2 && opened.newestFirst && opened.latest.join() === 'true,false' && opened.acts === 'delete-all', JSON.stringify(opened));
-    await browser.click('tr.in-grp td:nth-child(2)');
-    await waitFor('Inspect Files loaded', () => browser.evalJs(`document.getElementById('drawer').classList.contains('open') && !!document.querySelector('.ftree button[data-act="ins-fold"]')`), 20000);
+    await browser.click('#backupList .r.in .c:nth-child(2)');
+    await waitFor('Inspect Files loaded', () => browser.evalJs(`!!sel.backups && !drawer && !document.getElementById('p-backups').inert && !!document.querySelector('.ftree button[data-act="ins-fold"]')`), 20000);
     check('clicking middle of nested backup row opens Inspect on Files tab', true);
-    const glance = await browser.evalJs(`({ text: document.getElementById('dBody').innerText, full: !!ins.full, last: ins.last, manifest: !!ins.scan.manifest_json })`);
+    const glance = await browser.evalJs(`({ text: document.getElementById('pbBody').innerText, full: !!ins.full, last: ins.last, manifest: !!ins.scan.manifest_json })`);
     check('a backup opens without being checked again, and says when it was', !glance.full && glance.last.ok === true && glance.last.epoch > 0 && /Verified .*\d/.test(glance.text) && glance.manifest, JSON.stringify(glance));
     await browser.click('#insVerify');
-    await waitFor('the check asked for', () => browser.evalJs(`!!ins.full && !ins.checking && /SHA-256 verified, \\d+ of \\d+ files match/.test(document.getElementById('dBody').innerText)`), 20000);
+    await waitFor('the check asked for', () => browser.evalJs(`!!ins.full && !ins.checking && /SHA-256 verified, \\d+ of \\d+ files match/.test(document.getElementById('pbBody').innerText)`), 20000);
     check('Verify checks every file and keeps the list open', await browser.evalJs(`!!document.querySelector('.ftree button[data-act="ins-fold"]')`));
 
-    // 5. Selective file restore: single primary button invariant + stays in Inspect drawer
+    // 5. Selective file restore: single primary button invariant + the archive stays open behind the question where to
     await browser.click('.ftree button[data-act="ins-fold"]');
     await waitFor('hello.txt listed', () => browser.evalJs(`!!document.querySelector('input[data-pick$="/hello.txt"]')`), 15000);
     await browser.click('input[data-pick$="/hello.txt"]');
     await waitFor('button for the chosen file', () => browser.evalJs(`!!document.getElementById('insAsk')`));
     const buttons = () => browser.evalJs(`(() => {
-      const seen = document.getElementById('dFoot').getBoundingClientRect();
-      return { primaries: [...document.querySelectorAll('#drawer .btn.primary')].map(b => b.textContent.trim()), whole: !!document.querySelector('#dFoot button[data-act="restore"]'), inView: seen.bottom <= innerHeight + 1 };
+      const seen = document.getElementById('pbFoot').getBoundingClientRect();
+      return { primaries: [...document.querySelectorAll('#p-backups .btn.primary')].map(b => b.textContent.trim()), whole: !!document.querySelector('#pbFoot button[data-act="restore"]'), inView: seen.bottom <= innerHeight + 1 };
     })()`);
     const chosen = await buttons();
     check('with a file chosen, the one main button is about that file and always in view',
       chosen.primaries.length === 1 && chosen.primaries[0] === 'Restore 1 item…' && !chosen.whole && chosen.inView, JSON.stringify(chosen));
     await browser.click('#insAsk');
     await waitFor('where the file goes', () => browser.evalJs(`!!document.getElementById('insGo')`));
-    const where = await browser.evalJs(`({ tree: !!document.querySelector('.ftree'), home: document.querySelector('input[name=insTo][value=""]').checked, text: document.getElementById('dBody').textContent })`);
-    check('the next step shows only where the file goes', !where.tree && where.home && where.text.includes('hello.txt'), JSON.stringify(where));
+    const where = await browser.evalJs(`({ over: drawer === 'files', tree: !!document.querySelector('#pbBody .ftree'), behind: document.getElementById('app').inert, home: document.querySelector('input[name=insTo][value=""]').checked, text: document.getElementById('dBody').textContent })`);
+    check('the next step opens over the archive and asks where the file goes', where.over && where.tree && where.behind && where.home && where.text.includes('hello.txt'), JSON.stringify(where));
     await browser.click('[data-act="ins-back"]');
-    check('going back keeps the choice', await browser.evalJs(`!!document.querySelector('input[data-pick$="/hello.txt"]:checked') && !!document.getElementById('insAsk')`));
+    check('going back keeps the choice', await browser.evalJs(`!drawer && !!document.querySelector('input[data-pick$="/hello.txt"]:checked') && !!document.getElementById('insAsk') && !document.getElementById('app').inert`));
     // A search can be answered before the list of the folders is there
     await browser.evalJs(`(() => { ins.roots = []; ins.nodes = {}; searchFiles('hello'); })()`);
     await waitFor('search result', () => browser.evalJs(`!!(ins.nodes['?'] && document.querySelector('input[data-pick$="/hello.txt"]'))`), 15000);
-    check('a search alone also knows which folder a file is from', await browser.evalJs(`!!rootOf(document.querySelector('input[data-pick$="/hello.txt"]').dataset.pick) && !noWayBack()`));
+    check('a search alone also knows which folder a file is from', await browser.evalJs(`(() => { openFiles(); const way = !noWayBack(); closeDrawer(); return way && !!rootOf(document.querySelector('input[data-pick$="/hello.txt"]').dataset.pick); })()`));
     const leftover = await browser.evalJs(`(() => {
       const load = loadFolder, was = { services: ins.services, svc: ins.svc, pick: new Map(ins.pick), roots: ins.roots };
       window.loadFolder = () => {};
@@ -409,15 +422,15 @@ async function main() {
     await browser.click('#insAsk');
     await waitFor('where the file goes', () => browser.evalJs(`!!document.getElementById('insGo')`));
 
-    // Overwrite restore -> confirm dialog -> stays in Inspect with success message
+    // Overwrite restore -> confirm dialog -> back to the archive with success message
     await browser.click('#insOver');
     await browser.click('#insGo');
     await waitFor('confirm dialog', () => browser.evalJs(`!document.getElementById('dialog').hidden`));
     await browser.click('#dlgYes');
-    await waitFor('file restore success in Inspect', () => browser.evalJs(`/put back into/i.test(document.getElementById('dBody').textContent)`), 25000);
-    const stillInspect = await browser.evalJs(`document.getElementById('drawer').classList.contains('open') && !!document.getElementById('it-files')`);
-    check('file restore finishes cleanly inside Inspect drawer (never jumps to clone wizard)', stillInspect);
-    await browser.click('#dHead button[data-act="close-drawer"], .d-head button[data-act="close-drawer"]');
+    await waitFor('file restore success in Inspect', () => browser.evalJs(`/put back into/i.test(document.getElementById('pbBody').textContent)`), 25000);
+    const stillInspect = await browser.evalJs(`!drawer && !!sel.backups && !!document.getElementById('it-files') && !ins.pick.size`);
+    check('file restore finishes cleanly in the archive it is from (never jumps to clone wizard)', stillInspect);
+    await browser.click('#pbHead button[data-act="close-pane"]');
 
     // 6. Create a job (so Job column is active) + back up demo-stack + restore safe clone + verify column alignment + remove clone
     await browser.click('button[data-act="tab"][data-view="jobs"]');
@@ -433,7 +446,7 @@ async function main() {
       const mount = destination => ({ mount_type: 'bind', source: '/srv' + destination, destination, looks_like_media: destination !== '/config' }), c = (name, stack_name, ...m) => ({ name, stack_name, image: 'x', state: 'running', db_type: '', mount_details: m.map(mount), volumes: [], binds: [], ports: [] });
       state.discovery = { stacks: [{ name: 'arr', containers: [c('sonarr', 'arr', '/config', '/tv'), c('radarr', 'arr', '/config', '/movies')] }], standalone: [c('player', '', '/config', '/music')] };
       renderTargets();
-      return { asks: [...document.querySelectorAll('.ask')].map(a => a.innerText.replace(/\\s+/g, ' ')), rows: document.getElementById('schTargets').innerText, off: sf.off.size };
+      return { asks: [...document.querySelectorAll('.ask')].map(a => a.innerText.replace(/\\s+/g, ' ')), rows: document.getElementById('schTargets').innerText, off: ed().d.exclude.length };
     })()`;
     const asked = await browser.evalJs(withMedia);
     check('A job includes everything and points out media once per stack', asked.asks.length === 2 && asked.asks[0].includes('/tv, /movies') && asked.off === 0 && !asked.rows.includes('skips'), JSON.stringify(asked));
@@ -455,44 +468,51 @@ async function main() {
     const told = await browser.evalJs(`(() => { const r = ${withMedia}; return { ...r, arr: ownOf('stack:arr').exclude, keep: ownOf('container:player') }; })()`);
     check('The answers are kept and not asked for again', told.asks.length === 0 && told.arr.join() === 'sonarr:/tv,radarr:/movies' && told.keep.media_ok && !told.keep.exclude.length && told.rows.includes('skips 2 folders'), JSON.stringify(told));
     if (process.env.DDD_SHOTS) fs.writeFileSync(path.join(process.env.DDD_SHOTS, 'job2.png'), Buffer.from((await browser.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
-    const cleared = await browser.evalJs(`(async () => { sf.off = new Set(['web:/x']); renderScheduleItems(); const shown = document.getElementById('schItems').innerText; document.querySelector('[data-act="sch-own-clear"]').click(); for (const t of ['stack:arr', 'container:player']) await post('/api/container-settings', { target: t }); await loadContainers(); return { shown, left: sf.off.size, hidden: document.getElementById('schItems').hidden }; })()`);
+    const cleared = await browser.evalJs(`(async () => { ed().d.exclude = ['web:/x']; renderScheduleItems(); const shown = document.getElementById('schItems').innerText; document.querySelector('[data-act="sch-own-clear"]').click(); for (const t of ['stack:arr', 'container:player']) await post('/api/container-settings', { target: t }); await loadContainers(); return { shown, left: ed().d.exclude.length, hidden: document.getElementById('schItems').hidden }; })()`);
     check('What an older job leaves out by itself is shown and can be included again', cleared.shown.includes('web:/x') && cleared.left === 0 && cleared.hidden, JSON.stringify(cleared));
-    await browser.evalJs(`document.getElementById('schName').value = 'Nightly'; document.getElementById('schForm').requestSubmit();`);
-    await waitFor('Nightly job saved', () => browser.evalJs(`/Nightly/.test(document.getElementById('schedules').textContent)`));
+    await browser.evalJs(`(() => { const n = document.getElementById('schName'); n.value = 'Nightly'; n.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    check('a job that is not saved yet has its own row, marked', await browser.evalJs(`/Nightly\\s*Unsaved/.test(document.querySelector('#schedules .r.on').innerText) && document.getElementById('schSave').textContent === 'Create job'`));
+    await browser.click('#schSave');
+    await waitFor('Nightly job saved', () => browser.evalJs(`state.schedules.some(s => s.name === 'Nightly') && sel.jobs === state.schedules.find(s => s.name === 'Nightly').id`));
+    check('after it is saved, the new job stays open with nothing left to save', await browser.evalJs(`document.getElementById('schSave').disabled && !document.querySelector('#schedules .edited') && document.querySelectorAll('#schedules .r').length === 1`));
 
     await browser.click('button[data-act="tab"][data-view="docker"]');
     await browser.click('button[data-act="backup-stack"][data-name="demo-stack"]');
     await waitFor('stack backup btn', () => browser.evalJs(`!!document.querySelector('button[data-act="start-backup"]')`));
     await browser.click('button[data-act="start-backup"]');
-    await waitFor('stack backup done', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('dBody').textContent)`), 30000);
-    await browser.click('#dFoot button[data-act="view-backups"]');
+    await waitFor('stack backup done', () => browser.evalJs(`/backed up and verified/i.test(document.getElementById('pdBody').textContent)`), 30000);
+    await browser.click('#pdFoot button[data-act="view-backups"]');
+    await waitFor('the new backup', () => browser.evalJs(`state.view === 'backups' && ins?.item.target_name === 'demo-stack'`));
+    await browser.click('#pbHead [data-act="close-pane"]');
 
     await waitFor('demo-stack backup row', () => browser.evalJs(`!!document.querySelector('button[data-act="restore"][aria-label="Restore demo-stack"]')`));
     await browser.click('button[data-act="restore"][aria-label="Restore demo-stack"]');
+    check('Restore in the table opens the archive and the restore above it', await browser.evalJs(`drawer === 'restore' && sel.backups === rs.file && !document.getElementById('drawer').inert && document.getElementById('app').inert && document.getElementById('pbHead').textContent.includes('demo-stack')`));
     await waitFor('restore start ready', () => browser.evalJs(`(() => { const b = document.getElementById('rStart'); return b && !b.disabled; })()`), 20000);
     await browser.click('#rStart');
+    // Nobody waits for it: the line at the top says how it went, and leads to the result.
+    await browser.evalJs(`closeDrawer()`);
+    check('a restore that is hidden goes on in the line at the top', await browser.evalJs(`!drawer && !document.getElementById('jobbar').hidden && /Restoring|Restore finished/.test(document.getElementById('jobbar').innerText)`));
+    await browser.evalJs(`switchView('jobs'); editJob(state.schedules[0].id)`);
+    const told2 = await waitFor('the result of the hidden restore', () => browser.evalJs(`!document.getElementById('jobDone').hidden && document.getElementById('jobDone').innerText.replace(/\\s+/g, ' ')`), 45000);
+    check('when it is done, it does not get in the way of what is open', /demo-stack Restore finished Show/.test(told2) && await browser.evalJs(`!drawer && state.view === 'jobs' && !document.getElementById('p-jobs').inert`), told2);
+    await browser.click('#jobDone [data-act="show-done"]');
+    check('Show opens the result, and the line is gone', await browser.evalJs(`drawer === 'restore' && document.getElementById('jobDone').hidden`));
     await waitFor('stack clone running', () => browser.evalJs(`/running in Docker/i.test(document.getElementById('dBody').textContent)`), 45000);
     const hasRmInFooter = await browser.evalJs(`!!document.querySelector('#dFoot button[data-act="rm-sandbox"]')`);
-    check('Restore Result drawer offers Remove clone button for sandbox clone', hasRmInFooter);
+    check('Restore result offers Remove clone button for sandbox clone', hasRmInFooter);
     await browser.click('#dFoot button[data-act="view-docker"]');
+    check('the way to the clone leads to the full table of Docker', await browser.evalJs(`state.view === 'docker' && !drawer && !sel.docker && !rs`));
     await waitFor('clone row in Docker', () => browser.evalJs(`!!document.querySelector('#dockerList button[data-act="rm-sandbox"]')`), 15000);
 
     // Desktop column alignment invariant with clone trash icon present!
     const align = await browser.evalJs(`(() => {
-      const rows = [...document.querySelectorAll('#dockerList .row')];
-      const lefts = sel => rows.map(r => r.querySelector(sel)).filter(Boolean).map(e => Math.round(e.getBoundingClientRect().left));
-      const spread = xs => xs.length ? Math.max(...xs) - Math.min(...xs) : 0;
-      const headStatus = Math.round(document.querySelector('#dockerList .cols .status').getBoundingClientRect().left);
-      const headJob = Math.round(document.querySelector('#dockerList .cols .jcol').getBoundingClientRect().left);
-      const stL = lefts('.status'), jL = lefts('.jcol'), aL = lefts('.acts');
-      return {
-        rowCount: rows.length,
-        jSpread: spread(jL), stSpread: spread(stL), aSpread: spread(aL),
-        headJobDelta: Math.abs(headJob - jL[0]), headStatusDelta: Math.abs(headStatus - stL[0]),
-      };
+      const rows = [...document.querySelectorAll('#dockerList .r')], heads = [...document.getElementById('dockerCols').children].map(e => Math.round(e.getBoundingClientRect().left));
+      const spread = xs => Math.max(...xs) - Math.min(...xs), cols = [1, 2, 3, 4].map(n => rows.map(r => Math.round(r.children[n].getBoundingClientRect().left)));
+      return { rowCount: rows.length, spreads: cols.map(spread), heads: cols.map((c, n) => Math.abs(c[0] - heads[n + 1])), acts: spread(rows.map(r => Math.round(r.querySelector('.acts').getBoundingClientRect().right))) };
     })()`);
     check('desktop Docker columns stay aligned when sandbox clone adds trash icon',
-      align.rowCount >= 4 && align.jSpread <= 1 && align.stSpread <= 1 && align.aSpread <= 1 && align.headJobDelta <= 2 && align.headStatusDelta <= 2,
+      align.rowCount >= 4 && align.spreads.every(d => d <= 1) && align.heads.every(d => d <= 2) && align.acts <= 1,
       JSON.stringify(align));
 
     // Remove clone via UI trash button
@@ -573,15 +593,17 @@ async function main() {
     await browser.evalJs(`closeDrawer()`);
 
     // Typing into the search: spaces stay, and the caret does not jump
+    await browser.evalJs(`openInspect(state.backups.find(b => b.target_name === 'app-one').filename)`);
+    await waitFor('the search for files', () => browser.evalJs(`!!document.getElementById('insSearch') && !!ins.nodes['']?.ok`));
     const typed = await browser.evalJs(`(() => {
-      openDrawer('inspect', 'x', 'x', true);
-      ins = { file: 'x', item: { kind: 'container', target_name: 'x' }, tab: 'files', scan: { ok: true, files_verified: 1, checksums_expected: 1, golden_record_json: '{}', manifest_json: '{}' }, error: '', svc: '', services: null, nodes: { '': { ok: true, items: [], total: 0 } }, open: new Set(), pick: new Map(), search: '', typed: '', to: '', msg: null };
-      renderInspect();
+      openInspect(state.backups.find(b => b.target_name === 'app-one').filename);
       const type = (text, at) => { const i = document.getElementById('insSearch'); i.focus(); i.value = text; i.setSelectionRange(at, at); i.dispatchEvent(new Event('input', { bubbles: true })); return document.getElementById('insSearch'); };
       const first = type('Tax ', 4).value, i = type('Tax Return', 2);
       const out = { first, second: i.value, caret: i.selectionStart, focused: document.activeElement === i };
       clearTimeout(insTimer);
-      closeDrawer();
+      closePane();
+      looks.clear();
+      switchView('docker');
       return out;
     })()`);
     check('file search keeps spaces and the caret', typed.first === 'Tax ' && typed.second === 'Tax Return' && typed.caret === 2 && typed.focused, JSON.stringify(typed));
@@ -654,16 +676,16 @@ async function main() {
       send({ step: 'Checking the backup', step_done: 42, step_total: 100 });
       out.mainText = document.getElementById('jobMain').innerText;
       out.live = [...el.querySelectorAll('[role=status], [aria-live]')].filter(x => x.contains(sub.querySelector('.num'))).length + (el.matches('[role=status]') ? 1 : 0);
-      // The same in the panel of this backup, which hides the bar at the top
+      // The same in the pane of this container, which finds the backup that runs and hides the bar at the top
       openBackup('container', 'app-one');
-      bk.phase = 'running'; bk.jobId = 'job_step';
-      renderBackup(); renderJobbar();
+      out.found = bk.phase === 'running' && bk.jobId === 'job_step';
       const foot = document.getElementById('bkStep'), footBar = foot.querySelector('.track i');
-      out.footBars = document.querySelectorAll('#dFoot .track').length;
+      out.footBars = document.querySelectorAll('#pdFoot .track').length;
       out.foot = foot.innerText.trim(); out.top = el.hidden;
       send({ step: 'Checking the backup', step_done: 77, step_total: 100 });
       out.footLater = foot.innerText.trim(); out.footSame = document.getElementById('bkStep') === foot && foot.querySelector('.track i') === footBar;
-      bk = null; closeDrawer();
+      closePane(); out.hidden = !el.hidden;
+      bks.clear();
       send({ step: '' });
       out.gone = sub.hidden;
       // The next target of a job does not inherit the step of the last one, nor one that was about to show.
@@ -699,7 +721,7 @@ async function main() {
     check('a job with several targets has two: those behind it, and the step of this one', step.two.bars === 2 && !step.two.slides && step.two.width === '25%' && step.two.label === '2 of 4' && step.two.said === '1/4' && step.two.above && step.two.thin[1] < step.two.thin[0] && step.twoSame && !/%/.test(step.next.main), JSON.stringify(step));
     check('none behind it is an empty bar, and one target alone needs no second', step.zero === '0%' && step.single.bars === 1 && /app-a/.test(step.single.main) && !/1 of 1/.test(step.single.main), JSON.stringify(step));
     check('the next target of a job starts with its own step at once', /app-b/.test(step.next.main) && step.next.text === 'Getting ready' && step.nextLater.text === 'Getting ready' && step.third.text === 'Checking the backup · 5%' && step.third.width === '5%', JSON.stringify(step));
-    check('the panel of the backup shows the same step', step.foot === 'Checking the backup · 42%' && step.footLater === 'Checking the backup · 77%' && step.footSame && step.top && step.gone, JSON.stringify(step));
+    check('the pane of a container shows the backup that runs, with the same step', step.found && step.hidden && step.foot === 'Checking the backup · 42%' && step.footLater === 'Checking the backup · 77%' && step.footSame && step.top && step.gone, JSON.stringify(step));
 
     // Several jobs at once: how many run and wait, and on request which
     const open = await browser.evalJs(`(async () => {
@@ -782,22 +804,22 @@ async function main() {
       onJob(job);
       openBackup('container', 'app-one');
       bk.phase = 'running'; bk.jobId = 'job_bar';
-      renderBackup(); tickSince();
+      renderBackup(); renderJobbar(); tickSince();
     })()`);
-    await waitFor('the panel', () => browser.evalJs(`document.getElementById('drawer').getBoundingClientRect().left === 0`));
+    await waitFor('the panel', () => browser.evalJs(`document.getElementById('p-docker').getBoundingClientRect().left === 0`));
     const narrow = await browser.evalJs(`(() => {
       const at = e => { const r = e.getBoundingClientRect(); return { l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom) }; };
       const parts = (el, name) => ({ name: at(el.querySelector(name)), time: at(el.querySelector('.num')), track: at(el.querySelector('.track')), bars: [...el.querySelectorAll('.track')].filter(t => t.offsetParent).length, buttons: [...el.querySelectorAll('button')].map(at), cut: el.querySelector(name).scrollHeight > el.querySelector(name).clientHeight + 1 });
       const small = id => { const e = document.getElementById(id); return { text: e.innerText.trim(), line: at(e.firstChild), track: at(e.querySelector('.track')) }; };
-      const out = { foot: parts(document.getElementById('dFoot'), '.progress span'), footStep: small('bkStep') };
-      bk = null; closeDrawer(); tickSince();
+      const out = { foot: parts(document.getElementById('pdFoot'), '.progress span'), footStep: small('bkStep') };
+      closePane(); bks.clear(); tickSince();
       out.bar = parts(document.getElementById('jobbar'), '.trunc');
       out.barStep = small('jobStep');
       api = window.__api;
       delete state.jobs.job_bar; dropStep('job_bar'); renderJobbar();
       return out;
     })()`);
-    await waitFor('the panel is gone', () => browser.evalJs(`getComputedStyle(document.getElementById('drawer')).visibility === 'hidden'`));
+    await waitFor('the panel is gone', () => browser.evalJs(`getComputedStyle(document.getElementById('p-docker')).visibility === 'hidden'`));
     const oneLine = x => x.time.b - x.time.t < 26 && !x.cut && x.track.t >= x.name.b && x.track.t >= x.time.b && x.track.r - x.track.l > 340;
     check('on a phone the bar shows the whole name, the time in one line and the track below', oneLine(narrow.bar), JSON.stringify(narrow.bar));
     check('so does the panel, with its buttons below', oneLine(narrow.foot) && narrow.foot.buttons.length === 2 && narrow.foot.buttons.every(x => x.t > narrow.foot.track.b && x.l >= 0 && x.r <= 390), JSON.stringify(narrow.foot));
@@ -819,10 +841,189 @@ async function main() {
     })()`);
     check('with access tokens only, no password is asked for', /DDD_PASSWORD/.test(locked.text) && !locked.field, JSON.stringify(locked));
 
+    // The layers: a table that becomes a rail, the pane beside it, and a drawer above both
+    const settle = () => sleep(450);
+    const at = () => browser.evalJs(`({ view: state.view, open: sel[state.view], drawer, focus: document.activeElement.closest('.r')?.dataset.key || document.activeElement.id || document.activeElement.dataset.act || document.activeElement.tagName })`);
+    await browser.evalJs(`document.activeElement.blur(); switchView('docker'); dView.open.clear(); renderDocker()`);
+    await settle();
+    const seenRail = `(() => {
+      const shown = s => [...document.querySelectorAll('#v-docker ' + s)].filter(e => e.offsetParent && getComputedStyle(e).visibility !== 'hidden').length, list = document.querySelector('#v-docker .list').getBoundingClientRect(), pane = document.getElementById('p-docker').getBoundingClientRect();
+      const name = document.querySelector('#dockerList .r[data-key="stack:demo-stack"] .name-btn').getBoundingClientRect();
+      return { left: Math.round(name.left), list: [list.left, list.right].map(Math.round), pane: [pane.left, pane.right].map(Math.round), sort: shown('.sort'), filter: shown('#cFilter'), acts: shown('.r .acts'), quick: shown('.r > .q'), kids: shown('.r.in') };
+    })()`;
+    const table = await browser.evalJs(seenRail);
+    await browser.press('#dockerList .r[data-key="stack:demo-stack"] .c:nth-child(2)');
+    await settle();
+    const rail = await browser.evalJs(seenRail);
+    check('a row opens its pane, and the table becomes a rail without sorting, filters and buttons', table.sort === 1 && table.filter === 1 && table.acts >= 4 && !table.quick && !rail.sort && !rail.filter && !rail.acts && rail.quick >= 4 && (await at()).open === 'stack:demo-stack', JSON.stringify({ table, rail }));
+    check('the names stay where they are in the list, and both parts stand in the middle', Math.abs((rail.left - rail.list[0]) - (table.left - table.list[0])) <= 1 && rail.pane[0] >= rail.list[1] && Math.abs((rail.list[0] + rail.pane[1]) / 2 - 640) <= 12 && Math.abs((table.list[0] + table.list[1]) / 2 - 640) <= 12, JSON.stringify({ table, rail }));
+    check('only the arrow shows the containers of a stack', table.kids === 0 && rail.kids === 0);
+    await browser.press('#dockerList .r[data-key="stack:demo-stack"] .fold-btn');
+    await settle();
+    await browser.press('#dockerList .r.in[data-key="container:demo-stack-web-1"] .name-btn');
+    await settle();
+    check('a container of a stack has a pane of its own, and its row says so', await browser.evalJs(`sel.docker === 'container:demo-stack-web-1' && document.querySelector('#dockerList .r.on').dataset.key === sel.docker && document.querySelectorAll('#dockerList [aria-current]').length === 1 && document.getElementById('pdHead').innerText.includes('In stack demo-stack')`));
+    await browser.evalJs(`openBackup('stack', 'demo-stack')`);
+    const ticks = () => browser.evalJs(`[...document.querySelectorAll('#pdBody input[type=checkbox]')].map(e => e.checked).join()`);
+    const wasTicked = await ticks();
+    await browser.evalJs(`document.querySelector('#pdBody [data-act="own-deep"]').focus()`);
+    await browser.press('#pdBody [data-act="own-deep"]');
+    await settle();
+    const deep = await browser.evalJs(`(() => { const ids = [...document.querySelectorAll('[id]')].map(e => e.id); return { drawer, which: dOwn?.target, twice: ids.filter((x, i) => ids.indexOf(x) !== i), behind: document.getElementById('app').inert, own: [...document.querySelectorAll('#dBody [id]')].every(e => e.id.startsWith('d-')) }; })()`);
+    check('the sliders of a service open its settings above the backup of the stack', deep.drawer === 'own' && /^container:demo-stack-/.test(deep.which) && deep.behind && deep.own && !deep.twice.length && await ticks() === wasTicked, JSON.stringify(deep));
+    await browser.shot('docker-drawer');
+    await browser.evalJs(`(() => { const q = document.getElementById('d-ownQuiesce'); q.value = 'pause'; q.dispatchEvent(new Event('change', { bubbles: true })); document.getElementById('d-ownQuiesce').focus(); })()`);
+    await browser.evalJs(`(async () => { await loadContainers(); await loadSchedules(); })()`);
+    check('what is changed in the drawer stays while the page keeps up with DDD', await browser.evalJs(`document.getElementById('d-ownQuiesce').value === 'pause' && document.activeElement.id === 'd-ownQuiesce'`));
+    const peeled = [];
+    for (let i = 0; i < 2; i++) { await browser.key('Escape', 27); await sleep(80); peeled.push(await browser.evalJs(`({ asks: !document.getElementById('dialog').hidden, drawer, open: sel.docker })`)); }
+    await browser.key('Escape', 27); await sleep(80);
+    await browser.click('#dlgYes');
+    await settle();
+    peeled.push({ ...(await at()) });
+    await browser.key('Escape', 27); await settle();
+    peeled.push({ ...(await at()) });
+    check('Esc takes away one layer at a time: question, drawer, pane', peeled[0].asks && peeled[0].drawer === 'own' && !peeled[1].asks && peeled[1].drawer === 'own' && peeled[1].open && !peeled[2].drawer && peeled[2].open === 'stack:demo-stack' && !peeled[3].open, JSON.stringify(peeled));
+    check('and the focus goes back to what opened it', peeled[2].focus === 'own-deep' && peeled[3].focus === 'stack:demo-stack', JSON.stringify(peeled));
+    await browser.key('ArrowDown', 40);
+    const down = (await at()).focus;
+    await browser.key('Enter', 13);
+    await settle();
+    check('the arrow keys go through the rows, and Enter opens one', down === 'container:demo-stack-web-1' || /demo-stack/.test(down), down);
+    await browser.click('.tab[data-view="docker"]');
+    check('the tab that is open already leads back to the full table', !(await at()).open);
+    await browser.evalJs(`dMode = 'backup'; dView.open.clear(); renderDocker()`);
+
+    // Backups: the rail shows the same tree
+    await browser.evalJs(`switchView('backups'); bView.open.clear(); renderBackups()`);
+    await browser.press('#backupList .r.grp .c:nth-child(2)');
+    await settle();
+    const newest = await browser.evalJs(`({ right: sel.backups === groupOf('container:app-one')[0].filename, kids: document.querySelectorAll('#backupList .r.in').length, on: document.querySelector('#backupList .r.on').className })`);
+    check('a group opens its latest backup, and stays closed', newest.right && !newest.kids && /grp/.test(newest.on), JSON.stringify(newest));
+    await browser.press('#backupList .r.grp .fold-btn');
+    await sleep(300);
+    const tree = await browser.evalJs(`[...document.querySelectorAll('#backupList .r.in')].map(r => r.innerText.replace(/\\s+/g, ' '))`);
+    check('the arrow shows the older ones in the rail, with date and size', tree.length === 2 && tree.every(t => /\d.*(B|KiB|MiB)/.test(t)) && await browser.evalJs(`document.querySelector('#backupList .r.on').classList.contains('in')`), JSON.stringify(tree));
+    await settle();
+    await browser.press('#backupList .r.in + .r.in .name-btn');
+    await settle();
+    check('an older one opens from there', await browser.evalJs(`sel.backups === groupOf('container:app-one')[1].filename && document.getElementById('pbHead').innerText.includes(sel.backups)`));
+    await browser.shot('backups-tree');
+    await browser.evalJs(`document.getElementById('insRestore').focus()`);
+    await browser.click('#insRestore');
+    await waitFor('the restore above the archive', () => browser.evalJs(`drawer === 'restore' && rs.phase === 'config' && !!document.getElementById('rStart')`), 20000);
+    await browser.shot('backups-restore');
+    check('the archive is still there below the restore', await browser.evalJs(`!!ins && !!document.querySelector('#pbBody .ftree') && (() => { const ids = [...document.querySelectorAll('[id]')].map(e => e.id); return new Set(ids).size === ids.length; })()`));
+    await browser.key('Escape', 27); await settle();
+    check('Esc leads back to the archive', JSON.stringify(await at()).includes('"drawer":"","focus":"insRestore"'), JSON.stringify(await at()));
+    await browser.evalJs(`closePane(); bView.open.clear(); renderBackups()`);
+
+    // Offsite copies can be looked through from two places. The storage is made up.
+    const away = await browser.evalJs(`(async () => {
+      const real = api, was = state.offsite, evil = '<img src=x onerror=window.pwned=3>', out = {};
+      const made = { set: true, place: 's3://made-up', copied: [], problem: '', error: '' };
+      api = (path, ...more) => path === '/api/offsite' ? Promise.resolve({ offsite: made }) : path.startsWith('/api/offsite/') ? Promise.resolve({ ok: true, archives: [{ name: evil + '_1700000000.tar.gz', size: 5, epoch: 1700000000 }] }) : real(path, ...more);
+      state.offsite = made; renderBackups(); renderOffsite();
+      const b = document.getElementById('bOffsite');
+      out.button = !b.hidden && !!b.offsetParent; b.focus(); b.click();
+      await new Promise(r => setTimeout(r, 100));
+      out.fromBackups = drawer === 'offsite' && !sel.backups;
+      closeDrawer(); out.back = document.activeElement === b;
+      switchView('settings'); openPane('settings', 'storage');
+      document.getElementById('offShow').click();
+      await new Promise(r => setTimeout(r, 100));
+      out.fromSettings = drawer === 'offsite' && sel.settings === 'storage'; out.html = !document.querySelector('#dBody img') && document.getElementById('dBody').innerText.includes('<img');
+      closeDrawer(); closePane();
+      api = real; state.offsite = was; renderBackups(); renderOffsite();
+      return out;
+    })()`);
+    check('Browse offsite opens from Backups and from Settings', away.button && away.fromBackups && away.back && away.fromSettings && away.html && !(await browser.evalJs(`window.pwned === 3`)), JSON.stringify(away));
+
+    // Jobs: what is typed stays until it is saved or discarded
+    const type = (id, text) => browser.evalJs(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.focus(); e.value = ${JSON.stringify(text)}; e.dispatchEvent(new Event(e.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true })); })()`);
+    await browser.evalJs(`switchView('jobs')`);
+    await browser.press('#schedules .r .name-btn');
+    await settle();
+    await type('schName', 'Nightly, but later');
+    await browser.evalJs(`(async () => { await loadSchedules(); await loadContainers(); await loadSettings(); })()`);
+    const kept1 = await browser.evalJs(`({ name: document.getElementById('schName').value, focus: document.activeElement.id, mark: document.querySelectorAll('#schedules .r.on .edited').length, dirty: !document.getElementById('schDirty').hidden })`);
+    check('what was typed into a job survives a refresh, with the focus', kept1.name === 'Nightly, but later' && kept1.focus === 'schName' && kept1.mark === 1 && kept1.dirty, JSON.stringify(kept1));
+    await browser.evalJs(`document.querySelector('#schTargets [data-act="own-deep"]').focus()`);
+    await browser.press('#schTargets [data-act="own-deep"]');
+    await settle();
+    const over = await browser.evalJs(`({ drawer, name: document.getElementById('schName').value, back: document.getElementById('dBack').textContent })`);
+    await type('d-ownLeave', 'cache/');
+    await browser.click('#dFoot [data-act="own-save"]');
+    await waitFor('the settings of the target are saved', () => browser.evalJs(`!drawer && state.own.some(s => (s.leave_out || []).includes('cache/'))`));
+    await sleep(200);
+    check('the settings of a target open above the job and leave it as it is', over.drawer === 'own' && over.name === 'Nightly, but later' && /Nightly, but later/.test(over.back) && await browser.evalJs(`document.getElementById('schName').value === 'Nightly, but later' && !document.getElementById('schDirty').hidden`), JSON.stringify(over));
+    await browser.evalJs(`Promise.all(state.own.map(s => post('/api/container-settings', { target: s.target }))).then(loadContainers)`);
+    await browser.click('.tab[data-view="docker"]');
+    await browser.click('.tab[data-view="jobs"]');
+    await browser.key('Escape', 27); await settle();
+    const listed = await browser.evalJs(`({ open: sel.jobs, row: document.querySelector('#schedules .r').innerText })`);
+    check('a job with changes is marked in the table too', !listed.open && /Unsaved/.test(listed.row), JSON.stringify(listed));
+    await browser.press('#schedules .r .name-btn');
+    await settle();
+    const again1 = await browser.evalJs(`document.getElementById('schName').value`);
+    await browser.click('#schDrop');
+    check('it is still there when the job is opened again, and Discard takes it back', again1 === 'Nightly, but later' && await browser.evalJs(`document.getElementById('schName').value === 'Nightly' && !document.querySelector('#schedules .edited') && document.getElementById('schSave').disabled`), again1);
+    await browser.evalJs(`closePane()`);
+
+    // Settings: four groups, one button to save in each that has fields
+    await browser.evalJs(`switchView('settings')`);
+    const groups = await browser.evalJs(`[...document.querySelectorAll('#setRows .r')].map(r => r.querySelector('.name-btn').textContent)`);
+    const bars = [];
+    for (const g of ['storage', 'backups', 'security', 'system']) {
+      await browser.press(`#setRows [data-group="${g}"] .name-btn`);
+      await settle();
+      bars.push(await browser.evalJs(`({ parts: [...document.querySelectorAll('#psBody h3')].filter(h => h.offsetParent).map(h => h.textContent).join(', '), save: !!document.getElementById('setSave').offsetParent })`));
+      await browser.shot('settings-' + g);
+    }
+    check('Settings have four groups with everything in its place', groups.join('|') === 'Storage & offsite|Backups & alerts|Security & access|System & activity' && bars.map(b => b.parts).join('|') === 'Storage, Offsite, Config backup|Defaults, Notifications, Verification & restore tests|Password & access, Encryption|System, Recent jobs, Audit log', JSON.stringify({ groups, bars }));
+    check('only groups with something to save have a button for it', bars.map(b => b.save).join() === 'true,true,false,false', JSON.stringify(bars));
+    await browser.evalJs(`openPane('settings', 'backups')`);
+    await type('notUrl', 'https://ntfy.invalid/draft');
+    await type('setKeep', '9');
+    await browser.evalJs(`(async () => { await loadSettings(); switchView('docker'); switchView('settings'); await loadSettings(); })()`);
+    const draft = await browser.evalJs(`({ url: document.getElementById('notUrl').value, keep: document.getElementById('setKeep').value, row: document.querySelector('#setRows .r.on').innerText, save: !document.getElementById('setSave').disabled })`);
+    check('what was typed into Settings survives other tabs and a refresh', draft.url === 'https://ntfy.invalid/draft' && draft.keep === '9' && /Unsaved/.test(draft.row) && draft.save, JSON.stringify(draft));
+    await browser.evalJs(`(() => { const was = window.fetch; window.sent = []; window.fetch = (u, o = {}) => { if (o.method === 'POST') sent.push([String(u), o.body]); return was(u, o); }; window.fetchWas = was; })()`);
+    await browser.click('#notTest');
+    await waitFor('the test message was tried', () => browser.evalJs(`sent.some(x => x[0].endsWith('/test-notify')) && !document.getElementById('notTest').disabled`), 60000);
+    const tested = await browser.evalJs(`({ sent, keep: document.getElementById('setKeep').value, dirty: !document.getElementById('setDirty').hidden })`);
+    check('Send test saves the fields of the message first, and nothing else', tested.sent.map(x => x[0]).join() === '/api/settings,/api/settings/test-notify' && tested.sent[0][1] === '{"notify_url":"https://ntfy.invalid/draft"}' && tested.keep === '9' && tested.dirty, JSON.stringify(tested));
+    await browser.press('#setSave');
+    await waitFor('the settings are saved', () => browser.evalJs(`document.getElementById('setDirty').hidden && !document.getElementById('setSaved').hidden`));
+    const stored = await browser.evalJs(`(async () => { const s = (await api('/api/settings')).settings; window.fetch = fetchWas; return { keep: s.default_keep_last, url: s.notify_url, last: sent.at(-1)[1] }; })()`);
+    check('Save sends what was changed', stored.keep === 9 && stored.url === 'https://ntfy.invalid/draft' && stored.last === '{"default_keep_last":9}', JSON.stringify(stored));
+    await type('setKeep', '12');
+    await browser.click('#setDrop');
+    check('Discard brings back what is saved', await browser.evalJs(`document.getElementById('setKeep').value === '9' && document.getElementById('setDirty').hidden`));
+    await browser.evalJs(`post('/api/settings', { notify_url: '', default_keep_last: 7 }).then(loadSettings).then(() => closePane())`);
+
+    // On a phone the pane covers the page, and Esc or its cross leads back to the same row
+    await browser.setViewport(390, 844, true);
+    await browser.evalJs(`switchView('docker')`);
+    await browser.press('#dockerList .r[data-key="container:app-one"] .name-btn');
+    await waitFor('the pane covers the page', () => browser.evalJs(`document.getElementById('p-docker').getBoundingClientRect().left === 0`));
+    const cover = await browser.evalJs(`({ bar: document.querySelector('.bar').inert, list: document.querySelector('#v-docker .list').inert, top: document.elementFromPoint(195, 20).closest('#p-docker') !== null, in: document.getElementById('p-docker').contains(document.activeElement) })`);
+    await browser.key('Escape', 27);
+    await waitFor('the pane is gone', () => browser.evalJs(`getComputedStyle(document.getElementById('p-docker')).visibility === 'hidden'`));
+    const freed = await browser.evalJs(`({ bar: document.querySelector('.bar').inert, list: document.querySelector('#v-docker .list').inert, focus: document.activeElement.closest('.r')?.dataset.key })`);
+    check('on a phone a pane covers the page and gives it back', cover.bar && cover.list && cover.top && cover.in && !freed.bar && !freed.list && freed.focus === 'container:app-one', JSON.stringify({ cover, freed }));
+    await browser.setViewport(1280, 800, false);
+    await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    const calmed = await browser.evalJs(`(() => { openBackup('container', 'app-one'); const moving = document.getAnimations().filter(a => a.playState === 'running' && a.effect.getComputedTiming().duration > 20).length, there = document.getElementById('p-docker').getBoundingClientRect(); closePane(); return { moving, width: there.width }; })()`);
+    check('nothing slides when less motion is asked for', !calmed.moving && calmed.width > 400, JSON.stringify(calmed));
+    await browser.send('Emulation.setEmulatedMedia', { features: [] });
+
     // 7. Settings tooltips + Responsive Layout Guard across Desktop / Tablet / Phone
     await browser.click('button[data-act="tab"][data-view="settings"]');
-    await waitFor('sysInfo loaded', () => browser.evalJs(`/age1/.test(document.getElementById('sysInfo').textContent)`));
-    await browser.hover('#sysInfo .tip');
+    await browser.click('#setRows [data-group="security"] .name-btn');
+    await waitFor('the encryption key', () => browser.evalJs(`/age1/.test(document.getElementById('encInfo').innerText)`));
+    await sleep(600); // the pane slides in
+    await browser.hover('#encInfo .tip');
     const sysTip = await browser.evalJs(`(() => {
       const t = document.querySelector('.tip-pop'), r = t.getBoundingClientRect();
       return { visible: !t.hidden, text: t.textContent, inBounds: r.left >= 0 && r.right <= window.innerWidth };
@@ -830,6 +1031,7 @@ async function main() {
     const said = await browser.evalJs(`(() => {
       const kept = state.drills, b = state.backups.find(b => b.target_name === 'app-one'), text = 'This backup is encrypted. Set DDD_ENCRYPTION_KEY to open it. ' + 'And a long reason. '.repeat(12);
       state.drills = [{ kind: b.kind, target: b.target_name, archive_name: b.filename, ok: false, message: text, at_epoch: 1 }];
+      openPane('settings', 'backups');
       renderDrills();
       const el = [...document.querySelectorAll('#drills td div')].find(d => d.textContent.includes('encrypted')), out = { all: !!el && el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight, wide: document.documentElement.scrollWidth > innerWidth };
       state.drills = kept;
@@ -839,14 +1041,29 @@ async function main() {
     check('why a restore test failed can be read in full', said.all && !said.wide, JSON.stringify(said));
     check('Settings ? tooltip renders inside viewport', sysTip.visible && sysTip.text.length > 10 && sysTip.inBounds, JSON.stringify(sysTip));
 
-    for (const [label, w, h, mob] of [['desktop', 1280, 800, false], ['tablet', 820, 800, false], ['phone', 390, 844, true]]) {
-      await browser.setViewport(w, h, mob);
-      for (const view of ['docker', 'backups', 'jobs', 'settings']) {
-        await browser.evalJs(`switchView(${JSON.stringify(view)})`);
-        await sleep(150);
-        const m = await browser.evalJs(`({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })`);
-        check(`no horizontal overflow on ${view} at ${label} (${w}x${h})`, m.sw <= m.cw, JSON.stringify(m));
+    // Each tab as a full table, and with something open in it
+    const OPEN = { docker: `openBackup('stack', 'demo-stack')`, backups: `openInspect(state.backups.find(b => b.target_name === 'app-one').filename)`, jobs: `editJob(state.schedules[0].id)`, settings: `openPane('settings', 'backups')` };
+    const overflow = `(() => {
+      const all = x => [...document.querySelectorAll('#v-' + state.view + ' ' + x)], open = !!sel[state.view], list = all('.list')[0], rail = open && !narrow.matches;
+      // The rows of a rail keep the width of the table and are cut off. What can be used in it has to be whole.
+      const boxes = [...(rail ? [] : ['.list', '.rows']), ...(open ? ['.pane', '.p-head', '.p-body', '.p-foot'] : [])].flatMap(all), edge = list.getBoundingClientRect().right;
+      const cut = rail ? all('.lh .search, .lh .tools > .btn, .r .name, .r > .q').filter(e => e.offsetParent && e.getBoundingClientRect().right > edge) : [];
+      const tall = narrow.matches ? [] : all('.r').filter(r => r.offsetHeight > 76);
+      return { sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, over: boxes.filter(e => e.scrollWidth > e.clientWidth + 1).concat(rail && (list.scrollLeft || all('.rows')[0].scrollLeft) ? [list] : [], cut, tall).map(e => (e.id || e.className) + ' ' + e.scrollWidth + '>' + e.clientWidth + ' ' + e.offsetHeight) };
+    })()`;
+    const tight = async (what, view) => {
+      for (const open of [false, true]) {
+        await browser.evalJs(open ? OPEN[view] : `switchView(${JSON.stringify(view)}); closePane()`);
+        await sleep(420);
+        const m = await browser.evalJs(overflow);
+        check(`${what[0]}no horizontal overflow on ${view}${open ? ' with its pane' : ''} at ${what[1]}`, m.sw <= m.cw && !m.over.length, JSON.stringify(m));
+        await browser.shot(`${what[2]}-${view}${open ? '-open' : ''}`);
       }
+      await browser.evalJs(`closePane()`);
+    };
+    for (const [label, w, h, mob] of [['desktop', 1280, 800, false], ['small desktop', 900, 700, false], ['tablet', 820, 800, false], ['phone', 390, 844, true]]) {
+      await browser.setViewport(w, h, mob);
+      for (const view of ['docker', 'backups', 'jobs', 'settings']) await tight(['', `${label} (${w}x${h})`, label.replace(' ', '-')], view);
       if (mob) {
         await browser.evalJs(`switchView('backups')`);
         await sleep(150);
@@ -854,14 +1071,14 @@ async function main() {
         check('mobile Backups target names are readable (not squeezed below 80px)', bNames.length > 0 && bNames.every(x => !x.trunc || x.w >= 80), JSON.stringify(bNames));
         await browser.evalJs(`switchView('docker')`);
         await sleep(150);
-        const dWidths = await browser.evalJs(`[...document.querySelectorAll('#dockerList .row .main')].map(e => Math.round(e.getBoundingClientRect().width))`);
+        const dWidths = await browser.evalJs(`[...document.querySelectorAll('#dockerList .r .c-name')].map(e => Math.round(e.getBoundingClientRect().width))`);
         check('mobile Docker container names have readable width (>= 140px)', dWidths.length > 0 && Math.min(...dWidths) >= 140, JSON.stringify(dWidths));
       }
     }
 
     // Where DDD keeps its things, and a list of backups that can be read again
     await browser.setViewport(1280, 800, false);
-    await browser.evalJs(`switchView('settings')`);
+    await browser.evalJs(`switchView('settings'); openPane('settings', 'storage')`);
     const storage = await browser.evalJs(`document.getElementById('storage').innerText`);
     check('Settings show each storage folder with its free space', ['Data', 'Staging', 'Backups', '/backups', 'free'].every(t => storage.includes(t)), storage);
     check('No banner about older backups without any', await browser.evalJs(`document.getElementById('leftovers').hidden`));
@@ -873,7 +1090,7 @@ async function main() {
 
     // 8. Blood mode toggle: artifact strip, 4x8 synth pads, 2D gravity tray, Chaos Levels 1-4, responsive layout, clean return to Calm
     await browser.setViewport(1280, 800, false);
-    await browser.evalJs(`switchView('docker')`);
+    await browser.evalJs(`closePane('settings'); switchView('docker')`);
     await browser.click('#bloodToggle');
     await sleep(200);
     const bloodOn = await browser.evalJs(`({
@@ -894,11 +1111,11 @@ async function main() {
       JSON.stringify(bloodOn));
 
     // Colours that say something stay apart, also on the row below the mouse
-    const tones = `(() => { const s = getComputedStyle(document.querySelector('#dockerList .row')); return ['--ok', '--warn', '--err'].map(v => s.getPropertyValue(v).trim()).concat(s.backgroundColor); })()`;
+    const tones = `(() => { const s = getComputedStyle(document.querySelector('#dockerList .r')); return ['--ok', '--warn', '--err'].map(v => s.getPropertyValue(v).trim()).concat(s.backgroundColor); })()`;
     // The bar of a running job moves the rows away from the mouse when it comes or goes.
     await waitFor('no job runs', () => browser.evalJs(`!Object.values(state.jobs).some(jobActive)`), 30000);
     await sleep(400);
-    await browser.hover('#dockerList .row .name');
+    await browser.hover('#dockerList .r .name');
     await sleep(400);
     const hovered = await browser.evalJs(tones);
     const plain = await browser.evalJs(`(() => { const s = getComputedStyle(document.documentElement); return ['--ok', '--warn', '--err'].map(v => s.getPropertyValue(v).trim()); })()`);
@@ -911,7 +1128,7 @@ async function main() {
     // It is still on after a reload, and the lists are filled as always
     await browser.evalJs(`window.__beforeReload = true`);
     await browser.send('Page.reload');
-    await waitFor('page after a reload', () => browser.evalJs(`!window.__beforeReload && typeof blood !== 'undefined' && document.readyState === 'complete' && document.querySelectorAll('#dockerList .row').length > 0`), 20000);
+    await waitFor('page after a reload', () => browser.evalJs(`!window.__beforeReload && typeof blood !== 'undefined' && document.readyState === 'complete' && document.querySelectorAll('#dockerList .r').length > 0`), 20000);
     const again = await browser.evalJs(`({ on: blood.on, strip: !document.getElementById('bloodStrip').hidden, bricks: blood.bricks.length, live: !!blood.raf })`);
     check('Blood mode is still on after a reload', again.on && again.strip && again.bricks > 0 && again.live, JSON.stringify(again));
     await browser.send('Page.bringToFront');
@@ -921,13 +1138,6 @@ async function main() {
       drawn = await browser.evalJs(`(() => { const ink = id => { const c = document.getElementById(id); return c.getContext('2d').getImageData(0, 0, c.width, c.height).data.some(v => v > 0); }; return { oracle: ink('bloodMonolith'), tray: ink('bloodPhysCv'), hidden: document.hidden, frames: blood.raf }; })()`);
     }
     check('Blood mode: the Oracle and the tray are drawn after a reload', drawn.oracle && drawn.tray, JSON.stringify(drawn));
-    if (process.env.DDD_SHOTS) for (const v of ['docker', 'backups']) {
-      await browser.evalJs(`switchView('${v}')`);
-      await sleep(600);
-      fs.writeFileSync(path.join(process.env.DDD_SHOTS, `blood-${v}.png`), Buffer.from((await browser.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
-    }
-    await browser.evalJs(`switchView('docker')`);
-
     // Cycle DO NOT PRESS through Chaos Levels 1..4 and reset (5th press)
     const chaosSeq = [];
     for (let i = 0; i < 5; i++) {
@@ -941,13 +1151,20 @@ async function main() {
 
     for (const [label, w, h, mob] of [['desktop', 1280, 800, false], ['phone', 390, 844, true]]) {
       await browser.setViewport(w, h, mob);
-      for (const view of ['docker', 'backups', 'jobs', 'settings']) {
-        await browser.evalJs(`switchView(${JSON.stringify(view)})`);
-        await sleep(120);
-        const m = await browser.evalJs(`({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })`);
-        check(`Blood mode: no horizontal overflow on ${view} at ${label}`, m.sw <= m.cw, JSON.stringify(m));
-      }
+      for (const view of ['docker', 'backups', 'jobs', 'settings']) await tight(['Blood mode: ', label, 'blood-' + label], view);
     }
+    // Crooked turns the page, but not what covers the screen of a phone.
+    await browser.evalJs(`switchView('docker'); document.getElementById('bloodDnp').click(); openBackup('container', 'app-one')`);
+    await sleep(500);
+    const crooked = await browser.evalJs(`(() => { const p = document.getElementById('p-docker').getBoundingClientRect(), f = document.getElementById('pdFoot').getBoundingClientRect(), b = document.getElementById('pdBody'); return { on: !!document.documentElement.dataset.bloodCrooked, box: [p.left, p.top, p.right, p.bottom].map(Math.round), foot: Math.round(f.bottom), scrolls: b.scrollHeight >= b.clientHeight && getComputedStyle(b).overflowY }; })()`);
+    check('Blood mode: crooked leaves a pane on a phone straight and whole', crooked.on && crooked.box.join() === '0,0,390,844' && crooked.foot <= 844 && crooked.scrolls === 'auto', JSON.stringify(crooked));
+    await browser.evalJs(`closePane(); for (let i = 0; i < 4; i++) document.getElementById('bloodDnp').click();`);
+    await browser.setViewport(1280, 800, false);
+    await browser.evalJs(OPEN.docker);
+    await sleep(500);
+    const bloodRail = await browser.evalJs(`(() => { const l = document.getElementById('dockerList'), g = document.getElementById('bloodPhysDock').getBoundingClientRect(), pads = document.getElementById('bloodSeqTray').getBoundingClientRect(), p = document.getElementById('p-docker').getBoundingClientRect(); return { strip: document.getElementById('bloodStrip').getBoundingClientRect().height > 20, rail: l.getBoundingClientRect().height, pane: p.height, clear: p.top >= pads.bottom - 1 && p.bottom <= g.top + 1 }; })()`);
+    check('Blood mode: the strip, the pads and the tray leave room for the rail and the pane', bloodRail.strip && bloodRail.rail > 120 && bloodRail.pane > 200 && bloodRail.clear, JSON.stringify(bloodRail));
+    await browser.evalJs(`closePane()`);
     await browser.click('#bloodToggle');
     await sleep(150);
     const bloodOff = await browser.evalJs(`({ attr: document.documentElement.dataset.blood || '', stripHidden: document.getElementById('bloodStrip').hidden, physHidden: document.getElementById('bloodPhysDock').hidden, radioOn: blood.radioOn })`);
@@ -983,7 +1200,7 @@ async function main() {
     const good = await upText();
     check('an uploaded backup is checked, and can be restored, looked into or kept', /app-one is uploaded/.test(good) && /intact/.test(good) && /Just keep it/.test(good) && /Look inside/.test(good) && /Restore/.test(good), good);
     await browser.click('[data-act="up-restore"]');
-    check('Restore leads to the restore of that backup', await browser.evalJs(`drawer === 'restore' && rs.file === 'app-one_1700000100.tar.gz.age' && document.getElementById('upWin').hidden && !document.getElementById('drawer').inert`));
+    check('Restore leads to the restore of that backup', await browser.evalJs(`drawer === 'restore' && rs.file === 'app-one_1700000100.tar.gz.age' && sel.backups === rs.file && document.getElementById('upWin').hidden && !document.getElementById('drawer').inert`));
     await browser.evalJs(`closeDrawer()`);
     await browser.evalJs(`pick('app-one_1700000100.tar.gz.age', blob1)`);
     const twice = await upText();
@@ -998,8 +1215,8 @@ async function main() {
     })()`);
     check('another file under the name of a backup that is here is not passed over in silence', /Upload failed/.test(clash) && /app-one_1700000100\.tar\.gz\.age is already here/.test(clash), clash);
     await browser.click('[data-act="up-look"]');
-    check('Look inside opens the files', await browser.evalJs(`drawer === 'inspect' && ins.file === 'app-one_1700000100.tar.gz.age'`));
-    await browser.evalJs(`closeDrawer(); pick('junk_1700000100.tar.gz', 'this is no archive')`);
+    check('Look inside opens the files', await browser.evalJs(`!drawer && state.view === 'backups' && sel.backups === 'app-one_1700000100.tar.gz.age' && ins.file === sel.backups`));
+    await browser.evalJs(`closePane(); pick('junk_1700000100.tar.gz', 'this is no archive')`);
     await upReady();
     const junk = await upText();
     check('a file that is no backup is called that at once', /can’t be restored/.test(junk) && /Delete it/.test(junk) && !/Look inside/.test(junk), junk);
@@ -1018,7 +1235,7 @@ async function main() {
       await sleep(1100);
     }
     await browser.evalJs(`(async () => { await loadBackups(); switchView('backups'); bView.open.add('container:app-one'); renderBackups(); })()`);
-    const kin = await browser.evalJs(`(() => { const s = state.backups.filter(b => b.target_name === 'app-one' && b.base); return { small: s.map(b => b.filename), full: s[0].base, meta: [...document.querySelectorAll('tr.in-grp')].find(r => r.innerHTML.includes(s[0].filename)).querySelector('.meta').textContent }; })()`);
+    const kin = await browser.evalJs(`(() => { const s = state.backups.filter(b => b.target_name === 'app-one' && b.base); return { small: s.map(b => b.filename), full: s[0].base, meta: [...document.querySelectorAll('#backupList .r.in')].find(r => r.innerHTML.includes(s[0].filename)).textContent }; })()`);
     const [tue, mon] = kin.small;
     check('an incremental backup says which full one it needs', kin.small.length === 2 && /Incremental/.test(kin.meta) && /needs /.test(kin.meta), JSON.stringify(kin));
     const packed = await browser.evalJs(`(async () => {
@@ -1097,6 +1314,11 @@ async function main() {
     await clearKin();
     const notice = await browser.evalJs(`document.getElementById('setList').innerText`);
     check('such a file in the backup folder is noticed', notice.includes(setName) && /3 backups/.test(notice) && /Unpack/.test(notice), notice);
+    await browser.evalJs(`openInspect(state.backups[0].filename)`);
+    await sleep(450);
+    const short = await browser.evalJs(`({ line: document.getElementById('backupLine').innerText.trim(), full: document.getElementById('setList').offsetParent !== null })`);
+    await browser.press('#backupLine');
+    check('beside the rail it is one line, which leads back to it', /1 file with several backups/.test(short.line) && !short.full && await browser.evalJs(`!sel.backups && document.getElementById('setList').offsetParent !== null`), JSON.stringify(short));
     await browser.click('[data-act="unpack"]');
     await waitFor('the file is unpacked', () => browser.evalJs(`!!up && up.phase === 'ready' && !state.sets.length`), 20000);
     const unpacked = await upState();
@@ -1109,10 +1331,11 @@ async function main() {
     await browser.evalJs(`loadBackups()`);
     const stale = await browser.evalJs(`${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f] ?? null)`);
     await browser.evalJs(`openInspect(${JSON.stringify(mon)})`);
+    await waitFor('the button to verify', () => browser.evalJs(`!!document.getElementById('insVerify')`));
     await browser.click('#insVerify');
     const set = await waitFor('the set is verified', () => browser.evalJs(`/full backup and its 2 incremental ones are verified/.test(document.getElementById('insSet')?.innerText || '') && ${JSON.stringify([kin.full, mon, tue])}.map(f => state.verified[f])`), 20000);
     check('Verify covers everything that belongs together', stale.every(v => v === null) && set.every(v => v === true), JSON.stringify({ stale, set }));
-    await browser.evalJs(`closeDrawer()`);
+    await browser.evalJs(`closePane()`);
     // Nobody asks this time, and the time of the last check is a minute old.
     sh('docker', ['exec', HOST_NAME, 'touch', `${list}/${kin.full}`]);
     const cared = await waitFor('the regular check', async () => { await browser.evalJs(`loadBackups()`); const v = await browser.evalJs(`state.verified[${JSON.stringify(kin.full)}] ?? null`); return v; }, 120000);
@@ -1134,12 +1357,13 @@ async function main() {
       const out = [], wait = ms => new Promise(r => setTimeout(r, ms));
       for (const [view, form] of [['settings', null], ['jobs', 'schForm']]) {
         switchView(view);
-        if (form) { toggleScheduleForm(true); document.querySelectorAll('#schForm details').forEach(d => d.open = true); }
-        await wait(300);
-        for (const e of document.querySelectorAll('#page input.input, #page textarea')) {
+        if (form) { editJob('new'); document.querySelectorAll('#schForm details').forEach(d => d.open = true); } else openPane('settings', 'backups');
+        await wait(500);
+        const box = document.querySelector('#v-' + view + ' .p-body');
+        for (const e of box.querySelectorAll('input.input, textarea')) {
           if (!e.offsetParent) continue;
           document.activeElement.blur();
-          document.getElementById('page').scrollTop = 0;
+          box.scrollTop = 0;
           e.focus({ preventScroll: true });
           await wait(30);
           const r = e.getBoundingClientRect();
@@ -1155,7 +1379,7 @@ async function main() {
     await browser.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     const still = await browser.evalJs(snap);
     check('and stays where it is with a mouse', still.out.some(x => x[2] > 738), JSON.stringify(still));
-    await browser.evalJs(`toggleScheduleForm(false)`);
+    await browser.evalJs(`dropDraft(); closePane('settings')`);
     check('on a phone everything in the header is in reach', wide.every(x => x.right <= x.w && x.over <= 0 && x.gap >= 4), JSON.stringify(wide));
     await browser.setViewport(1280, 800, false);
 
@@ -1169,7 +1393,8 @@ async function main() {
     // The job saved above runs within half a minute: its backups must not come in between.
     await browser.evalJs(`(async () => { for (const s of (await api('/api/schedules')).schedules) await api('/api/schedules/' + encodeURIComponent(s.id), { method: 'DELETE' }); })()`);
     await waitFor('no job runs', () => browser.evalJs(`api('/api/jobs').then(r => !r.jobs.some(jobActive))`), 30000);
-    await browser.evalJs(`(async () => { await loadSchedules(); await loadBackups(); switchView('backups'); bView.open.add('container:app-one'); renderBackups(); })()`);
+    await browser.evalJs(`(async () => { await loadSchedules(); await loadBackups(); switchView('backups'); closePane(); bView.open.add('container:app-one'); renderBackups(); })()`);
+    await sleep(450); // the table takes its place again
     const wipe = 'button[data-act="delete-all"][data-key="container:app-one"]';
     const before = await browser.evalJs(`(() => {
       const mine = groupOf('container:app-one'), s = document.getElementById('bSearch'), has = () => !!document.querySelector('${wipe}');
@@ -1180,12 +1405,12 @@ async function main() {
     })()`);
     check('a whole group can be deleted only while all of it is shown', before.n >= 2 && before.all && !before.searched, JSON.stringify(before));
     const line = await browser.evalJs(`(() => {
-      const mid = e => { const r = e.getBoundingClientRect(); return r.left + r.width / 2; }, all = document.querySelector('${wipe}'), row = all.closest('tbody').querySelector('tr.in-grp');
+      const mid = e => { const r = e.getBoundingClientRect(); return r.left + r.width / 2; }, all = document.querySelector('${wipe}'), row = document.querySelector('#backupList .r.in');
       return [mid(all.firstElementChild) - mid(row.querySelector('[data-act="delete"]')), mid(all.lastElementChild) - mid(row.querySelector('[data-act="restore"]'))];
     })()`);
     check('Delete all is in line with the buttons below it', line.every(d => Math.abs(d) < 1), JSON.stringify(line));
     await browser.click(wipe);
-    const wiped = await browser.evalJs(`({ title: document.getElementById('dlgTitle').textContent, text: document.getElementById('dlgText').textContent, yes: document.getElementById('dlgYes').textContent, open: !!document.querySelector('tr.in-grp') })`);
+    const wiped = await browser.evalJs(`({ title: document.getElementById('dlgTitle').textContent, text: document.getElementById('dlgText').textContent, yes: document.getElementById('dlgYes').textContent, open: !!document.querySelector('#backupList .r.in') })`);
     await browser.click('#dlgNo');
     await sleep(200);
     const kept = await browser.evalJs(`api('/api/backups').then(r => r.archives.filter(a => a.target_name === 'app-one').length)`);
@@ -1203,57 +1428,70 @@ async function main() {
     check('ddd checkup lists what is still to set up', /Nobody gets a message when a backup fails/.test(checkupSays) && /ddd alerts set/.test(checkupSays), checkupSays);
     check('and names what no job covers, but not DDD itself or what one covers', /No backup job covers/.test(checkupSays) && !/container:(ddd|app-one)\b/.test(checkupSays), checkupSays);
 
-    // All panels share one body. A backup that runs locks it, and Hide must not leave it locked for the next panel.
+    // A backup that runs locks its own pane and nothing else, also after Hide.
     // A command before the backup holds it for as long as this needs.
-    await browser.click('button[data-act="tab"][data-view="docker"]');
+    await browser.evalJs(`closePane('backups'); switchView('docker')`);
     await browser.evalJs(`post('/api/container-settings', { target: 'container:app-one', pre_exec: 'until [ -e /tmp/go ]; do sleep 0.2; done', exec_timeout_s: 300 }).then(r => { if (!r.ok) throw new Error(r.error); return loadContainers(); })`);
     await waitFor('backup button of app-one', () => browser.evalJs(`!!document.querySelector('button[data-act="backup"][data-name="app-one"]')`));
     await browser.click('button[data-act="backup"][data-name="app-one"]');
     await browser.click('button[data-act="start-backup"]');
     await waitFor('the held backup', () => browser.evalJs(`bk?.phase === 'running' && !!bk.jobId && state.jobs[bk.jobId]?.status === 'running'`));
-    const bodyLocked = () => browser.evalJs(`document.getElementById('dBody').inert`);
+    const bodyLocked = () => browser.evalJs(`document.getElementById('pdBody').inert`);
+    const barSays = () => browser.evalJs(`!document.getElementById('jobbar').hidden && /app-one/.test(document.getElementById('jobbar').innerText)`);
     check('the options of a running backup are locked', await bodyLocked());
-    await browser.click('#dFoot button[data-act="close-drawer"]');
-    // el.click() also works on what is inert, a real mouse does not.
-    const press = async selector => {
-      const at = await browser.evalJs(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
-      for (const type of ['mousePressed', 'mouseReleased']) await browser.send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 });
-    };
+    check('while its progress is on the screen, the line at the top does not repeat it', !await barSays());
+    const seenAt = {};
+    await browser.click('#dm-own');
+    seenAt.mode = [await barSays(), await bodyLocked()];
+    await browser.click('#dm-backup');
+    seenAt.back = [await barSays(), await bodyLocked()];
+    await browser.evalJs(`openDocker('stack:demo-stack')`);
+    seenAt.row = [await barSays(), await bodyLocked()];
+    await browser.evalJs(`openDocker('container:app-one')`);
+    seenAt.again = [await barSays(), await bodyLocked()];
+    for (const v of ['backups', 'jobs', 'settings']) { await browser.click(`.tab[data-view="${v}"]`); seenAt[v] = [await barSays()]; }
+    await browser.click('.tab[data-view="docker"]');
+    seenAt.tab = [await barSays(), await bodyLocked()];
+    await browser.click('#pdFoot button[data-act="close-pane"]');
+    seenAt.hidden = [await barSays()];
+    const expected = { mode: [true, false], back: [false, true], row: [true, false], again: [false, true], backups: [true], jobs: [true], settings: [true], tab: [false, true], hidden: [true] };
+    check('everywhere else it is at the top, and what is open there can be used', JSON.stringify(seenAt) === JSON.stringify(expected), JSON.stringify(seenAt));
     const usable = async when => {
       await browser.evalJs(`openOwn('container:app-one')`);
-      await sleep(400); // the panel slides in
-      const box = '#dBody input[data-own]', ticked = () => browser.evalJs(`document.querySelector('${box}').checked`);
+      await sleep(450); // the pane slides in
+      const box = '#pdBody input[data-own]', ticked = () => browser.evalJs(`document.querySelector('${box}').checked`);
       const was = await ticked();
-      await press(box);
+      await browser.press(box);
       const own = { inert: await bodyLocked(), toggled: await ticked() !== was };
       check(`Backup settings can be used ${when}`, !own.inert && own.toggled, JSON.stringify(own));
-      await browser.evalJs(`closeDrawer(); openInspect(state.backups[0].filename)`);
-      const file = '#dBody .ftree input[data-pick]';
+      await browser.click('#pdFoot [data-act="own-drop"]');
+      await browser.evalJs(`closePane(); openInspect(state.backups[0].filename)`);
+      const file = '#pbBody .ftree input[data-pick]';
       await waitFor('the files of the backup', () => browser.evalJs(`!!document.querySelector('${file}')`), 20000);
-      await sleep(400);
-      await press(file);
-      const files = { inert: await bodyLocked(), picked: await browser.evalJs(`ins.pick.size`) };
+      await sleep(450);
+      await browser.press(file);
+      const files = { inert: await browser.evalJs(`document.getElementById('pbBody').inert`), picked: await browser.evalJs(`ins.pick.size`) };
       check(`files can be picked from a backup ${when}`, !files.inert && files.picked === 1, JSON.stringify(files));
-      await browser.evalJs(`closeDrawer()`);
+      await browser.evalJs(`ins.pick.clear(); closePane(); switchView('docker')`);
     };
     await usable('while a hidden backup runs');
-    check('that backup was still running', await browser.evalJs(`bk?.phase === 'running' && state.jobs[bk.jobId].status === 'running'`));
-    // No button leads back to it, so its panel is opened as openBackup does, with the backup that runs.
-    await browser.evalJs(`openDrawer('backup', 'Back up app-one', ''); renderBackup()`);
-    check('the panel of the running backup is locked again when it is shown again', await bodyLocked());
-    await browser.click('#dFoot button[data-act="close-drawer"]');
+    check('that backup was still running', await browser.evalJs(`(j => j?.status === 'running')(backingUp('container:app-one'))`));
+    await browser.evalJs(`openBackup('container', 'app-one')`);
+    check('whoever opens the container again sees the backup that runs, locked', await bodyLocked() && !await barSays() && await browser.evalJs(`!!document.querySelector('#pdFoot .track')`));
+    await browser.shot('docker-running');
+    await browser.click('#pdFoot button[data-act="close-pane"]');
     dind('exec', 'app-one', 'touch', '/tmp/go');
-    await waitFor('the hidden backup is done', () => browser.evalJs(`!bk && state.backups.some(b => b.target_name === 'app-one')`), 30000);
+    await waitFor('the hidden backup is done', () => browser.evalJs(`!bks.has('container:app-one') && state.backups.some(b => b.target_name === 'app-one')`), 30000);
     await usable('after the hidden backup is done');
 
     // 9. Nobody has chosen a password yet: the first visit asks for one, and Settings changes it
     await env.restartDdd('');
     dind('exec', 'ddd', '/ddd', 'password', 'reset');
     await browser.send('Page.navigate', { url: BASE_URL });
-    const form = () => browser.evalJs(`(() => { const on = id => document.getElementById(id).offsetParent !== null; return { up: !document.getElementById('login').hidden, now: on('loginNow'), pw: on('loginPassword'), again: on('loginAgain'), not: on('loginNot'), go: document.getElementById('loginGo').textContent, err: on('loginErr') ? document.getElementById('loginErr').textContent : '' }; })()`);
-    const fill = (pw, again, now = '') => browser.evalJs(`document.getElementById('loginNow').value = ${JSON.stringify(now)}; document.getElementById('loginPassword').value = ${JSON.stringify(pw)}; document.getElementById('loginAgain').value = ${JSON.stringify(again)}; document.getElementById('loginForm').requestSubmit();`);
+    const form = () => browser.evalJs(`(() => { const on = id => document.getElementById(id).offsetParent !== null; return { up: !document.getElementById('login').hidden, pw: on('loginPassword'), again: on('loginAgain'), not: on('loginNot'), go: document.getElementById('loginGo').textContent, err: on('loginErr') ? document.getElementById('loginErr').textContent : '' }; })()`);
+    const fill = (pw, again) => browser.evalJs(`document.getElementById('loginPassword').value = ${JSON.stringify(pw)}; document.getElementById('loginAgain').value = ${JSON.stringify(again)}; document.getElementById('loginForm').requestSubmit();`);
     const first = await waitFor('the first visit', async () => { const f = await form().catch(() => null); return f?.up && f.again && f; });
-    check('the first visit asks for a new password, twice', first.pw && !first.now && !first.not && first.go === 'Set password' && !first.err, JSON.stringify(first));
+    check('the first visit asks for a new password, twice', first.pw && !first.not && first.go === 'Set password' && !first.err, JSON.stringify(first));
     await browser.setViewport(390, 844, true);
     const fits = await browser.evalJs(`(() => { const r = document.getElementById('loginForm').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()`);
     check('its form fits on a phone', fits);
@@ -1267,25 +1505,31 @@ async function main() {
     await fill('short', 'short');
     check('nor is a short one', /8 characters/.test(await waitFor('the reason', async () => { const e = (await form()).err; return /character/.test(e) && e; })));
     await fill('first password', 'first password');
-    await waitFor('the page behind it', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .row').length >= 3`));
+    await waitFor('the page behind it', () => browser.evalJs(`document.getElementById('login').hidden && document.querySelectorAll('#dockerList .r').length >= 3`));
     check('whoever chose it is signed in, without a warning', await browser.evalJs(`document.getElementById('unlocked').hidden && !document.getElementById('signOut').hidden`));
     await browser.click('button[data-act="tab"][data-view="settings"]');
-    await waitFor('the button for another password', () => browser.evalJs(`!!document.querySelector('#sysInfo [data-act="change-password"]')`));
-    await browser.click('#sysInfo [data-act="change-password"]');
-    const other = await form();
-    check('Settings asks for the current password too', other.up && other.now && other.again && other.not && other.go === 'Change password', JSON.stringify(other));
-    await browser.click('#loginNot');
-    check('Not now goes back', !(await form()).up);
-    await browser.click('#sysInfo [data-act="change-password"]');
-    await fill('second password', 'second password', 'wrong');
-    check('a wrong current one is told', /current password is wrong/.test(await waitFor('the reason', async () => (await form()).err)));
-    await fill('second password', 'second password', 'first password');
-    await waitFor('the page again', async () => !(await form()).up);
+    await browser.click('#setRows [data-group="security"] .name-btn');
+    await waitFor('the button for another password', () => browser.evalJs(`!!document.querySelector('#accessInfo [data-act="change-password"]')`));
+    await browser.evalJs(`document.querySelector('#accessInfo [data-act="change-password"]').focus()`);
+    await browser.click('#accessInfo [data-act="change-password"]');
+    const other = await browser.evalJs(`({ over: drawer === 'password' && document.getElementById('login').hidden, fields: [...document.querySelectorAll('#dBody input')].map(e => e.id).join(), at: document.activeElement.id, go: document.getElementById('pwGo').textContent })`);
+    check('Settings asks for the current password too, in the drawer', other.over && other.fields === 'pwNow,pwNew,pwAgain' && other.at === 'pwNow' && other.go === 'Change password', JSON.stringify(other));
+    await browser.click('#dFoot [data-act="close-drawer"]');
+    check('Cancel goes back to the button, and the group is still open', await browser.evalJs(`!drawer && sel.settings === 'security' && document.activeElement.dataset.act === 'change-password'`));
+    await browser.click('#accessInfo [data-act="change-password"]');
+    const change = (now, pw, again) => browser.evalJs(`document.getElementById('pwNow').value = ${JSON.stringify(now)}; document.getElementById('pwNew').value = ${JSON.stringify(pw)}; document.getElementById('pwAgain').value = ${JSON.stringify(again)}; document.getElementById('pwForm').requestSubmit();`);
+    const why = () => browser.evalJs(`document.getElementById('pwErr')?.textContent`);
+    await change('first password', 'second password', 'secnod password');
+    check('here too, two different ones are not taken', /not the same/.test(await why()));
+    await change('wrong', 'second password', 'second password');
+    check('a wrong current one is told', /current password is wrong/.test(await waitFor('the reason', async () => { const w = await why(); return /wrong/.test(w) && w; })));
+    await change('first password', 'second password', 'second password');
+    await waitFor('the page again', () => browser.evalJs(`!drawer`));
     const now = await browser.evalJs(`fetch('/api/auth/status').then(r => r.json())`);
     check('the new password counts, and this page stays signed in', now.authenticated && now.password_from === 'page', JSON.stringify(now));
     await browser.evalJs(`fetch('/api/auth/logout', { method: 'POST' }).then(() => location.reload())`);
     const next = await waitFor('the sign-in', async () => { const f = await form().catch(() => null); return f?.up && f.go === 'Sign in' && f; });
-    check('the next visit only asks to sign in', next.pw && !next.again && !next.now && !next.not, JSON.stringify(next));
+    check('the next visit only asks to sign in', next.pw && !next.again && !next.not, JSON.stringify(next));
 
     check('zero uncaught JS page errors during full E2E session', pageErrors.length === 0, pageErrors.join(' | '));
     check('zero JS console.error messages during full E2E session', consoleErrors.length === 0, consoleErrors.join(' | '));
