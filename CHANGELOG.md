@@ -2,6 +2,40 @@
 
 Release notes for DDD. [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes each `## vX.Y.Z` section directly to GitHub Releases when its tag is pushed.
 
+## v0.1.6
+
+### Unified web page and live backup progress
+
+This release brings all four tabs of the web page into one layout, shows what a running backup is doing step by step, and fixes duplicate job names and hidden backup panels.
+
+### New
+
+- **One layout across Docker, Backups, Jobs and Settings:** opening an item folds its table into a side rail, shows the item beside it, and opens follow-up tasks (container settings, restore, offsite copies, password change) in a drawer on top. On a phone, panes and drawers slide over the page. Stacks and backup groups fold by clicking their name, `Esc` closes one layer at a time, and unsaved edits survive tab switches and live updates. (#41)
+- **Settings in groups or all on one page:** a **Groups | All** toggle beside the Settings heading switches between the four groups and a single page with every section, keeping unsaved edits and remembering your choice. (#41)
+- **Live sub-step progress during backups:** running backups now report what they are doing right now (copying files, bundling, verifying, moving) with a real percentage where the size is known or bytes copied so far. Single-target backups show one bar; multi-target jobs show both the target count and the current step. (#39)
+- **Expandable job queue:** when several backups run or wait, the bar at the top shows how many are running and waiting and opens a list with each job's current step and its own **Cancel** button. The bar stays visible on every tab and reports restores that finish while hidden. (#39, #41)
+
+### Fixed
+
+- **Panels stay clickable after hiding a running backup:** hiding an active backup no longer leaves the next panel or drawer unresponsive. (#40)
+- **No duplicate backup job names:** creating or renaming a job to a name already taken by another job (trimmed, case-insensitive) is refused with a clear message across the web page, CLI, HTTP API (`409`) and MCP. Existing jobs that already share a name can still be paused or edited, and a failed save no longer leaves stale state in memory. (#42)
+- **Cancelling a running backup reliably stops its worker:** DDD now retries stopping the worker container when Docker refuses the first call. (#39)
+
+### Docs
+
+- **Safer AI setup guide and Compose template:** tightened [`docs/ai-setup.md`](https://github.com/Sublegend/DDD/blob/v0.1.6/docs/ai-setup.md), `/llms.txt` and `blood/docker-compose.yml` to keep secrets in `.env`, avoid printing CIFS/NFS credentials via `docker volume inspect`, keep the UI bound to `127.0.0.1` until a password is set, and note Git Bash path conversion on Windows. (#38)
+- **Updated Web UI docs:** refreshed the getting-started, backup, restore, encryption and monitoring guides for the four-tab layout and Settings groups. (#43)
+
+### For monitoring and scripts
+
+- Running job payloads now include `step`, `step_detail`, `step_done` and `step_total`; existing `stage` and `progress_pct` fields are unchanged. (#39)
+
+### How to update
+
+With Compose: `docker compose pull && docker compose up -d`. With `docker run`, see [Updating DDD](https://github.com/Sublegend/DDD/blob/v0.1.6/docs/getting-started.md#updating-ddd). Backups, jobs and settings stay as long as you keep your existing volumes mounted.
+
+DDD is written in Blood, an early pre-alpha language. See the [known limits](https://github.com/Sublegend/DDD/blob/v0.1.6/docs/known-limits.md).
+
 ## v0.1.5
 
 ### Easier and safer to set up
