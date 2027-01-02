@@ -2319,6 +2319,7 @@ function openDrawer(kind, title, sub, wide) {
   $('dTitle').textContent = title;
   $('dSub').innerHTML = sub;
   $('dBody').className = 'd-body';
+  $('dBody').inert = false;
   $('dBody').scrollTop = 0;
   $('drawer').classList.toggle('wide', !!wide);
   $('drawer').classList.add('open');
@@ -2332,6 +2333,7 @@ function closeDrawer() {
   drawer = '';
   $('drawer').classList.remove('open');
   $('scrim').classList.remove('open');
+  $('dBody').inert = false;
   $('app').inert = false;
   if (drawerReturn && drawerReturn.isConnected) drawerReturn.focus({ preventScroll: true });
   drawerReturn = null;

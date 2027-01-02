@@ -1047,6 +1047,49 @@ async function main() {
     check('ddd checkup lists what is still to set up', /Nobody gets a message when a backup fails/.test(checkupSays) && /ddd alerts set/.test(checkupSays), checkupSays);
     check('and names what no job covers, but not DDD itself or what one covers', /No backup job covers/.test(checkupSays) && !/container:(ddd|app-one)\b/.test(checkupSays), checkupSays);
 
+    // All panels share one body. A backup that runs locks it, and Hide must not leave it locked for the next panel.
+    // A command before the backup holds it for as long as this needs.
+    await browser.click('button[data-act="tab"][data-view="docker"]');
+    await browser.evalJs(`post('/api/container-settings', { target: 'container:app-one', pre_exec: 'until [ -e /tmp/go ]; do sleep 0.2; done', exec_timeout_s: 300 }).then(r => { if (!r.ok) throw new Error(r.error); return loadContainers(); })`);
+    await waitFor('backup button of app-one', () => browser.evalJs(`!!document.querySelector('button[data-act="backup"][data-name="app-one"]')`));
+    await browser.click('button[data-act="backup"][data-name="app-one"]');
+    await browser.click('button[data-act="start-backup"]');
+    await waitFor('the held backup', () => browser.evalJs(`bk?.phase === 'running' && !!bk.jobId && state.jobs[bk.jobId]?.status === 'running'`));
+    const bodyLocked = () => browser.evalJs(`document.getElementById('dBody').inert`);
+    check('the options of a running backup are locked', await bodyLocked());
+    await browser.click('#dFoot button[data-act="close-drawer"]');
+    // el.click() also works on what is inert, a real mouse does not.
+    const press = async selector => {
+      const at = await browser.evalJs(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      for (const type of ['mousePressed', 'mouseReleased']) await browser.send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 });
+    };
+    const usable = async when => {
+      await browser.evalJs(`openOwn('container:app-one')`);
+      await sleep(400); // the panel slides in
+      const box = '#dBody input[data-own]', ticked = () => browser.evalJs(`document.querySelector('${box}').checked`);
+      const was = await ticked();
+      await press(box);
+      const own = { inert: await bodyLocked(), toggled: await ticked() !== was };
+      check(`Backup settings can be used ${when}`, !own.inert && own.toggled, JSON.stringify(own));
+      await browser.evalJs(`closeDrawer(); openInspect(state.backups[0].filename)`);
+      const file = '#dBody .ftree input[data-pick]';
+      await waitFor('the files of the backup', () => browser.evalJs(`!!document.querySelector('${file}')`), 20000);
+      await sleep(400);
+      await press(file);
+      const files = { inert: await bodyLocked(), picked: await browser.evalJs(`ins.pick.size`) };
+      check(`files can be picked from a backup ${when}`, !files.inert && files.picked === 1, JSON.stringify(files));
+      await browser.evalJs(`closeDrawer()`);
+    };
+    await usable('while a hidden backup runs');
+    check('that backup was still running', await browser.evalJs(`bk?.phase === 'running' && state.jobs[bk.jobId].status === 'running'`));
+    // No button leads back to it, so its panel is opened as openBackup does, with the backup that runs.
+    await browser.evalJs(`openDrawer('backup', 'Back up app-one', ''); renderBackup()`);
+    check('the panel of the running backup is locked again when it is shown again', await bodyLocked());
+    await browser.click('#dFoot button[data-act="close-drawer"]');
+    dind('exec', 'app-one', 'touch', '/tmp/go');
+    await waitFor('the hidden backup is done', () => browser.evalJs(`!bk && state.backups.some(b => b.target_name === 'app-one')`), 30000);
+    await usable('after the hidden backup is done');
+
     // 9. Nobody has chosen a password yet: the first visit asks for one, and Settings changes it
     await env.restartDdd('');
     dind('exec', 'ddd', '/ddd', 'password', 'reset');
