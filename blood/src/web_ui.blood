@@ -94,7 +94,8 @@ svg { display: block; flex: none; }
 .notice > div { max-width: 1080px; margin: 0 auto; padding: 7px 28px; display: flex; align-items: center; gap: 9px; }
 .notice .icon-btn { margin-left: auto; width: 24px; height: 24px; color: var(--muted); }
 .jobbar { border-bottom: 1px solid var(--line); background: var(--surface); font-size: 13px; }
-.jobbar > div { max-width: 1080px; margin: 0 auto; padding: 9px 28px; display: flex; align-items: center; gap: 14px; }
+.jobbar > div { max-width: 1080px; margin: 0 auto; padding: 9px 28px; }
+#jobMain { display: flex; align-items: center; gap: 14px; }
 .jobbar .track { width: 160px; margin-left: auto; }
 .jobbar .num, .progress .num { white-space: nowrap; }
 
@@ -376,6 +377,15 @@ html[data-blood="1"] :is(.bk-restore, .del-all > :last-child) { min-width: 92px;
 @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 .progress { flex: 1; font-size: 13px; }
 .progress > div:first-child { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+/* What it does right now, below the bar of the whole job */
+.step { font-size: 11.5px; line-height: 1.4; color: var(--dim); }
+.step .num { white-space: normal; }
+.step .track { height: 2px; margin-top: 4px; opacity: 0.75; }
+.step .track.indet { opacity: 0.45; }
+.step .track.indet i { animation-duration: 2.6s; }
+.jobbar > .step { padding-top: 0; }
+.jobbar .step .track { width: auto; margin-left: 0; }
+.progress .step { margin-top: 9px; }
 
 .result { padding: 6px 0 22px; }
 .result .badge { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; margin-bottom: 14px; border: 1.5px solid currentColor; }
@@ -498,9 +508,9 @@ summary .side { margin-left: auto; font-size: 12.5px; color: var(--muted); }
 @media (max-width: 560px) {
   #dockerList .quick-btn { display: none; }
   /* What runs and for how long, and the moving bar below it */
-  .jobbar > div { flex-wrap: wrap; gap: 8px 14px; }
+  #jobMain { flex-wrap: wrap; gap: 8px 14px; }
   .jobbar .trunc { flex: 1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
-  .jobbar .track { order: 1; width: 100%; }
+  #jobMain .track { order: 1; width: 100%; }
   .d-foot:has(.progress) { flex-wrap: wrap; row-gap: 12px; }
   .progress { flex: 1 0 100%; }
 }
@@ -830,7 +840,7 @@ fn ui_body_html() -> str {
       <button class="icon-btn" data-act="dismiss-unlocked" title="Dismiss" aria-label="Dismiss"><svg class="ic"><use href="#i-x"/></svg></button>
     </div>
   </div>
-  <div id="jobbar" class="jobbar" role="status" hidden></div>
+  <div id="jobbar" class="jobbar" hidden><div id="jobMain" role="status"></div><div id="jobStep" class="step" hidden></div></div>
 
   <section id="bloodStrip" class="blood-strip" aria-label="Blood mode deck" hidden>
     <div class="blood-strip-in">
@@ -2494,7 +2504,8 @@ function renderBackup() {
   $('dBody').inert = running;
   if (running) {
     const job = state.jobs[bk.jobId] || {};
-    keepHtml($('dFoot'), `<div class="progress" role="status"><div><span>${esc(jobStage(job))}</span>${jobAmount(job)}</div>${jobTrack(job)}</div>${bk.jobId ? `<button class="btn quiet" style="margin-left:14px" data-act="cancel-job" data-id="${esc(bk.jobId)}">Cancel backup</button>` : ''}<button class="btn" style="margin-left:6px" data-act="close-drawer">Hide</button>`);
+    keepHtml($('dFoot'), `<div class="progress"><div role="status"><span>${esc(jobStage(job))}</span>${jobAmount(job)}</div>${jobTrack(job)}<div id="bkStep" class="step" hidden></div></div>${bk.jobId ? `<button class="btn quiet" style="margin-left:14px" data-act="cancel-job" data-id="${esc(bk.jobId)}">Cancel backup</button>` : ''}<button class="btn" style="margin-left:6px" data-act="close-drawer">Hide</button>`);
+    paintStep($('bkStep'), job);
   } else {
     const nothing = !it.active.length || (!bk.config && !it.on.length);
     $('dFoot').innerHTML = `<span class="left">${!it.active.length ? 'Select at least one service' : nothing ? 'Select something to back up' : ''}</span>
@@ -2724,7 +2735,7 @@ function jobStage(j) {
   if (j.kind === 'stack_restore' && j.stage) return j.stage;
   if (isUnpack(j)) return 'Unpacking…';
   if (isMove(j)) return 'Moving…';
-  return isRestore(j) ? 'Verifying and unpacking…' : 'Copying files and writing checksums…';
+  return isRestore(j) ? 'Verifying and unpacking…' : 'Backing up…';
 }
 /* Only bringing a copy back, unpacking and moving count bytes. Everything else shows that it works and for how long, never a made-up percentage. */
 const jobShare = j => (isFetch(j) || isUnpack(j) || isMove(j)) && j.status === 'running' && j.progress_pct > 0 ? j.progress_pct : 0;
@@ -2743,6 +2754,48 @@ function keepHtml(el, html) {
   if (el.kept !== html || el.keptNode !== el.firstChild) { el.innerHTML = html; el.kept = html; el.keptNode = el.firstChild; }
   tickSince();
 }
+/* The step of each running backup: `shown`, and the one that comes `next`. Many take no time at all, so a new one shows
+   only once it has lasted for a moment. */
+const STEP_WAIT = 500, steps = {};
+function noteStep(j) {
+  if (!j.step || j.status !== 'running') { dropStep(j.id); return; }
+  const total = j.step_total || 0, done = j.step_done || 0;
+  const at = { key: [j.stage, j.step, j.step_detail].join('|'), name: j.step, detail: j.step_detail || '', done, pct: total ? Math.min(100, Math.floor(done * 100 / total)) : -1 };
+  /* Polling and live events can overtake each other, so within a step it never goes back. */
+  const join = old => old.key === at.key ? { ...at, done: Math.max(old.done, done), pct: Math.max(old.pct, at.pct) } : at;
+  const s = steps[j.id];
+  if (!s) { steps[j.id] = { shown: at, next: null, timer: 0 }; return; }
+  if (s.shown.name === at.name) { clearTimeout(s.timer); s.next = null; s.shown = join(s.shown); return; }
+  if (s.next && s.next.name === at.name) { s.next = join(s.next); return; }
+  clearTimeout(s.timer);
+  s.next = at;
+  s.timer = setTimeout(() => { s.shown = s.next; s.next = null; paintSteps(); }, STEP_WAIT);
+}
+function dropStep(id) {
+  if (steps[id]) clearTimeout(steps[id].timer);
+  delete steps[id];
+}
+/* Changes only what is new in `el`, so that neither bar starts over, and a screen reader hears the name of a step but not every number. */
+function paintStep(el, j) {
+  if (!el) return;
+  const s = j && steps[j.id] && steps[j.id].shown;
+  el.hidden = !s;
+  if (!s) { el.textContent = ''; el.key = ''; return; }
+  if (!el.firstChild) el.innerHTML = '<div><span role="status"></span><span class="num" aria-hidden="true"></span></div><div class="track" aria-hidden="true"><i></i></div>';
+  const key = j.id + '|' + s.key, name = el.querySelector('[role=status]'), num = el.querySelector('.num'), track = el.querySelector('.track');
+  const text = [s.detail, s.pct >= 0 ? s.pct + '%' : s.done ? fmtBytes(s.done) : ''].filter(Boolean).map(t => ' · ' + t).join('');
+  if (name.textContent !== s.name) name.textContent = s.name;
+  if (num.textContent !== text) num.textContent = text;
+  /* A new step begins at its own place and does not slide back from the end of the last one. */
+  if (el.key !== key && (s.pct >= 0 || !track.classList.contains('indet'))) track.innerHTML = '<i></i>';
+  el.key = key;
+  track.classList.toggle('indet', s.pct < 0);
+  track.firstChild.style.width = s.pct < 0 ? '' : s.pct + '%';
+}
+function paintSteps() {
+  if (bk && bk.jobId) paintStep($('bkStep'), state.jobs[bk.jobId]);
+  renderJobbar();
+}
 function trackJob(id, target, kind) {
   if (!state.jobs[id]) state.jobs[id] = { id, target, kind, status: 'queued' };
   onJob(state.jobs[id]);
@@ -2754,9 +2807,12 @@ function onJob(j) {
   /* The clock of the server may be wrong, so it counts only for a job that began before this page saw it. */
   if (j.status === 'running') j.since = prev && prev.since || (prev || !j.started_epoch ? Date.now() : Math.min(Date.now(), j.started_epoch * 1000));
   state.jobs[j.id] = j;
+  noteStep(j);
   const mine = bk && bk.jobId === j.id;
   if (jobActive(j)) {
-    if (mine) renderBackup();
+    /* About once a second only the numbers of the step are new. */
+    if (mine && prev && prev !== j && prev.status === j.status && prev.stage === j.stage && $('bkStep')) paintStep($('bkStep'), j);
+    else if (mine) renderBackup();
     if (rs && rs.jobId === j.id && drawer === 'restore') tickRestore();
     return renderJobbar();
   }
@@ -2828,12 +2884,13 @@ function renderJobbar() {
   const restoring = rs && rs.phase === 'running' && drawer !== 'restore';
   el.hidden = !active.length && !restoring;
   if (el.hidden) return;
+  paintStep($('jobStep'), restoring ? null : active[0]);
   if (!restoring) {
     const j = active[0];
-    keepHtml(el, `<div><span class="trunc">${isDrill(j) ? 'Testing the restore of' : isRestore(j) ? 'Restoring' : isFetch(j) ? 'Bringing back' : isUnpack(j) ? 'Unpacking' : isMove(j) ? 'Moving backups to' : 'Backing up'} <strong>${esc(j.target)}</strong>${(j.kind === 'backup_job' || j.kind === 'stack_restore' || isDrill(j)) && j.stage && j.status === 'running' ? ` <span class="muted">${esc(j.stage)}</span>` : ''}${active.length > 1 ? ` <span class="muted">and ${active.length - 1} more</span>` : ''}</span>${jobTrack(j)}${jobAmount(j)}${isRestore(j) || isDrill(j) ? '' : `<button class="btn quiet sm" data-act="cancel-job" data-id="${esc(j.id)}" ${j.cancelling ? 'disabled' : ''}>${j.cancelling ? 'Cancelling…' : 'Cancel'}</button>`}</div>`);
+    keepHtml($('jobMain'), `<span class="trunc">${isDrill(j) ? 'Testing the restore of' : isRestore(j) ? 'Restoring' : isFetch(j) ? 'Bringing back' : isUnpack(j) ? 'Unpacking' : isMove(j) ? 'Moving backups to' : 'Backing up'} <strong>${esc(j.target)}</strong>${(j.kind === 'backup_job' || j.kind === 'stack_restore' || isDrill(j)) && j.stage && j.status === 'running' ? ` <span class="muted">${esc(j.stage)}</span>` : ''}${active.length > 1 ? ` <span class="muted">and ${active.length - 1} more</span>` : ''}</span>${jobTrack(j)}${jobAmount(j)}${isRestore(j) || isDrill(j) ? '' : `<button class="btn quiet sm" data-act="cancel-job" data-id="${esc(j.id)}" ${j.cancelling ? 'disabled' : ''}>${j.cancelling ? 'Cancelling…' : 'Cancel'}</button>`}`);
   } else {
     const r = state.jobs[rs.jobId] || {};
-    keepHtml(el, `<div><span class="trunc">Restoring <strong>${esc(rs.item.target_name)}</strong>${r.kind === 'stack_restore' && r.stage ? ` <span class="muted">${esc(r.stage)}</span>` : ''}${active.length ? ` <span class="muted">and ${active.length} more</span>` : ''}</span>${jobTrack(r)}${jobAmount(r)}<button class="btn quiet sm" data-act="show-restore">Show</button></div>`);
+    keepHtml($('jobMain'), `<span class="trunc">Restoring <strong>${esc(rs.item.target_name)}</strong>${r.kind === 'stack_restore' && r.stage ? ` <span class="muted">${esc(r.stage)}</span>` : ''}${active.length ? ` <span class="muted">and ${active.length} more</span>` : ''}</span>${jobTrack(r)}${jobAmount(r)}<button class="btn quiet sm" data-act="show-restore">Show</button>`);
   }
 }
 async function pollJobs() {

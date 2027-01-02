@@ -619,12 +619,66 @@ async function main() {
     check('the moving bar does not start over with every message', bar.same, JSON.stringify(bar));
     check('the bar stands still while the connection is gone', /Reconnecting/.test(bar.lost) && bar.held === 'paused' && /2 min/.test(bar.back), JSON.stringify(bar));
     check('bringing a copy back shows its real percentage', /42%/.test(bar.fetch) && bar.width === '42%', JSON.stringify(bar));
+
+    // What a backup does right now, below the bar of the whole job
+    const step = await browser.evalJs(`(async () => {
+      const el = document.getElementById('jobbar'), sub = document.getElementById('jobStep'), wait = ms => new Promise(r => setTimeout(r, ms));
+      const job = more => ({ id: 'job_step', kind: 'backup', target: 'app-one', status: 'running', progress_pct: 30, stage: 'x', started_epoch: Math.floor(Date.now() / 1000) - 125, step: 'Getting ready', step_detail: '', step_done: 0, step_total: 0, ...more });
+      const real = api, asked = { ...job() };
+      api = (path, ...more) => path === '/api/jobs' ? Promise.resolve({ jobs: [asked] }) : real(path, ...more);
+      const send = more => { Object.assign(asked, job(more)); onJob(job(more)); };
+      const see = () => ({ text: sub.innerText.trim(), indet: sub.querySelector('.track').classList.contains('indet'), width: sub.querySelector('.track i').style.width, hidden: sub.hidden });
+      const out = {};
+      onJob(job());
+      const main = el.querySelector('.track'), moving = main.firstChild;
+      out.first = see();
+      send({ step: 'Copying files' });
+      send({ step: 'Checking the backup', step_done: 1, step_total: 100 });
+      out.soon = see();
+      send({ step: 'Copying files', step_done: 220200960, step_detail: '2 of 5 services' });
+      await wait(700);
+      out.bytes = see();
+      const small = sub.querySelector('.track i'), said = sub.querySelector('[role=status]').firstChild;
+      send({ step: 'Copying files', step_done: 230686720, step_detail: '2 of 5 services' });
+      out.more = see();
+      out.still = sub.querySelector('.track i') === small && sub.querySelector('[role=status]').firstChild === said;
+      send({ step: 'Checking the backup', step_done: 42, step_total: 100 });
+      await wait(700);
+      out.share = see();
+      send({ step: 'Checking the backup', step_done: 40, step_total: 100 });
+      out.back = see();
+      out.same = el.querySelector('.track') === main && main.firstChild === moving && main.classList.contains('indet') && el.querySelector('.track').getBoundingClientRect().top < sub.querySelector('.track').getBoundingClientRect().top;
+      out.mainText = document.getElementById('jobMain').innerText;
+      out.thin = [main.offsetHeight, sub.querySelector('.track').offsetHeight];
+      out.live = [...el.querySelectorAll('[role=status], [aria-live]')].filter(x => x.contains(sub.querySelector('.num'))).length + (el.matches('[role=status]') ? 1 : 0);
+      // The same in the panel of this backup, which hides the bar at the top
+      openBackup('container', 'app-one');
+      bk.phase = 'running'; bk.jobId = 'job_step';
+      renderBackup(); renderJobbar();
+      const foot = document.getElementById('bkStep'), footMain = document.querySelector('#dFoot .track i');
+      out.foot = foot.innerText.trim(); out.top = el.hidden;
+      send({ step: 'Checking the backup', step_done: 77, step_total: 100 });
+      out.footLater = foot.innerText.trim(); out.footSame = document.getElementById('bkStep') === foot && document.querySelector('#dFoot .track i') === footMain;
+      bk = null; closeDrawer();
+      send({ step: '' });
+      out.gone = sub.hidden;
+      api = real;
+      delete state.jobs.job_step; dropStep('job_step'); renderJobbar();
+      return out;
+    })()`);
+    check('the small bar names the step at once', step.first.text === 'Getting ready' && step.first.indet && !step.first.hidden, JSON.stringify(step));
+    check('steps that take no time do not flicker by', step.soon.text === 'Getting ready', JSON.stringify(step));
+    check('without a known size it counts bytes and moves', step.bytes.text === 'Copying files · 2 of 5 services · 210.0 MiB' && step.bytes.indet && !step.bytes.width && /220\.0 MiB/.test(step.more.text), JSON.stringify(step));
+    check('with a known size it shows the real share, and never goes back', step.share.text === 'Checking the backup · 42%' && !step.share.indet && step.share.width === '42%' && step.back.width === '42%', JSON.stringify(step));
+    check('new numbers leave both bars and the announced step alone', step.still && step.same && !/%/.test(step.mainText) && step.live === 0 && step.thin[1] < step.thin[0], JSON.stringify(step));
+    check('the panel of the backup shows the same step', step.foot === 'Checking the backup · 42%' && step.footLater === 'Checking the backup · 77%' && step.footSame && step.top && step.gone, JSON.stringify(step));
+
     await browser.setViewport(390, 738, true);
     await browser.send('Emulation.setSafeAreaInsetsOverride', { insets: { bottom: 34 } });
     // This browser does not always draw, so a panel is where it belongs when it is there, and not after some time.
     // DDD has to know the made-up job too, or the page takes it for one that ended with a restart.
     await browser.evalJs(`(() => {
-      const job = { id: 'job_bar', kind: 'backup', target: 'a-container-with-a-long-name', status: 'running', started_epoch: Math.floor(Date.now() / 1000) - 4000 };
+      const job = { id: 'job_bar', kind: 'backup', target: 'a-container-with-a-long-name', status: 'running', started_epoch: Math.floor(Date.now() / 1000) - 4000, step: 'Moving to your backup folder', step_done: 1, step_total: 3 };
       const real = window.__api = api;
       api = (path, ...more) => path === '/api/jobs' ? Promise.resolve({ jobs: [job] }) : real(path, ...more);
       onJob(job);
@@ -636,9 +690,11 @@ async function main() {
     const narrow = await browser.evalJs(`(() => {
       const at = e => { const r = e.getBoundingClientRect(); return { l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom) }; };
       const parts = (el, name) => ({ name: at(el.querySelector(name)), time: at(el.querySelector('.num')), track: at(el.querySelector('.track')), buttons: [...el.querySelectorAll('button')].map(at), cut: el.querySelector(name).scrollHeight > el.querySelector(name).clientHeight + 1 });
-      const out = { foot: parts(document.getElementById('dFoot'), '.progress span') };
+      const small = id => { const e = document.getElementById(id); return { text: e.innerText.trim(), line: at(e.firstChild), track: at(e.querySelector('.track')) }; };
+      const out = { foot: parts(document.getElementById('dFoot'), '.progress span'), footStep: small('bkStep') };
       bk = null; closeDrawer(); tickSince();
       out.bar = parts(document.getElementById('jobbar'), '.trunc');
+      out.barStep = small('jobStep');
       api = window.__api;
       delete state.jobs.job_bar; renderJobbar();
       return out;
@@ -647,6 +703,8 @@ async function main() {
     const oneLine = x => x.time.b - x.time.t < 26 && !x.cut && x.track.t >= x.name.b && x.track.t >= x.time.b && x.track.r - x.track.l > 340;
     check('on a phone the bar shows the whole name, the time in one line and the track below', oneLine(narrow.bar), JSON.stringify(narrow.bar));
     check('so does the panel, with its buttons below', oneLine(narrow.foot) && narrow.foot.buttons.length === 2 && narrow.foot.buttons.every(x => x.t > narrow.foot.track.b && x.l >= 0 && x.r <= 390), JSON.stringify(narrow.foot));
+    const below = (x, step) => step.text === 'Moving to your backup folder · 33%' && step.line.b - step.line.t < 22 && step.line.t >= x.track.b && step.track.t >= step.line.b && step.track.r - step.track.l > 340;
+    check('on a phone the step has a line and a bar of its own, below', below(narrow.bar, narrow.barStep) && below(narrow.foot, narrow.footStep) && narrow.foot.buttons.every(x => x.t > narrow.footStep.track.b), JSON.stringify(narrow));
     check('its buttons keep clear of the round corners of a phone', narrow.foot.buttons.every(x => x.b <= 738 - 34), JSON.stringify(narrow.foot));
     await browser.send('Emulation.setSafeAreaInsetsOverride', { insets: {} });
     await browser.setViewport(1280, 800, false);
