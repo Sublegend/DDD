@@ -1,6 +1,7 @@
 services:
   ddd:
     image: ghcr.io/sublegend/ddd:v0.1
+    # Drop the build: block when copying this file outside the repo.
     build:
       context: .
       dockerfile: Dockerfile
@@ -16,23 +17,23 @@ services:
       DDD_PORT: "8080"
       # Your time zone, for jobs at a fixed time. Without it they run in UTC:
       # TZ: "Europe/Berlin"
-      # Encrypt new backups. Make a key with `docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen`, and keep a copy of it somewhere else:
-      # DDD_ENCRYPTION_KEY: "AGE-SECRET-KEY-1..."
+      # Encrypt new backups. Generate a key with `docker run --rm ghcr.io/sublegend/ddd:v0.1 keygen`, put the AGE-SECRET-KEY-1... line in .env, and keep a copy somewhere else:
+      # DDD_ENCRYPTION_KEY: "${DDD_ENCRYPTION_KEY:?set in .env}"
       # Copy every backup to an S3-compatible bucket (tested with MinIO, see docs/known-limits.md):
       # DDD_S3_ENDPOINT: "https://s3.eu-central-003.backblazeb2.com"
       # DDD_S3_BUCKET: "my-backups"
-      # DDD_S3_ACCESS_KEY: "..."
-      # DDD_S3_SECRET_KEY: "..."
+      # DDD_S3_ACCESS_KEY: "${DDD_S3_ACCESS_KEY:?set in .env}"
+      # DDD_S3_SECRET_KEY: "${DDD_S3_SECRET_KEY:?set in .env}"
       # Or to a folder on a WebDAV server, such as Nextcloud:
       # DDD_WEBDAV_URL: "https://cloud.example.com/remote.php/dav/files/user/backups/nas"
       # DDD_WEBDAV_USER: "user"
-      # DDD_WEBDAV_PASSWORD: "..."
+      # DDD_WEBDAV_PASSWORD: "${DDD_WEBDAV_PASSWORD:?set in .env}"
       # Or to another drive, such as a USB disk: mount it at /offsite below. Only one of the three can be used.
       # Backups on a NAS (see the volume at the end) or another drive: write nothing while it is not mounted, also right after an update.
       # DDD asks for a file .ddd-mount-ok where it cannot tell whether the drive is there:
       # DDD_REQUIRE_MOUNT_MARKER: "1"
-      # The web page asks for a password at the first visit. On a server that the internet can reach, set it here instead:
-      # DDD_PASSWORD: "..."
+      # The web page asks for a password at the first visit. On a headless host or a server that the internet can reach, set it in .env instead:
+      # DDD_PASSWORD: "${DDD_PASSWORD:?set in .env}"
       # Optional worker performance & memory overrides (unset = auto defaults):
       # DDD_THREADS: "8"           # 1-32 compression & I/O threads per worker (default: 4 compress, 8 I/O)
       # DDD_STACK_WORKERS: "4"     # 1-8 parallel services per stack (default: 1 gentle / 2 auto / 3 fast)
@@ -51,10 +52,10 @@ services:
 volumes:
   ddd-data:
   # Backups on a NAS (SMB/CIFS), also with Docker Desktop on Windows, where a mapped network drive such as D:\ does not work.
-  # Uncomment this and use ddd-nas:/backups above:
+  # Put NAS_USER and NAS_PASSWORD in .env (in single quotes), uncomment this, and use ddd-nas:/backups above (the folder on the NAS must exist):
   # ddd-nas:
   #   driver: local
   #   driver_opts:
   #     type: cifs
   #     device: "//192.168.1.10/backups/ddd"
-  #     o: "username=ddd,password=change-me,vers=3.0,uid=0,gid=0"
+  #     o: "username=${NAS_USER:?set in .env},password=${NAS_PASSWORD:?set in .env},vers=3.0,uid=0,gid=0"
