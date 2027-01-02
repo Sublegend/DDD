@@ -65,7 +65,7 @@ docker exec ddd /ddd schedule run <id>
 | `ddd settings set <target> ...` | Changes only what it names: `--skip-media`, `--skip-caches`, `--keep-media`, `--exclude`, `--include`, `--leave-out`, `--clear-leave-out`, `--quiesce`, `--image` |
 | `ddd settings reset <target>` | Forgets the settings of a target |
 | `ddd schedule list` | Lists jobs with their id, targets, time, retention, and last result |
-| `ddd schedule add` / `set` | Creates a job; with `--id` of an existing one, changes only what it names |
+| `ddd schedule add` / `set` | Creates a job; with `--id` of an existing one, changes only what it names. No two jobs can have the same `--name` |
 | `ddd schedule rm <id>` | Deletes a job. Its backups stay |
 | `ddd schedule run <id>` | Runs a job now and waits for the result; `--no-wait` only starts it |
 
@@ -129,6 +129,7 @@ curl -X POST http://localhost:8080/api/schedules \
   -d '{"name":"Nightly","target_kind":"all","schedule":"0 3 * * *","keep_last":7}'
 ```
 
+- `name` on a schedule is optional, and no two jobs can have the same one (case does not matter). A taken name is answered with `409` and an `error` that says which job has it. `ddd config import` still loads a file with shared names and lists them in `notes`.
 - `exclude` and `leave_out` on a schedule (`ScheduleItem`) are **job-only overrides** added on top of the defaults; other jobs and manual backups don't see them. The response's `warning` says so when they are set.
 - `POST /api/backup/*` accepts overrides for a single run. `"scope":"config_only"` skips **all** volumes and bind mounts, including `/config` — see [Settings, Jobs & One-Off Backups](backups.md#settings-jobs--one-off-backups).
 

@@ -1634,7 +1634,7 @@ fn load_config(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mute
 
 /// What commands beside the server ask for: changed jobs, a run, and the file of `ddd config import`.
 fn take_handed_over(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, scheduled: std.sync.Channel<JobWork>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ddd.crypt.Keys, std.os.Libc, std.sys.Dns } {
-    ddd.state.take_asked(ctx.data(), { (c: ddd.state.JobChange) -> (bool, bool) => change_jobs(ctx, st_shared, c) })
+    ddd.state.take_asked(ctx.data(), { (c: ddd.state.JobChange) -> Result<bool, str> => change_jobs(ctx, st_shared, c) })
     ddd.state.take_settings(ctx.data(), { (text: str) -> str => match change_app_settings(ctx, st_shared, text) { .Ok(_) => "", .Err(why) => why.clone() } })
     ddd.state.take_run_asks(ctx.data(), { (q: ddd.state.RunAsk) -> ddd.state.RunAnswer => answer_run_ask(ctx, st_shared, scheduled, q) })
     let path = ddd.config.hand_over_path(ctx.data())
@@ -1643,14 +1643,17 @@ fn take_handed_over(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync
     let _ = ddd.state.atomic_write_text(ddd.config.answer_path(ctx.data()), load_config(ctx, st_shared, "", text, false, "cli"))
 }
 
-/// Change the jobs in memory and on disk. Returns whether anything changed and whether that is saved.
-fn change_jobs(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, c: ddd.state.JobChange) -> (bool, bool) needs { std.os.Libc, std.sys.Fs } {
-    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> (bool, bool) =>
-        if !c.delete.is_empty() && !st.note_home(ctx.dirs()) { return (true, false) }
-        if !ddd.state.apply_change(mut st.schedules, c) { return (false, true) }
+/// Change the jobs in memory and on disk. Returns whether anything changed, or why not: then nothing did.
+fn change_jobs(ctx: ServerContext, st_shared: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, c: ddd.state.JobChange) -> Result<bool, str> needs { std.os.Libc, std.sys.Fs } {
+    std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Result<bool, str> =>
+        if !c.delete.is_empty() && !st.note_home(ctx.dirs()) { return .Err(ddd.state.NOT_SAVED) }
+        let before = st.schedules.clone()
+        match ddd.state.apply_change(mut st.schedules, c) { .Ok(changed) => { if !changed { return .Ok(false) } }, .Err(why) => return .Err(why.clone()) }
         let done = st.may_save(ctx.data(), ddd.state.SCHEDULES) && ddd.state.save_schedules(ctx.data(), st.schedules)
-        let _ = done && st.note_home(ctx.dirs())
-        (true, done)
+        // Left in memory, its name would be taken when somebody tries again.
+        if !done { st.schedules = before; return .Err(ddd.state.NOT_SAVED) }
+        let _ = st.note_home(ctx.dirs())
+        .Ok(true)
     }
 }
 
@@ -2226,7 +2229,7 @@ struct EventClient {
 }
 
 /// Who may keep listening to events.
-struct Listener {
+pub struct Listener {
     full: bool,
     session: str,
     login: str,
@@ -2478,7 +2481,7 @@ fn choose_password(
     send_json_cookie(fd, 200u64, "OK", session_cookie(auth.with_login(.Ok(.Some(login))), req, now_s), "{\"ok\":true}")
 }
 
-fn handle_connection(
+pub fn handle_connection(
     raw_fd: i32,
     data: std.bytes.Bytes,
     ctx: ServerContext,
@@ -2751,7 +2754,7 @@ fn handle_connection(
         let resp_opt = ddd.mcp.handle_mcp_request(
             req.body,
             mcp_ctx,
-            { (c: ddd.state.JobChange) -> (bool, bool) => change_jobs(ctx, st_shared, c) },
+            { (c: ddd.state.JobChange) -> Result<bool, str> => change_jobs(ctx, st_shared, c) },
             { (c: ddd.state.SettingsChange) -> str => std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> str => ddd.state.change_container_settings(ctx.data(), c) } },
             // Only looking how the job stands takes the lock, not the waiting.
             { (sid: str) -> (bool, str) => match run_by_hand(ctx, st_shared, jobs.scheduled, sid, mcp_ctx.actor) { .Ok(jid) => tool_answer(jid, wait_for_job(st_shared, jid)), .Err(why) => (false, ddd.config.error_json(why.1)) } },
@@ -3376,29 +3379,23 @@ fn handle_connection(
             send_json(fd, 400u64, "Bad Request", try { eb.to_str()? } catch { _ => "{\"ok\":false}" })
             return .None
         }
-        ddd.state.forget_runs(mut item)
         if item.id.is_empty() {
             item.id = "sch_${now_s}_${std.perf.now_ns() % 10000u64}"
         }
-        let saved = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> bool =>
+        // The job as it is now, `.None` when it could not be saved, or why it may not be.
+        let saved: Result<Option<ddd.state.ScheduleItem>, str> = std.sync.Shared.with_mutex(st_shared) { (mut st: ddd.state.AppState) -> Result<Option<ddd.state.ScheduleItem>, str> =>
             let before = st.schedules.clone()
-            let replaced = false
-            let i: u64 = 0u64
-            while i < st.schedules.len() {
-                if st.schedules[i].id == item.id {
-                    ddd.state.carry_runs(mut item, st.schedules[i])
-                    st.schedules[i] = item.clone()
-                    replaced = true
-                    break
-                }
-                i = i + 1u64
-            }
-            if !replaced { st.schedules.push(item.clone()) }
+            if ddd.state.apply_change(mut st.schedules, ddd.state.JobChange { add: [item.clone()].to_vec() }) is .Err(why) { return .Err(why.clone()) }
             let done = st.may_save(ctx.data(), ddd.state.SCHEDULES) && ddd.state.save_schedules(ctx.data(), st.schedules)
-            if done { let _ = st.note_home(ctx.dirs()) } else { st.schedules = before }
-            done
+            if !done { st.schedules = before; return .Ok(.None) }
+            let _ = st.note_home(ctx.dirs())
+            for s in st.schedules { if s.id == item.id { return .Ok(.Some(s.clone())) } }
+            .Ok(.None)
         }
-        if !saved { send_not_saved(fd); return .None }
+        match saved {
+            .Ok(now) => match now { .Some(s) => { item = s.clone() }, .None => { send_not_saved(fd); return .None } },
+            .Err(why) => { refuse(fd, 409u64, "Conflict", why); return .None }
+        }
         send_json(fd, 200u64, "OK", "{\"ok\":true,\"schedule\":${std.json.encode(item)},\"warning\":${jstr(joined_notes(target_warning(ctx.sock_path, ctx.self_cfg, item), own_exclusions_hint(item)))}}")
         return .None
     }

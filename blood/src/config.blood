@@ -61,6 +61,23 @@ pub fn is_plain_id(id: str) -> bool {
     true
 }
 
+/// The names that more than one job has, each with the ids of these jobs.
+fn shared_names(jobs: Vec<ddd.state.ScheduleItem>) -> Vec<(str, Vec<str>)> {
+    let named = Vec.new<(str, Vec<str>)>()
+    let at = Map.new<str, u64>()
+    for j in jobs {
+        let name = j.name.trim()
+        if name.is_empty() { continue }
+        let key = std.text.ascii_lower_str(name)
+        let i = try { at.get_str(key)? } catch { _ => named.len() }
+        if i < named.len() { named[i].1.push(j.id.clone()); continue }
+        at.insert(key, i)
+        named.push((name, [j.id.clone()].to_vec()))
+    }
+    named.retain { (x: (str, Vec<str>)) -> bool => x.1.len() > 1u64 }
+    named
+}
+
 /// Read a file and put it together with what is here. Nothing is changed yet, and one mistake refuses the whole file.
 /// Jobs that are here and not in the file stay.
 pub fn plan(text: str, jobs: Vec<ddd.state.ScheduleItem>, containers: Vec<ddd.state.ContainerSettings>, settings: ddd.state.AppSettings, now_s: u64) -> Result<Plan, str> {
@@ -75,6 +92,7 @@ pub fn plan(text: str, jobs: Vec<ddd.state.ScheduleItem>, containers: Vec<ddd.st
     let seen = Vec.new<str>()
     for j in d.jobs {
         let n = j.clone()
+        n.name = j.name.trim()
         if !is_plain_id(n.id) || seen.contains(n.id) { return .Err("A job in this file has no name of its own (id)") }
         seen.push(n.id.clone())
         let at: Option<u64> = .None
@@ -101,6 +119,8 @@ pub fn plan(text: str, jobs: Vec<ddd.state.ScheduleItem>, containers: Vec<ddd.st
             }
         }
     }
+    // Files from before names had to be unique must load after a disaster, so this is no reason to refuse one.
+    for (name, ids) in shared_names(p.jobs) { p.notes.push("${ids.len()} jobs are named '${ddd.posix.clip(name, 80u64)}' (${std.text.join(ids, ", ")}). Rename all but one of them to tell them apart") }
     for given in d.container_settings {
         let c = ddd.state.with_kept_commands(given, containers)
         let name = ddd.state.split_target(c.target).1
