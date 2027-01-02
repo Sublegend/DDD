@@ -1328,7 +1328,7 @@ test "stack_inspect_verifies_every_service_file" {
         assert bres.ok
 
         let good = ddd.orchestrator.ContainerBackupResult { ok: true, container_name: "web", archive_path: bres.archive_path.clone(), archive_sha256: bres.archive_sha256 }
-        let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_app.tar", [good.clone()], 1700000000u64, false)?
+        let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_app.tar", [good.clone()], 1700000000u64, false, { (_: u64, _: u64) -> () => () })?
         let scan = ddd.restore.inspect_archive(ddd.storage.Dirs.one(root), "stack_app.tar")
         assert scan.ok
         assert scan.files_verified == 3u64
@@ -1337,12 +1337,12 @@ test "stack_inspect_verifies_every_service_file" {
 
         // A service archive that differs from the one in the manifest must not pass, even if it is intact itself.
         let swapped = ddd.orchestrator.ContainerBackupResult { ok: true, container_name: "web", archive_path: bres.archive_path, archive_sha256: "00" }
-        let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_bad.tar", [swapped], 1700000000u64, false)?
+        let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_bad.tar", [swapped], 1700000000u64, false, { (_: u64, _: u64) -> () => () })?
         assert !ddd.restore.inspect_archive(ddd.storage.Dirs.one(root), "stack_bad.tar").ok
 
         // Neither may a service that is listed but missing.
         let missing = ddd.orchestrator.ContainerBackupResult { ok: false, container_name: "db" }
-        let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_gap.tar", [good, missing], 1700000000u64, false)?
+        let _ = ddd.orchestrator.bundle_stack_tar("app", "${root}/stack_gap.tar", [good, missing], 1700000000u64, false, { (_: u64, _: u64) -> () => () })?
         let gap = ddd.restore.inspect_archive(ddd.storage.Dirs.one(root), "stack_gap.tar")
         assert !gap.ok
         assert gap.error.contains("db")
@@ -1369,7 +1369,7 @@ fn test_bundle(root: str, stack: str, seal: bool) -> str needs { std.sys.Env, st
     }
     std.sys.Fs.make_dir_all("${root}/backups")?
     let file = "stack_${stack}_1700000000${if seal { ".age.tar" } else { ".tar" }}"
-    let _ = ddd.orchestrator.bundle_stack_tar(stack, "${root}/backups/${file}", parts, 1700000000u64, true)?
+    let _ = ddd.orchestrator.bundle_stack_tar(stack, "${root}/backups/${file}", parts, 1700000000u64, true, { (_: u64, _: u64) -> () => () })?
     file
 }
 
@@ -1550,7 +1550,7 @@ test "the_list_of_a_new_archive_is_taken_over" {
         for name in ["web", "db"] {
             let .Some(at) = ddd.tar_gzip.Bundle.open("${here}/${file}").of(name) else { assert false; continue }
             let side = ddd.tar_gzip.Side.new()
-            let (scan, listed) = ddd.tar_gzip.check_archive_at(at, "${wait}/${name}.body", false, mut side)
+            let (scan, listed) = ddd.tar_gzip.check_archive_at(at, "${wait}/${name}.body", false, mut side, { (_: u64, _: u64) -> () => () })
             assert scan.ok && !side.list_lost
             ddd.browse.keep_for_later(ddd.storage.Dirs.one(here), wait, name, scan, listed, "${wait}/${name}.body")
         }
@@ -1833,7 +1833,7 @@ test "corrupt_schedules_file_is_kept_aside" {
 }
 
 test "a_file_that_cannot_be_read_is_not_taken_for_an_empty_one" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off, ddd.steps.Steps.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_unread")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -3775,7 +3775,7 @@ test "backups_made_over_mcp_are_known_like_all_others" {
 }
 
 test "backups_stop_when_the_drive_is_not_mounted" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off, ddd.steps.Steps.Off } {
         let dir = std.r#test.TempDir.with_prefix("ddd_mount")?
         defer std.r#test.TempDir.close(move dir)?
         let (nas, memory) = ("${dir.path()}/nas", "${dir.path()}/memory")
@@ -7402,7 +7402,7 @@ fn play_docker(dir: str) needs { std.sys.Net, std.sys.Fs, std.sys.Unix } {
         let refuse = docker_file(dir, "refuse")
         let (code, body) = (204u64, "")
         if path.ends_with("/create") { code = 201u64; body = "{\"Id\":\"worker1\"}" }
-        else if path.contains("/worker1") { code = 200u64; body = if path.ends_with("/wait") { "{\"StatusCode\":1}" } else { "{\"State\":{\"Status\":\"exited\"}}" } }
+        else if path.contains("/worker1") { code = 200u64; if path.ends_with("/kill") { if docker_file(dir, "busy").is_empty() { let _ = ddd.orchestrator.write_file("${dir}/worker", "") } else { code = 500u64; let _ = ddd.orchestrator.write_file("${dir}/busy", "") } }; body = if path.ends_with("/wait") { "{\"StatusCode\":1}" } else { "{\"State\":{\"Status\":\"${if docker_file(dir, "worker").is_empty() { "exited" } else { docker_file(dir, "worker") }}\"}}" } }
         else if path.starts_with("/exec/") && path.ends_with("/json") { code = 200u64; body = "{\"Running\":false,\"ExitCode\":${if docker_file(dir, "code").is_empty() { "0" } else { docker_file(dir, "code") }}}" }
         else if path.starts_with("/exec/") { if docker_file(dir, "lost").is_empty() { code = 200u64 } else { code = 404u64; body = "{\"message\":\"No such exec instance: e1\"}" } }
         else if path == "/containers/json" { code = 200u64; body = if docker_file(dir, "list").is_empty() { "[]" } else { docker_file(dir, "list") } }
@@ -7595,7 +7595,7 @@ test "containers_started_with_rm_are_never_stopped" {
     assert mode == "pause" && note.contains("--rm") && note.contains("web")
     for (asked, auto_remove) in [("stop", false), ("pause", true), ("live", true), ("", true)] { assert ddd.orchestrator.allowed_mode(asked, auto_remove, "web") == (asked.clone(), "") }
 
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off, ddd.steps.Steps.Off } {
         let tmp = std.r#test.TempDir.with_prefix("ddd_rm")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = tmp.path().clone()
@@ -8873,5 +8873,212 @@ test "the file with Docker Desktop's disk is found, also after somebody moved it
         assert ddd.room.disk_folder(d) == "${d}/d/Big/Docker/DockerDesktopWSL/disk" && ddd.room.run_job(d).drive == "D:"
         assert ddd.orchestrator.write_file("${me}/Roaming/Docker/settings-store.json", "{\"CustomWslDistroDir\":\"\\\\\\\\nas\\\\docker\"}")
         assert ddd.room.disk_folder(d).is_empty()
+    }
+}
+
+fn shown(step: str, detail: str, done: u64, total: u64) -> ddd.steps.Shown { ddd.steps.Shown { step: step.clone(), detail: detail.clone(), done: done, total: total } }
+
+test "a_step_is_told_at_once_and_its_numbers_now_and_then" {
+    let b = ddd.steps.Board.new()
+    assert b.look() is .None && b.due(5u64) is .None
+    b.at("", ddd.steps.READY, 0u64, 0u64)
+    assert b.due(1u64) == .Some(shown("Getting ready", "", 0u64, 0u64)) && b.due(2u64) is .None
+    b.at("", ddd.steps.CHECKING, 10u64, 100u64)
+    assert b.due(3u64) == .Some(shown("Checking the backup", "", 10u64, 100u64))
+    b.at("", ddd.steps.CHECKING, 40u64, 100u64)
+    assert b.due(4u64) is .None && b.due(ddd.steps.EVERY_NS) is .None
+    assert b.due(3u64 + ddd.steps.EVERY_NS) == .Some(shown("Checking the backup", "", 40u64, 100u64))
+    // It never goes back, and says nothing when nothing is new.
+    b.at("", ddd.steps.CHECKING, 20u64, 100u64)
+    assert b.due(9u64 * ddd.steps.EVERY_NS) is .None && b.look() == .Some(shown("Checking the backup", "", 40u64, 100u64))
+    // The next step begins anew.
+    b.at("", ddd.steps.MOVING, 1u64, 100u64)
+    assert b.due(9u64 * ddd.steps.EVERY_NS) == .Some(shown("Moving to your backup folder", "", 1u64, 100u64))
+}
+
+test "services_side_by_side_add_up_and_do_not_overwrite_each_other" {
+    let b = ddd.steps.Board.new()
+    b.services = 3u64
+    b.at("web", ddd.steps.COPYING, 100u64, 0u64)
+    b.at("db", ddd.steps.DATABASE, 7u64, 0u64)
+    assert b.look() == .Some(shown("Copying files", "0 of 3 services", 100u64, 0u64))
+    b.at("db", ddd.steps.COPYING, 50u64, 0u64)
+    assert b.look() == .Some(shown("Copying files", "0 of 3 services", 150u64, 0u64))
+    // What one has copied still counts while it does something else, and after it is done.
+    b.at("web", ddd.steps.CHECKING, 5u64, 10u64)
+    assert b.look() == .Some(shown("Copying files", "0 of 3 services", 150u64, 0u64))
+    b.leave("web")
+    assert b.look() == .Some(shown("Copying files", "1 of 3 services", 150u64, 0u64))
+    // The share is that of the one that came first, whatever joins it.
+    b.at("db", ddd.steps.CHECKING, 90u64, 100u64)
+    b.at("app", ddd.steps.CHECKING, 1u64, 100000u64)
+    assert b.look() == .Some(shown("Checking the backup", "1 of 3 services", 90u64, 100u64))
+    b.leave("db")
+    assert b.look() == .Some(shown("Checking the backup", "2 of 3 services", 1u64, 100000u64))
+    b.leave("app")
+    assert b.look() is .None
+    b.at("", ddd.steps.BUNDLING, 3u64, 9u64)
+    assert b.look() == .Some(shown("Putting it together", "", 3u64, 9u64))
+}
+
+test "a_job_says_what_its_backup_does_right_now" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let state = ddd.state.AppState.empty()
+        ddd.state.upsert_job(mut state, ddd.state.JobRecord { id: "job_1", kind: "stack_backup", target: "blog", status: "running", stage: "Backing up", progress_pct: 30u64 })
+        ddd.state.upsert_job(mut state, ddd.state.JobRecord { id: "job_2", kind: "backup", target: "web", status: "done" })
+        let st = std.sync.Shared.new_mutex(move state)
+        let services = ["web", "db", "app", "cache"].to_vec()
+        provide { ddd.steps.Steps.OfJob(st.share(), "job_1") } {
+            ddd.steps.Steps.services(4u64)
+            let _ = std.tasks.for_n_bounded(4u64, 4u64) { (i: u64) -> u64 =>
+                for n in 1u64..501u64 { ddd.steps.Steps.at(services[i], ddd.steps.COPYING, n * 10u64, 0u64) }
+                i
+            }
+        }
+        // The job of another is over and stays as it is.
+        provide { ddd.steps.Steps.OfJob(st.share(), "job_2") } { ddd.steps.Steps.at("", ddd.steps.COPYING, 1u64, 0u64) }
+        std.sync.Shared.with_mutex(st) { (mut s: ddd.state.AppState) -> () =>
+            let j = s.jobs[0u64].clone()
+            assert j.step == "Copying files" && j.step_detail == "0 of 4 services" && j.step_total == 0u64 && j.step_done <= 20000u64
+            assert j.stage == "Backing up" && j.progress_pct == 30u64 && s.jobs[1u64].step.is_empty()
+            // 2000 pieces, but only a few messages
+            assert !s.events.is_empty() && s.events.len() < 20u64
+            let text = std.json.encode(j)
+            assert text.contains("\"step\":\"Copying files\"") && text.contains("\"step_detail\":\"0 of 4 services\"") && text.contains("\"step_done\":") && text.contains("\"step_total\":0")
+            assert s.events[0u64].event_type == "job_update" && s.events[0u64].job_id == "job_1" && s.events[0u64].payload_json.contains("\"step\":\"Copying files\"")
+        }
+        std.sync.Shared.release_mutex(move st)
+    }
+    // What was written before there were steps can still be read.
+    let old = std.json.decode<ddd.state.JobRecord>("{\"id\":\"a\",\"kind\":\"backup\",\"target\":\"web\",\"status\":\"running\"}")?
+    assert old.step.is_empty() && old.step_detail.is_empty() && old.step_done == 0u64 && old.step_total == 0u64
+}
+
+test "a_worker_says_how_much_it_has_copied_outside_of_the_backup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_note")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for d in ["src", "staging/freeze"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        let path = "${root}/staging/freeze/${ddd.steps.NOTE}"
+        assert ddd.steps.read_note(path) is .None
+        let n = ddd.steps.Note { path: path.clone() }
+        n.tell(1000u64)
+        n.tell(2000u64)
+        assert ddd.steps.read_note(path) == .Some(1000u64)
+        n.next_ns = 0u64
+        n.tell(3000u64)
+        assert ddd.steps.read_note(path) == .Some(3000u64) && std.sys.Fs.list("${root}/staging/freeze")?.len() == 1u64
+        std.sys.write_text(path, "half a num")?
+        assert ddd.steps.read_note(path) is .None
+        // Nobody wants to know, or it cannot be written: nothing happens.
+        let quiet = ddd.steps.Note { path: "" }
+        quiet.tell(1u64)
+        let lost = ddd.steps.Note { path: "${root}/none/progress" }
+        lost.tell(1u64)
+        std.sys.Fs.remove(path)?
+
+        std.sys.write_text("${root}/src/hello", "hello")?
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"u\"}}")?
+        let job = test_job(root, "u", [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }])
+        job.freeze_dir = "${root}/staging/freeze"
+        let r = run_test_backup(root, job)
+        assert r.ok && ddd.steps.read_note(path) is .Some(_)
+        let scan = ddd.tar_gzip.scan_or_extract_archive(r.archive_path, [], true, false)
+        assert scan.ok
+        for e in scan.entries { assert !e.path.contains(ddd.steps.NOTE) }
+        std.sys.Fs.remove_tree("${root}/staging")?
+        assert ddd.steps.read_note(path) is .None
+    }
+}
+
+test "what_has_a_known_size_says_how_much_of_it_is_done" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm, ddd.crypt.Keys.Off } {
+        let dir = std.r#test.TempDir.with_prefix("ddd_share")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/src")?
+        // Does not get smaller, so that it takes several pieces
+        std.sys.Fs.write("${root}/src/noise.gz", std.sys.Random.bytes(700000u64)?.view_of().to_vec())?
+        std.sys.write_text("${root}/golden_record.json", "{\"identity\":{\"name\":\"u\"}}")?
+        let parts = Vec.new<ddd.orchestrator.ContainerBackupResult>()
+        let all: u64 = 0u64
+        for name in ["web", "db"] {
+            let r = run_test_backup(root, test_job(root, name, [ddd.worker.MountSpec { source_dir: "${root}/src", arc_prefix: "data/volumes/d", kind: "volume" }]))
+            assert r.ok
+            let (calls, last, size): (u64, u64, u64) = (0u64, 0u64, 0u64)
+            let side = ddd.tar_gzip.Side.new()
+            let (scan, _) = ddd.tar_gzip.check_archive_at(ddd.tar_gzip.whole(r.archive_path), "", false, mut side, { (done: u64, of: u64) -> () => { assert done > last && done <= of; calls = calls + 1u64; last = done; size = of } })
+            assert scan.ok && calls > 5u64 && last == size && size == r.compressed_bytes
+            all = all + r.compressed_bytes
+            parts.push(ddd.orchestrator.ContainerBackupResult { ok: true, container_name: name.clone(), archive_path: r.archive_path.clone(), archive_sha256: r.archive_sha256.clone(), compressed_bytes: r.compressed_bytes })
+        }
+        let (calls, last): (u64, u64) = (0u64, 0u64)
+        let bundle = "${root}/stack_app.tar"
+        let size = ddd.orchestrator.bundle_stack_tar("app", bundle, parts, 1700000000u64, true, { (done: u64, of: u64) -> () => { assert of == all && done >= last; calls = calls + 1u64; last = done } })?
+        assert calls > 5u64 && last == all
+        calls = 0u64
+        last = 0u64
+        assert ddd.orchestrator.verify_bundle(bundle, parts, { (done: u64) -> () => { assert done > last && done <= size; calls = calls + 1u64; last = done } }) == ""
+        assert calls >= 2u64 && last > all
+
+        // To another disk: it moves, and then the disk has to confirm it.
+        let there = "/dev/shm/ddd_share_${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(there)?
+        defer { let _ = try { std.sys.Fs.remove_tree(there)? } catch { std.sys.IoError { .. } => () } }
+        std.sys.write_text("${root}/big.tar", std.text.repeat("0123456789abcdef", 200000u64))?
+        let state = ddd.state.AppState.empty()
+        ddd.state.upsert_job(mut state, ddd.state.JobRecord { id: "job_1", kind: "backup", target: "web", status: "running" })
+        let st = std.sync.Shared.new_mutex(move state)
+        let why = provide { ddd.steps.Steps.OfJob(st.share(), "job_1") } { ddd.orchestrator.deliver_shown("", "${root}/big.tar", "${there}/big.tar", root, "job_1") }
+        assert why == "" && has("${there}/big.tar")
+        std.sync.Shared.with_mutex(st) { (mut s: ddd.state.AppState) -> () =>
+            assert s.events[0u64].message == "Moving to your backup folder" && s.events[0u64].payload_json.contains("\"step_total\":3200000")
+            assert s.events[s.events.len() - 1u64].message == "Finishing" && s.jobs[0u64].step == "Finishing" && s.jobs[0u64].step_total == 0u64
+        }
+        std.sync.Shared.release_mutex(move st)
+    }
+}
+
+test "ddd_looks_at_a_worker_until_it_has_ended_and_ends_a_cancelled_one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, ddd.posix.PosixPerm } {
+        let tmp = std.r#test.TempDir.with_prefix("ddd_look")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("${dir}/.ddd/cancel")?
+        scope {
+            let docker = fork { provide { std.sys.Unix.Live } { play_docker(dir) } }
+            wait_for_docker(dir)
+            put(dir, "worker", "running")
+            let looks: u64 = 0u64
+            let code = ddd.orchestrator.wait_worker("${dir}/sock", dir, "job_1", "worker1", { () -> () => { looks = looks + 1u64; if looks == 3u64 { put(dir, "worker", "") } } })
+            assert code == 1i64 && looks == 3u64 && asked_for(dir, "POST /containers/worker1/kill") == 0u64
+
+            put(dir, "worker", "running")
+            put(dir, ".ddd/cancel/job_1", "")
+            assert ddd.orchestrator.wait_worker("${dir}/sock", dir, "job_1", "worker1", { () -> () => () }) == 1i64
+            assert asked_for(dir, "POST /containers/worker1/kill") == 1u64
+            // Docker refuses the first time, so it is asked again.
+            put(dir, "worker", "running")
+            put(dir, "busy", "1")
+            assert ddd.orchestrator.wait_worker("${dir}/sock", dir, "job_1", "worker1", { () -> () => () }) == 1i64
+            assert asked_for(dir, "POST /containers/worker1/kill") == 3u64
+            end_docker(dir)
+            std.tasks.Task.join_ok(move docker)
+        }
+    }
+}
+
+test "what_says_the_steps_of_a_job_lets_go_of_the_state" {
+    provide { std.sys.Host } {
+        let state = ddd.state.AppState.empty()
+        ddd.state.upsert_job(mut state, ddd.state.JobRecord { id: "job_1", kind: "backup", target: "web", status: "running" })
+        let st = std.sync.Shared.new_mutex(move state)
+        for _ in 0u64..3u64 { provide { ddd.steps.Steps.OfJob(st.share(), "job_1") } { ddd.steps.Steps.at("", ddd.steps.READY, 0u64, 0u64) } }
+        // Only the last holder can take it apart.
+        match std.sync.Shared.try_unwrap_mutex(move st) {
+            .Ok(s) => { assert s.jobs[0u64].step == "Getting ready" }
+            .Err(held) => { std.sync.Shared.release_mutex(move held); assert false }
+        }
     }
 }

@@ -657,8 +657,9 @@ fn wait_limited(sock_path: str, fd: std.os.Fd, limit: Limit, cancel_mark: str) -
     ""
 }
 
-/// Send a request and write what comes back to a file as it arrives, so its size is not limited by memory.
-fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool, out_path: str, cancel_mark: str, limit: Limit) -> Streamed needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+/// Send a request and write what comes back to a file as it arrives, so its size is not limited by memory. `tell` gets
+/// how much there is so far.
+fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool, out_path: str, cancel_mark: str, limit: Limit, tell: |u64| -> ()) -> Streamed needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
     let st = ExecStream.new(plain)
     let begun = std.perf.now_ns()
     let watch = Watch { begun: begun, since: begun, bytes: 0u64, looked: 0u64, floor: if limit.exec_id.is_empty() { floor_of(ddd.room.free(ddd.posix.parent_dir(out_path)) ?? 0u64) } else { 0u64 } }
@@ -690,6 +691,7 @@ fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool
                 if std.sys.Net.recv_upto(fd, mut buf, 65536u64)? == 0u64 { break }
                 if !in_head {
                     feed_exec_body(mut st, buf.view_of(), out)?
+                    tell(st.stdout_bytes)
                     continue
                 }
                 head.push_bytes(buf.view_of())
@@ -733,8 +735,8 @@ fn stream_to_file(sock_path: str, method: str, path: str, body: str, plain: bool
 /// Does Docker refuse a command only because the container does not run at the moment?
 fn is_not_running(said: str) -> bool { said.contains("not running") || said.contains("is paused") || said.contains("stopped container") || said.contains("is restarting") }
 
-/// Run a command in a container with its stdout going straight to a file.
-pub fn exec_to_file(sock_path: str, container_id: str, cmd: Vec<str>, out_path: str, cancel_mark: str) -> ExecFileResult needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+/// Run a command in a container with its stdout going straight to a file. `tell` gets how much there is so far.
+pub fn exec_to_file(sock_path: str, container_id: str, cmd: Vec<str>, out_path: str, cancel_mark: str, tell: |u64| -> ()) -> ExecFileResult needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
     // A shell says its number first, by which it can be ended.
     let told = cmd[0u64] == "sh"
     let whole = if told { ["sh", "-c", SAY_NUMBER, "sh"].to_vec() } else { [] }
@@ -743,7 +745,7 @@ pub fn exec_to_file(sock_path: str, container_id: str, cmd: Vec<str>, out_path: 
     if exec_id.is_empty() {
         return ExecFileResult { exit_code: -1i64, bytes: 0u64, stderr: create_err }
     }
-    let r = stream_to_file(sock_path, "POST", "/exec/${exec_id}/start", "{\"Detach\":false,\"Tty\":false}", false, out_path, cancel_mark, Limit {})
+    let r = stream_to_file(sock_path, "POST", "/exec/${exec_id}/start", "{\"Detach\":false,\"Tty\":false}", false, out_path, cancel_mark, Limit {}, tell)
     let (pid, said) = if told { number_first(r.stderr) } else { ("", r.stderr.clone()) }
     if !r.problem.is_empty() {
         // Docker lets it go on, with its locks on the tables.
@@ -788,7 +790,7 @@ pub fn exec_limited(sock_path: str, container_id: str, command: str, limit_s: u6
     let (exec_id, create_err) = exec_create(sock_path, container_id, ["sh", "-c", LIMITED, "sh", command.clone()].to_vec(), "")
     if exec_id.is_empty() { return ExecLimitedResult { exit_code: -1i64, said: "", problem: create_err, begun: false } }
     let limit = Limit { exec_id: exec_id.clone(), until_ns: std.perf.now_ns() + limit_s * 1000000000u64 }
-    let r = stream_to_file(sock_path, "POST", "/exec/${exec_id}/start", "{\"Detach\":false,\"Tty\":false}", false, "/dev/null", cancel_mark, limit)
+    let r = stream_to_file(sock_path, "POST", "/exec/${exec_id}/start", "{\"Detach\":false,\"Tty\":false}", false, "/dev/null", cancel_mark, limit, { (_: u64) -> () => () })
     let (pid, said) = number_first(r.stderr)
     if r.problem == TOO_LONG || r.problem == WAS_CANCELLED {
         end_it(sock_path, container_id, pid)
@@ -798,8 +800,8 @@ pub fn exec_limited(sock_path: str, container_id: str, command: str, limit_s: u6
 }
 
 /// Write an image to a tar file. Named by its id, the file carries no tag, so loading it can take none over.
-pub fn save_image(sock_path: str, image_id: str, out_path: str, cancel_mark: str) -> str needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
-    let r = stream_to_file(sock_path, "GET", "/images/${url_encode_segment(image_id)}/get", "", true, out_path, cancel_mark, Limit {})
+pub fn save_image(sock_path: str, image_id: str, out_path: str, cancel_mark: str, tell: |u64| -> ()) -> str needs { ddd.posix.PosixPerm, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let r = stream_to_file(sock_path, "GET", "/images/${url_encode_segment(image_id)}/get", "", true, out_path, cancel_mark, Limit {}, tell)
     if r.problem.is_empty() && r.bytes < 1024u64 { "Docker sent an empty file" } else { r.problem }
 }
 

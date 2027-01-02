@@ -1,0 +1,173 @@
+/// What a running backup does right now, in plain words, with how much of it is done. The job itself only says that it
+/// runs: what all its steps together will take, nobody can know before.
+namespace ddd.steps;
+
+pub const WAITING: str = "Waiting for another job"
+pub const READY: str = "Getting ready"
+pub const DATABASE: str = "Saving the database"
+pub const IMAGE: str = "Saving the app image"
+pub const COPYING: str = "Copying files"
+pub const CHECKING: str = "Checking the backup"
+pub const BUNDLING: str = "Putting it together"
+pub const MOVING: str = "Moving to your backup folder"
+pub const FINISHING: str = "Finishing"
+
+/// How often numbers are passed on. A new step is always passed on at once.
+pub const EVERY_NS: u64 = 1000000000u64
+
+/// What is shown of a step.
+@derive(std.Eq)
+pub struct Shown {
+    step: str,
+    detail: str = "", // "2 of 5 services": so many are over
+    done: u64 = 0u64, // bytes
+    total: u64 = 0u64, // 0 when nobody knows
+}
+
+struct Part {
+    who: str, // a service of a stack, or "" for the backup as a whole
+    step: str,
+    done: u64,
+    total: u64,
+}
+
+/// Every service of a stack that is at work, and what is shown of them together.
+pub struct Board {
+    services: u64,
+    over: u64,
+    parts: Vec<Part>, // in the order in which they came to their step
+    past: Map<str, u64>, // what services have copied that are beyond that step
+    told: Shown,
+    told_ns: u64,
+}
+
+pub fn Board.new() -> Board { Board { services: 0u64, over: 0u64, parts: [], past: Map.new<str, u64>(), told: Shown { step: "" }, told_ns: 0u64 } }
+
+/// While several are at work, the one that moves the most bytes says what goes on.
+fn rank(step: str) -> u64 {
+    if step == COPYING { 5u64 } else if step == DATABASE { 4u64 } else if step == IMAGE { 3u64 } else if step == CHECKING { 2u64 } else if step == WAITING { 0u64 } else { 1u64 }
+}
+
+fn past_of(b: Board, step: str) -> u64 { try { b.past.get_str(step)? } catch { _ => 0u64 } }
+
+fn take_out(mut b: Board, who: str) {
+    let rest = Vec.new<Part>()
+    for p in std.mem.take(mut b.parts) {
+        if p.who != who { rest.push(p.clone()); continue }
+        if p.total == 0u64 && p.done > 0u64 { b.past.insert(p.step.clone(), past_of(b, p.step) + p.done) }
+    }
+    b.parts = rest
+}
+
+/// `who` is at this step, and this far. Within a step it never goes back.
+pub fn Board.at(mut b: Board, who: str, step: str, done: u64, total: u64) {
+    for p in mut b.parts {
+        if p.who != who || p.step != step { continue }
+        if done > p.done { p.done = done }
+        p.total = total
+        return
+    }
+    take_out(mut b, who)
+    b.parts.push(Part { who: who.clone(), step: step.clone(), done: done, total: total })
+}
+
+/// A service is done, however it ended.
+pub fn Board.leave(mut b: Board, who: str) {
+    take_out(mut b, who)
+    b.over = b.over + 1u64
+}
+
+/// What to show. None while nobody is at work.
+pub fn Board.look(b: Board) -> Option<Shown> {
+    if b.parts.is_empty() { return .None }
+    let best: u64 = 0u64
+    for i in 1u64..b.parts.len() { if rank(b.parts[i].step) > rank(b.parts[best].step) { best = i } }
+    let p = b.parts[best]
+    let s = Shown { step: p.step.clone(), done: p.done, total: p.total }
+    if p.who.is_empty() { return .Some(s) }
+    if b.services > 1u64 { s.detail = "${b.over} of ${b.services} services" }
+    // A share is that of the first one alone. Another that joins later must not set it back.
+    if p.total == 0u64 {
+        s.done = past_of(b, p.step)
+        for o in b.parts { if o.step == p.step { s.done = s.done + o.done } }
+    }
+    .Some(s)
+}
+
+/// What to pass on now, if anything: a new step at once, new numbers only now and then.
+pub fn Board.due(mut b: Board, now_ns: u64) -> Option<Shown> {
+    let .Some(s) = b.look() else { return .None }
+    let same = s.step == b.told.step && s.detail == b.told.detail
+    if same && (s == b.told || now_ns < b.told_ns + EVERY_NS) { return .None }
+    b.told = s.clone()
+    b.told_ns = now_ns
+    .Some(s)
+}
+
+/// Where a backup says what it does. Passing it on must never hold it up.
+pub shareable service Steps {
+    /// A stack with so many services.
+    fn services(count: u64);
+    /// `who` is a service of a stack, or "" for the backup as a whole.
+    fn at(who: str, step: str, done: u64, total: u64);
+    /// A service is done.
+    fn leave(who: str);
+}
+
+/// For a job that the web page and the API show. When `provide` ends, it lets go of the state and of its board by itself.
+pub layer Steps.OfJob(move state: std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, move job_id: str): Steps needs { std.sys.Clock } {
+    let st: std.sync.Shared<std.sync.Mutex<ddd.state.AppState>> = move state
+    let job: str = move job_id
+    let board: std.sync.Shared<std.sync.Mutex<Board>> = std.sync.Shared.new_mutex(Board.new())
+
+    fn services(count: u64) { std.sync.Shared.with_mutex(board) { (mut b: Board) -> () => b.services = count } }
+    fn at(who: str, step: str, done: u64, total: u64) {
+        std.sync.Shared.with_mutex(board) { (mut b: Board) -> () =>
+            b.at(who, step, done, total)
+            if b.due(std.perf.now_ns()) is .Some(s) { pass_on(st, job, s) }
+        }
+    }
+    fn leave(who: str) {
+        std.sync.Shared.with_mutex(board) { (mut b: Board) -> () =>
+            b.leave(who)
+            if b.due(std.perf.now_ns()) is .Some(s) { pass_on(st, job, s) }
+        }
+    }
+}
+
+fn pass_on(st: view std.sync.Shared<std.sync.Mutex<ddd.state.AppState>>, job: str, s: Shown) needs { std.sys.Clock } {
+    let now_s = ddd.posix.now_epoch_secs()
+    std.sync.Shared.with_mutex(st) { (mut a: ddd.state.AppState) -> () => ddd.state.show_step(mut a, job, s, now_s) }
+}
+
+/// For the command line, which prints nothing but the result.
+pub layer Steps.Off: Steps {
+    fn services(count: u64) {}
+    fn at(who: str, step: str, done: u64, total: u64) {}
+    fn leave(who: str) {}
+}
+
+/// The note in which a worker says how many bytes it has copied. It lies with the notes about the pause, outside of
+/// everything that is backed up, and goes with them.
+pub const NOTE: str = "progress"
+
+pub struct Note {
+    path: str, // empty: nobody wants to know
+    next_ns: u64 = 0u64,
+}
+
+/// Write it, unless that was done a moment ago. A backup does not fail because of it.
+pub fn Note.tell(mut n: Note, bytes: u64) needs { std.sys.Fs } {
+    if n.path.is_empty() { return }
+    let now = std.perf.now_ns()
+    if now < n.next_ns { return }
+    n.next_ns = now + EVERY_NS
+    let _ = try {
+        std.sys.write_text("${n.path}.new", "${bytes}")?
+        std.sys.Fs.rename("${n.path}.new", n.path)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn read_note(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try { .Some(std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())?) } catch { _ => .None }
+}

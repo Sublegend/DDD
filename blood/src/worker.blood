@@ -985,6 +985,7 @@ pub fn run_backup_job(job_path: str) -> BackupWorkerOutput needs { std.sys.Fs, s
         }
     }
 
+    if !job.freeze_dir.is_empty() { writer.note.path = "${job.freeze_dir}/${ddd.steps.NOTE}" }
     if !job.seal_header.is_empty() { writer.seal_with(job.seal_header, archive_key, nonce.view_of()) }
     let checksums = CheckList { path: "${job.output_path}.sums.tmp", buf: std.bytes.Bytes.new(), count: 0u64, last: "" }
     let _ = try { std.sys.Fs.remove(checksums.path)? } catch { _ => () }

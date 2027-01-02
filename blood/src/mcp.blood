@@ -348,7 +348,7 @@ For a single run with other options use `POST /api/backup/container` or `POST /a
 - `POST /api/backup/container[?wait=true]` — Body: `{"container":"name","scope":"full","include_secrets":true,"quiesce":"auto","include_image":"auto"}`. Returns `{job_id}` async, or full `ContainerBackupResult` when `?wait=true`.
 - `POST /api/backup/stack[?wait=true]` — Body: `{"stack":"name","containers":["c1","c2"],"scope":"full"}`. Optional `service_options`: `[{"container":"c1","include_db_dump":true,"include_volumes":true,"include_binds":true,"selected_volumes":[],"selected_binds":["/config"]}]` overrides the mount selection for one container (match by destination or source; omitted fields inherit the stack-wide options). Returns `{job_id}` async, or full `StackBackupResult` when `?wait=true`.
 - `GET  /api/jobs` — List active & recent jobs.
-- `GET  /api/jobs/<id>` — Get single job status & result JSON (`404` if unknown).
+- `GET  /api/jobs/<id>` — Get single job status & result JSON (`404` if unknown). While a backup runs, `step` says in plain words what it does right now (`Copying files`, `Checking the backup`, …), `step_detail` how many services of a stack are done (`2 of 5 services`), `step_done` how many bytes of the step are done, and `step_total` of how many, or 0 while nobody can know. `progress_pct` is only a rough mark. The event stream has the same fields, with new numbers about once a second.
 - `POST /api/jobs/<id>/cancel` — Stop a queued or running backup, also a backup job with many targets. Nothing of the backup in progress is kept; targets that the job had finished before stay.
 - `GET  /api/events` — Server-Sent Events stream for live job progress.
 - `GET  /api/backups[?refresh=1]` — Archive catalog (kept for up to a minute; `refresh=1` reads the folder again), verified map, scopes map, total bytes. `base`: the full archive a small one builds on; `needed_by`: the reverse. `sets`: files with several backups that lie in the backup folder; `missing` says how many of these are not in the catalog. `made_by` and `job_titles`: the job that made an archive, by file name.
@@ -561,11 +561,11 @@ fn run_answer(ran: Result<ddd.state.JobRecord, str>) -> (bool, str) {
 /// Back up in this process, for a tool that no server runs.
 fn back_up_here(ctx: McpContext, item: ddd.server.BackupItem, opts: ddd.orchestrator.BackupOptions, service_options: Vec<ddd.orchestrator.ServiceBackupOptions>) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random, ddd.posix.PosixPerm, ddd.crypt.Keys, std.os.Libc } {
     if item.kind == "stack" {
-        let res = ddd.orchestrator.backup_stack_with_service_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, item.containers, opts, service_options)
+        let res = provide { ddd.steps.Steps.Off } { ddd.orchestrator.backup_stack_with_service_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, item.containers, opts, service_options) }
         record_mcp_backup(ctx, "stack_backup", item.name, ddd.server.stack_item(item.name, res))
         return (res.ok, std.json.encode(res))
     }
-    let res = ddd.orchestrator.backup_container_with_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, opts)
+    let res = provide { ddd.steps.Steps.Off } { ddd.orchestrator.backup_container_with_options(ctx.sock_path, ctx.self_cfg, ctx.backup_dir, item.name, opts) }
     record_mcp_backup(ctx, "backup", item.name, ddd.server.container_item(item.name, res))
     (res.ok, std.json.encode(res))
 }

@@ -139,6 +139,11 @@ pub struct JobRecord {
     status: str,      // "queued" | "running" | "done" | "failed"
     progress_pct: u64 = 0u64,
     stage: str = "",
+    // What a running backup does right now, see `ddd.steps`
+    step: str = "",
+    step_detail: str = "",
+    step_done: u64 = 0u64,  // bytes
+    step_total: u64 = 0u64, // 0 when nobody knows
     started_epoch: u64 = 0u64,
     finished_epoch: u64 = 0u64,
     archive_name: str = "",
@@ -446,6 +451,20 @@ pub fn upsert_job(mut st: AppState, move job: JobRecord) {
             k = k + 1u64
         }
         st.jobs = move trimmed
+    }
+}
+
+/// Note in a running job what it does right now, and tell everybody who listens.
+pub fn show_step(mut st: AppState, job_id: str, s: ddd.steps.Shown, now_epoch: u64) {
+    for j in mut st.jobs {
+        if j.id != job_id || j.status != "running" { continue }
+        j.step = s.step.clone()
+        j.step_detail = s.detail.clone()
+        j.step_done = s.done
+        j.step_total = s.total
+        let text = std.json.encode(j)
+        let _ = push_event(mut st, "job_update", job_id, s.step, text, now_epoch)
+        return
     }
 }
 
