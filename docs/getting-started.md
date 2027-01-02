@@ -165,15 +165,18 @@ volumes:
 
 ---
 
-## Embedded Web UI (5 Views)
+## Embedded Web UI
 
-Zero Node/npm build pipeline and zero external CDN assets — embedded directly inside `/ddd`:
+Zero Node/npm build pipeline and zero external CDN assets — embedded directly inside `/ddd`.
 
-1. **Stacks & Containers** — Live list sorted by name, collapsible Compose stacks, search and state filters, database/volume/last-backup badges, quiesce mode selector, per-container settings, and one-click **Backup Now** / **Backup Full Stack**.
-2. **Backups** — Archive catalog grouped by the job that created each archive and sortable by size and age, with SHA-256 verification badges, Golden Record & file-tree inspector (search, single-file download, targeted restore), streaming download, delete, and **Restore** launcher.
-3. **Restore Wizard** — Step-by-step **Inspect → Pre-Flight → Mode A / Mode B → Live Output** with downloadable `docker-compose.yml` and `.env`.
-4. **Jobs** — Backup schedules using intervals (`30m`, `6h`, `24h`, `7d`) or 5-field cron (`0 3 * * *`), retention rules (keep newest N or GFS daily/weekly/monthly/yearly), folder exclusions, next run, last good backup, pause, and edit (stored atomically in `/data/.ddd/`).
-5. **Settings** — In groups, or all on one page: **Storage & offsite** (disk usage, offsite copies, config export/import), **Backups & alerts** (defaults, CPU priority, notifications, checksum checks & restore drills), **Security & access** (password, access tokens, encryption), and **System & activity** (versions, limits, memory, recent jobs, audit log).
+All four tabs share one layout: each opens as a full table or overview, and selecting an item collapses the list into a left rail beside a centered inspector or editor pane. Secondary flows open in an optional third-layer drawer — such as **Restore** or **Restore files** from **Backups**, target **Backup settings** from **Jobs** or a stack service in **Docker**, and **Browse offsite** or **Change password** from **Settings**. On phones, panes and drawers open as slide-over panels.
+
+A progress banner stays pinned at the top across all tabs whenever jobs are running or waiting. It reports live sub-step progress — real percentages for checking, bundling, and moving (as well as offsite pulls, unpacking, and leftover moves) and live byte counts during file copies and database dumps — with an expandable queue of other running or waiting jobs and per-job **Cancel**.
+
+1. **Docker** — Live list of collapsible Compose stacks and standalone containers sorted by name, with search, `All | Running | Stopped` state filters, job membership, mount counts, database and last-backup status, one-click quick backup (bolt icon), and a centered pane toggling between **Back up** (presets, service/mount selection, quiesce and image options) and **Settings** (per-stack/per-container defaults, job membership, mount/pattern exclusions, and pre/post hooks).
+2. **Backups** — Archive catalog grouped by container or stack (clicking a row opens the latest backup; the chevron, name, or count folds and unfolds older ones), filterable by job and sortable by age or size, with SHA-256 verification status, upload/unpack, **Browse offsite**, streaming download, delete, a centered inspector for the file tree (search, single-file download, **Restore files** drawer) and Golden Record / stack manifest, and the **Restore** drawer (boot safe clone, export compose & data, or restore in place with pre-flight conflict checks).
+3. **Jobs** — Backup schedules using intervals (`1h`, `6h`, `24h`, `7d`, or custom intervals like `30m`) or 5-field cron (`0 3 * * *`), full or incremental mode, retention rules (keep last N or GFS daily/weekly/monthly/yearly), target selection (`All containers` or `Selected`) with quick access to each target's **Backup settings** drawer and media/cache skip prompts, retries, heartbeat URLs, pause/resume, and **Run now** (stored atomically in `/data/.ddd/`).
+4. **Settings** — Organized into four groups — **Storage & offsite** (disk space, offsite copies, **Browse offsite**, config export/import), **Backups & alerts** (compression, CPU priority, default retention, notifications, periodic checksum verification & restore drills), **Security & access** (password & **Change password**, access tokens, encryption), and **System & activity** (versions and limits, recent jobs, audit log) — with a **Groups | All** toggle to browse by group or show all settings on one page.
 
 ---
 
